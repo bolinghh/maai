@@ -23,20 +23,27 @@ const shelves: { value: Shelf; label: string; icon: string }[] = [
   { value: 'favorite', label: '收藏', icon: 'bookmark' },
   { value: 'source-issues', label: '来源异常', icon: 'alert-triangle' },
 ]
-const counts = computed(() => ({
-  all: props.comics.length,
-  unread: props.comics.filter(c => c.lastReadAt <= 0).length,
-  reading: props.comics.filter(c => c.lastReadAt > 0 && (!c.totalPages || c.lastPosition < c.totalPages)).length,
-  completed: props.comics.filter(c => !!c.totalPages && c.lastPosition >= c.totalPages).length,
-  favorite: props.comics.filter(c => c.favorite).length,
-  'source-issues': props.comics.filter(c => c.source.status && c.source.status !== 'available').length,
-}))
+const counts = computed(() => {
+  const result = { all: props.comics.length, unread: 0, reading: 0, completed: 0, favorite: 0, 'source-issues': 0 }
+  for (const c of props.comics) {
+    const isCompleted = !!c.totalPages && c.totalPages > 0 && c.lastPosition >= c.totalPages
+    if (isCompleted) result.completed++
+    else if (c.lastReadAt <= 0) result.unread++
+    else result.reading++
+    if (c.favorite) result.favorite++
+    if (c.source.status && c.source.status !== 'available') result['source-issues']++
+  }
+  return result
+})
 </script>
 
 <template>
   <div class="sidebar-brand">
     <BrandMark />
-    <div><strong>Manga Reader</strong></div>
+    <div class="sidebar-brand-text">
+      <strong>Koma</strong>
+      <span class="sidebar-brand-sub">格间</span>
+    </div>
     <button v-if="drawerOpen" class="icon-button sidebar-close" aria-label="关闭侧栏" @click="emit('close')"><Icon name="x" /></button>
   </div>
   <div class="sidebar-scroll">

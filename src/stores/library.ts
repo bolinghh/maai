@@ -2,11 +2,29 @@ import { ref, computed, watch } from 'vue'
 import { defineStore } from 'pinia'
 import type { Bookmark, Comic, ComicFormat, ComicSource, ImportResult, ReadingSession } from '../types'
 import { byName, classify, emptyResult, isImage, makeContentSignature, makeSourceId, makeSourceKey, mimeForImage, naturalCompare, SINGLE_RE, sourceWasChanged } from '../utils/library'
-import { isNativeDirectory, nativeAvailable, nativeFileInfo, pickNativeDirectory, pickNativeFiles, readNativeAsFile, scanNativeDirectory, type NativeBookCandidate } from '../services/nativeFiles'
+import { isNativeDirectory, mapWithConcurrency, nativeAvailable, nativeFileInfo, pickNativeDirectory, pickNativeFiles, readNativeAsFile, scanNativeDirectory, type NativeBookCandidate } from '../services/nativeFiles'
 import { remove as removeNativeFile } from '@tauri-apps/plugin-fs'
-import { clearNativeReaderCache, closeNativeReaderFiles, openNativeReaderSource, readNativeComicInfo } from '../services/nativeReader'
-import { clearAllTranslations, clearBookTranslations } from '../services/translationCache'
-import { clearBrowserPages, db, deleteBrowserPages, restorableIds, safePut, sessionClear, sessionDelete, sessionGet, toPersistable } from '../services/libraryPersistence'
+import { clearNativeReaderCache, closeNativeReaderFiles, openNativeReaderSource, openNativeSourceWithPassword, readNativeComicInfo, writeNativeComicInfo } from '../services/nativeReader'
+import {
+  clearNativeLibrary,
+  deleteNativeBookmark,
+  deleteNativeComics,
+  getNativeComicPagePaths,
+  getNativeCoverDataUrl,
+  getNativeReadingSessions,
+  loadNativeLibrarySnapshot,
+  markNativeLibraryMigrated,
+  nativeCoverUrl,
+  prepareNativeImports,
+  putNativeBookmark,
+  putNativeBookmarksBulk,
+  putNativeReadingSession,
+  putNativeReadingSessionsBulk,
+  upsertNativeComics,
+  useSqliteLibrary,
+} from '../services/nativeLibraryDb'
+import { clearAllTranslations, clearBookTranslations, clearBooksTranslations } from '../services/translationCache'
+import { blobToDataUrl, clearBrowserPages, db, deleteBrowserPages, deleteBrowserPagesBulk, restorableIds, safePut, safePutBulk, sessionClear, sessionDelete, sessionGet, toPersistable } from '../services/libraryPersistence'
 import { makeCover } from '../services/libraryCovers'
 import { createBrowserLibraryImports } from '../services/browserLibraryImports'
 import { resolveFiles } from '../services/readerSources'
@@ -62,8 +80,47 @@ export const useLibrary = defineStore('library', () => {
   const scanning = ref(false)
   const coverUrls = new Map<string, { url: string; uses: number }>()
   const coverPending = new Map<string, Promise<string>>()
+  const coverBlobPrefetch = new Map<string, Blob | null>()
 
-  async function acquireCoverUrl(comicId: string, fallback?: string) {
+  async function prefetchCovers(comicIds: string[]) {
+    const nativeLookup = useSqliteLibrary() ? new Map(comics.value.map((c) => [c.id, c])) : null
+    const missing = [...new Set(comicIds)].filter((id) => {
+      if (nativeLookup) {
+        const item = nativeLookup.get(id)
+        if (!item || item.coverRev || item.cover) return false
+      }
+      return !coverUrls.has(id) && !coverPending.has(id) && !coverBlobPrefetch.has(id)
+    })
+    if (!missing.length) return
+    try {
+      const records = await db.covers.bulkGet(missing)
+      missing.forEach((id, idx) => {
+        coverBlobPrefetch.set(id, records[idx]?.blob ?? null)
+      })
+      if (coverBlobPrefetch.size > 300) {
+        const overflow = coverBlobPrefetch.size - 240
+        const keys = coverBlobPrefetch.keys()
+        for (let i = 0; i < overflow; i++) {
+          const next = keys.next()
+          if (next.done) break
+          coverBlobPrefetch.delete(next.value)
+        }
+      }
+    } catch {
+      /* fallback to per-card fetch */
+    }
+  }
+
+  function trimCoverPrefetch() {
+    coverBlobPrefetch.clear()
+  }
+
+  async function acquireCoverUrl(comicId: string, fallback?: string, coverRev?: number) {
+    if (useSqliteLibrary()) {
+      const rev = coverRev ?? comics.value.find((c) => c.id === comicId)?.coverRev
+      if (rev && rev > 0) return nativeCoverUrl(comicId, rev)
+      if (fallback) return fallback
+    }
     const cached = coverUrls.get(comicId)
     if (cached) {
       cached.uses++
@@ -74,6 +131,14 @@ export const useLibrary = defineStore('library', () => {
       const url = await pending
       const loaded = coverUrls.get(comicId)
       if (loaded) loaded.uses++
+      return url
+    }
+    if (coverBlobPrefetch.has(comicId)) {
+      const blob = coverBlobPrefetch.get(comicId)
+      coverBlobPrefetch.delete(comicId)
+      if (!blob) return fallback || ''
+      const url = URL.createObjectURL(blob)
+      coverUrls.set(comicId, { url, uses: 1 })
       return url
     }
     const task = (async () => {
@@ -99,14 +164,13 @@ export const useLibrary = defineStore('library', () => {
 
   async function coverDataUrl(comic: Comic) {
     if (comic.cover) return comic.cover
+    if (useSqliteLibrary() && comic.coverRev) {
+      const nativeData = await getNativeCoverDataUrl(comic.id).catch(() => undefined)
+      if (nativeData) return nativeData
+    }
     const record = await db.covers.get(comic.id)
     if (!record?.blob) return undefined
-    return new Promise<string>((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = () => resolve(String(reader.result))
-      reader.onerror = () => reject(reader.error)
-      reader.readAsDataURL(record.blob)
-    })
+    return blobToDataUrl(record.blob)
   }
 
   const filtered = computed(() => {
@@ -144,13 +208,76 @@ export const useLibrary = defineStore('library', () => {
 
   const recent = computed(() => [...comics.value].filter((c) => c.lastReadAt > 0).sort((a, b) => b.lastReadAt - a.lastReadAt).slice(0, 6))
 
+  async function migrateLegacyIndexedDbToSqlite() {
+    try {
+      const [legacyComics, legacyBookmarks, legacySessions] = await Promise.all([
+        db.comics.toArray(),
+        db.bookmarks.toArray(),
+        db.readingSessions.toArray(),
+      ])
+      if (legacyComics.length) {
+        const coverRows = await db.covers.bulkGet(legacyComics.map((c) => c.id)).catch(() => [])
+        await Promise.all(
+          legacyComics.map(async (comic, idx) => {
+            const blob = coverRows[idx]?.blob
+            if (!comic.cover && blob) {
+              comic.cover = await blobToDataUrl(blob).catch(() => undefined)
+            }
+          }),
+        )
+        await upsertNativeComics(legacyComics.map((c) => toPersistable(c)))
+      }
+      if (legacyBookmarks.length) await putNativeBookmarksBulk(legacyBookmarks)
+      if (legacySessions.length) await putNativeReadingSessionsBulk(legacySessions)
+      await markNativeLibraryMigrated()
+    } catch (err) {
+      console.warn('[library] 旧版 IndexedDB 迁移跳过:', err)
+    }
+  }
+
   async function load() {
+    if (useSqliteLibrary()) {
+      let snap = await loadNativeLibrarySnapshot()
+      if (!snap.migrated && !snap.comics.length) {
+        await migrateLegacyIndexedDbToSqlite()
+        snap = await loadNativeLibrarySnapshot()
+      }
+      const loaded = snap.comics
+      const hasBrowserSources = loaded.some((c) => c.source.type === 'input' || c.source.type === 'web-cache')
+      const cached = hasBrowserSources ? new Set(await db.blobs.toCollection().primaryKeys().catch(() => [] as string[])) : new Set<string>()
+      const dirty: Comic[] = []
+      for (const comic of loaded) {
+        const source = comic.source
+        if (source.pagePaths) Object.freeze(source.pagePaths)
+        if (source.type === 'input' || source.type === 'web-cache') {
+          const liveArchive = comics.value.find((item) => item.id === comic.id)?.source.archive
+          if (liveArchive) source.archive = liveArchive
+          const readable = cached.has(comic.id) || !!sessionGet(comic.id)?.length || !!liveArchive
+          if (cached.has(comic.id)) restorableIds.add(comic.id)
+          else restorableIds.delete(comic.id)
+          const status = readable ? 'available' : 'missing'
+          if (source.status !== status) {
+            source.status = status
+            dirty.push(comic)
+          }
+        } else if (source.type === 'fsa-dir' || source.type === 'fsa-file') {
+          const live = comics.value.find((item) => item.id === comic.id)?.source
+          if (live?.dirHandle || live?.fileHandles?.length) comic.source = live
+          else source.status = 'permission-required'
+        }
+      }
+      if (dirty.length) await safePutBulk(dirty)
+      comics.value = loaded
+      bookmarks.value = snap.bookmarks
+      return
+    }
     const [loaded, savedBookmarks, cachedIds] = await Promise.all([
       db.comics.toArray(), db.bookmarks.toArray(), db.blobs.toCollection().primaryKeys(),
     ])
     const cached = new Set(cachedIds)
     for (const comic of loaded) {
       const source = comic.source
+      if (source.pagePaths) Object.freeze(source.pagePaths)
       if (source.type === 'input' || source.type === 'web-cache') {
         const liveArchive = comics.value.find(item => item.id === comic.id)?.source.archive
         if (liveArchive) source.archive = liveArchive
@@ -173,9 +300,9 @@ export const useLibrary = defineStore('library', () => {
     bookmarks.value = savedBookmarks
   }
 
-  async function addComic(meta: Omit<Comic, 'id' | 'addedAt' | 'lastReadAt' | 'lastPosition' | 'tags'> & { tags?: string[] }) {
+  function buildComicEntry(meta: Omit<Comic, 'id' | 'addedAt' | 'lastReadAt' | 'lastPosition' | 'tags'> & { id?: string; tags?: string[] }): Comic {
     const comic: Comic = {
-      id: uid(),
+      id: meta.id || uid(),
       addedAt: Date.now(),
       lastReadAt: 0,
       lastPosition: 0,
@@ -191,6 +318,20 @@ export const useLibrary = defineStore('library', () => {
     const sourcePath = comic.source.rootPath || comic.source.path || comic.source.dirPath || comic.source.filePaths?.join('|') || `${comic.title}|${comic.format}`
     comic.sourceId ||= makeSourceId(sourcePath)
     comic.contentSignature ||= comic.sourceKey
+    const preset = getSeriesPreset(comic.series || seriesOf(comic.title))
+    if (preset) {
+      if (preset.readMode && !comic.readMode) comic.readMode = preset.readMode
+      if (preset.pageMode && !comic.pageMode) comic.pageMode = preset.pageMode
+      if (preset.pageDir && !comic.pageDir) comic.pageDir = preset.pageDir
+      if (preset.fit && !comic.fit) comic.fit = preset.fit
+      if (preset.autoCrop !== undefined && comic.autoCrop === undefined) comic.autoCrop = preset.autoCrop
+      if (preset.autoSpread !== undefined && comic.autoSpread === undefined) comic.autoSpread = preset.autoSpread
+    }
+    return comic
+  }
+
+  async function addComic(meta: Omit<Comic, 'id' | 'addedAt' | 'lastReadAt' | 'lastPosition' | 'tags'> & { tags?: string[] }) {
+    const comic = buildComicEntry(meta)
     // 落盘: 剥离句柄/不可克隆内容; 内存: 保留完整副本(含句柄/File[])供本次会话读取
     await safePut(comic)
     comics.value = [comic, ...comics.value]
@@ -202,15 +343,20 @@ export const useLibrary = defineStore('library', () => {
     const removed = comics.value.find((comic) => comic.id === id)
     const sourcePath = removed?.source.rootPath || removed?.source.path
     if (sourcePath) await clearNativeReaderCache(sourcePath).catch(() => undefined)
-    await db.comics.delete(id)
-    await db.bookmarks.where('comicId').equals(id).delete()
+    if (useSqliteLibrary()) {
+      await deleteNativeComics([id])
+    } else {
+      await db.comics.delete(id)
+      await db.bookmarks.where('comicId').equals(id).delete()
+      try { await db.readingSessions.where('comicId').equals(id).delete() } catch { /* ignore */ }
+    }
     try { await db.blobs.delete(id) } catch { /* ignore */ }
     await deleteBrowserPages(id).catch(() => undefined)
     try { await db.covers.delete(id) } catch { /* ignore */ }
-    try { await db.readingSessions.where('comicId').equals(id).delete() } catch { /* ignore */ }
     const cover = coverUrls.get(id)
     if (cover) URL.revokeObjectURL(cover.url)
     coverUrls.delete(id)
+    coverBlobPrefetch.delete(id)
     sessionDelete(id)
     restorableIds.delete(id)
     // 就地过滤而非从 db 重载: 保留"仅存在于内存、尚未成功落盘"的条目(如导入时 IndexedDB 写失败),
@@ -267,6 +413,78 @@ export const useLibrary = defineStore('library', () => {
     return count
   }
 
+  const SERIES_PRESETS_KEY = 'mangareader.seriesPresets'
+  type SeriesReadingPreset = Partial<Pick<Comic, 'readMode' | 'pageMode' | 'pageDir' | 'fit' | 'autoCrop' | 'autoSpread'>>
+  function loadSeriesPresets(): Record<string, SeriesReadingPreset> {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(SERIES_PRESETS_KEY) || '{}')
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+  function getSeriesPreset(seriesName: string): SeriesReadingPreset | undefined {
+    const key = seriesName.trim().toLowerCase()
+    return key ? loadSeriesPresets()[key] : undefined
+  }
+  async function applySeriesPreset(seriesName: string, ids: string[], preset: SeriesReadingPreset) {
+    const key = seriesName.trim().toLowerCase()
+    if (key) {
+      try {
+        const all = loadSeriesPresets()
+        all[key] = preset
+        localStorage.setItem(SERIES_PRESETS_KEY, JSON.stringify(all))
+      } catch { /* ignore */ }
+    }
+    let count = 0
+    for (const id of ids) {
+      const comic = comics.value.find((item) => item.id === id)
+      if (!comic) continue
+      if (preset.readMode !== undefined) comic.readMode = preset.readMode
+      if (preset.pageMode !== undefined) comic.pageMode = preset.pageMode
+      if (preset.pageDir !== undefined) comic.pageDir = preset.pageDir
+      if (preset.fit !== undefined) comic.fit = preset.fit
+      if (preset.autoCrop !== undefined) comic.autoCrop = preset.autoCrop
+      if (preset.autoSpread !== undefined) comic.autoSpread = preset.autoSpread
+      await safePut(comic)
+      count++
+    }
+    return count
+  }
+  async function applySeriesMetadata(
+    ids: string[],
+    meta: { series?: string; author?: string; summary?: string; tags?: string[]; cover?: string },
+    writeSidecar = false,
+  ) {
+    let count = 0
+    const writtenPaths: string[] = []
+    for (const id of ids) {
+      const comic = comics.value.find((item) => item.id === id)
+      if (!comic) continue
+      if (meta.series !== undefined) comic.series = meta.series.trim() || undefined
+      if (meta.author !== undefined) comic.author = meta.author.trim() || undefined
+      if (meta.summary !== undefined) comic.summary = meta.summary.trim() || undefined
+      if (meta.tags) comic.tags = [...new Set([...comic.tags.filter(t => t === 'images' || t === 'pdf'), ...meta.tags.map(t => t.trim()).filter(Boolean)])]
+      if (meta.cover !== undefined) comic.cover = meta.cover
+      await safePut(comic)
+      count++
+      const targetPath = comic.source.rootPath || comic.source.path
+      if (writeSidecar && targetPath) {
+        const out = await writeNativeComicInfo(targetPath, {
+          title: comic.title,
+          series: comic.series,
+          writer: comic.author,
+          summary: comic.summary,
+          tags: comic.tags.filter(t => t !== 'images' && t !== 'pdf').join(', ') || undefined,
+          manga: comic.pageDir === 'rtl' ? 'YesAndRightToLeft' : 'No',
+          pageCount: comic.totalPages,
+        }).catch(() => null)
+        if (out) writtenPaths.push(out)
+      }
+    }
+    return { count, writtenPaths }
+  }
+
   async function resetProgress(id: string) {
     await patchComic(id, (c) => { c.lastPosition = 0; c.lastReadAt = 0 })
   }
@@ -290,7 +508,8 @@ export const useLibrary = defineStore('library', () => {
     }
   }
 
-  // 阅读会话用于统计; 每本只保留最近 SESSION_HISTORY_MAX 条, 防止 IndexedDB 无界增长
+  // 阅读会话用于统计; 每本只保留最近 SESSION_HISTORY_MAX 条, 防止数据库无界增长
+  const activeReadingSessions = new Map<string, ReadingSession>()
   async function pruneReadingSessions(comicId: string) {
     try {
       const rows = await db.readingSessions.where('comicId').equals(comicId).toArray()
@@ -305,12 +524,26 @@ export const useLibrary = defineStore('library', () => {
 
   async function beginReadingSession(comicId: string, startPosition: number) {
     const entry: ReadingSession = { id: uid(), comicId, startedAt: Date.now(), endedAt: 0, startPosition, endPosition: startPosition }
-    await db.readingSessions.put(entry)
-    void pruneReadingSessions(comicId)
+    activeReadingSessions.set(entry.id, entry)
+    if (useSqliteLibrary()) {
+      await putNativeReadingSession(entry, SESSION_HISTORY_MAX).catch(() => undefined)
+    } else {
+      await db.readingSessions.put(entry)
+      void pruneReadingSessions(comicId)
+    }
     return entry.id
   }
 
   async function finishReadingSession(id: string, endPosition: number) {
+    if (useSqliteLibrary()) {
+      const cached = activeReadingSessions.get(id)
+      activeReadingSessions.delete(id)
+      if (!cached) return
+      const updated: ReadingSession = { ...cached, endedAt: Date.now(), endPosition }
+      await putNativeReadingSession(updated, SESSION_HISTORY_MAX).catch(() => undefined)
+      return
+    }
+    activeReadingSessions.delete(id)
     const entry = await db.readingSessions.get(id)
     if (!entry) return
     entry.endedAt = Date.now()
@@ -333,7 +566,7 @@ export const useLibrary = defineStore('library', () => {
     topComics: { comicId: string; title: string; ms: number; pages: number }[]
   }
   async function readingStats(): Promise<ReadingStats> {
-    const rows = await db.readingSessions.toArray()
+    const rows = useSqliteLibrary() ? await getNativeReadingSessions() : await db.readingSessions.toArray()
     const DAY = 86400000
     const MIN_MS = 3000 // 过滤误开(<3s)
     const MAX_MS = 6 * 3600 * 1000 // 过滤挂机(>6h)
@@ -432,13 +665,23 @@ export const useLibrary = defineStore('library', () => {
   async function addBookmark(comicId: string, position: number, label?: string) {
     const b: Bookmark = { id: uid(), comicId, position, label, createdAt: Date.now() }
     try {
-      await db.bookmarks.put(b)
-      bookmarks.value = await db.bookmarks.toArray()
+      if (useSqliteLibrary()) {
+        await putNativeBookmark(b)
+        bookmarks.value = [b, ...bookmarks.value]
+      } else {
+        await db.bookmarks.put(b)
+        bookmarks.value = await db.bookmarks.toArray()
+      }
     } catch (e: any) {
       console.error('[library] 书签落盘失败(已忽略):', e)
     }
   }
   async function removeBookmark(id: string) {
+    if (useSqliteLibrary()) {
+      await deleteNativeBookmark(id)
+      bookmarks.value = bookmarks.value.filter((item) => item.id !== id)
+      return
+    }
     await db.bookmarks.delete(id)
     bookmarks.value = await db.bookmarks.toArray()
   }
@@ -446,6 +689,11 @@ export const useLibrary = defineStore('library', () => {
     const bookmark = bookmarks.value.find((item) => item.id === id)
     if (!bookmark) return
     bookmark.label = label.trim() || undefined
+    if (useSqliteLibrary()) {
+      await putNativeBookmark(bookmark)
+      bookmarks.value = [...bookmarks.value]
+      return
+    }
     await db.bookmarks.put(bookmark)
     bookmarks.value = await db.bookmarks.toArray()
   }
@@ -508,7 +756,7 @@ export const useLibrary = defineStore('library', () => {
         result.added.push(comic)
       } else {
         const [resources, info] = await Promise.all([
-          openNativeReaderSource(candidate.sourcePath),
+          openNativeSourceWithPassword(candidate.sourcePath),
           readNativeComicInfo(candidate.sourcePath),
         ])
         try {
@@ -546,6 +794,114 @@ export const useLibrary = defineStore('library', () => {
     }
   }
 
+  async function importNativeCandidatesBatch(candidates: NativeBookCandidate[], result: ImportResult) {
+    if (!candidates.length) return
+    if (!useSqliteLibrary()) {
+      for (const candidate of candidates) await importNativeCandidate(candidate, result)
+      return
+    }
+    const existingKeys = new Set(comics.value.map((comic) => comic.sourceKey))
+    const pending: { candidate: NativeBookCandidate; sourceKey: string }[] = []
+    for (const candidate of candidates) {
+      const sourceKey = makeSourceKey(candidate.sourcePath, candidate.size, candidate.modified, candidate.paths)
+      if (existingKeys.has(sourceKey)) {
+        result.skipped.push({ name: candidate.title, reason: '同一来源已在书库中' })
+      } else {
+        existingKeys.add(sourceKey)
+        pending.push({ candidate, sourceKey })
+      }
+    }
+    if (!pending.length) return
+
+    const outcomes = await prepareNativeImports(pending.map((item) => item.candidate))
+    const batchComics: Comic[] = []
+    const pdfTasks: { outcome: (typeof outcomes)[number]; sourceKey: string }[] = []
+    const passwordCandidates: NativeBookCandidate[] = []
+
+    for (let i = 0; i < outcomes.length; i++) {
+      const outcome = outcomes[i]!
+      const { candidate, sourceKey } = pending[i]!
+      if (outcome.status === 'password_required') {
+        passwordCandidates.push(candidate)
+        continue
+      }
+      if (outcome.status !== 'ok') {
+        result.failed.push({ name: candidate.title, reason: outcome.error || '无法读取原文件', retryable: true })
+        continue
+      }
+      if (outcome.kind === 'pdf') {
+        pdfTasks.push({ outcome, sourceKey })
+        continue
+      }
+      const info = outcome.comicInfo
+      const extraTags = [
+        ...(info?.genre ? info.genre.split(/[,，/]/) : []),
+        ...(info?.tags ? info.tags.split(/[,，/]/) : []),
+      ].map((t) => t.trim()).filter(Boolean)
+      const isDir = outcome.kind === 'images'
+      batchComics.push(
+        buildComicEntry({
+          id: outcome.generatedId,
+          title: info?.title?.trim() || candidate.title,
+          series: info?.series?.trim() || undefined,
+          author: info?.writer?.trim() || info?.penciller?.trim() || undefined,
+          summary: info?.summary?.trim() || undefined,
+          language: info?.languageIso?.trim() || undefined,
+          pageDir: info?.manga && /^(yes|yesandrighttoleft)$/i.test(info.manga.trim()) ? 'rtl' : undefined,
+          format: 'images',
+          coverRev: outcome.coverRev || undefined,
+          sourceKey,
+          sourceId: makeSourceId(candidate.sourcePath),
+          contentSignature: makeContentSignature(candidate.size, candidate.modified, candidate.paths),
+          source: isDir
+            ? { type: 'native-dir', rootPath: candidate.sourcePath, pagePaths: candidate.paths, signature: sourceKey, status: 'available' }
+            : { type: 'native-file', path: candidate.sourcePath, signature: sourceKey, status: 'available' },
+          totalPages: outcome.totalPages ?? candidate.paths.length,
+          tags: [...new Set(['images', ...extraTags])],
+        }),
+      )
+    }
+
+    if (pdfTasks.length) {
+      const { pdfCover } = await import('../utils/pdfCover')
+      const builtPdfs = await mapWithConcurrency(pdfTasks, 3, async ({ outcome, sourceKey }) => {
+        let cover: string | undefined
+        try {
+          const resources = await openNativeReaderSource(outcome.sourcePath)
+          try {
+            cover = resources[0]?.kind === 'native-resource' ? await pdfCover(resources[0].url) : undefined
+          } finally {
+            await closeNativeReaderFiles(resources)
+          }
+        } catch {
+          cover = undefined
+        }
+        return buildComicEntry({
+          id: outcome.generatedId,
+          title: outcome.candidateTitle,
+          format: 'pdf',
+          cover,
+          sourceKey,
+          sourceId: makeSourceId(outcome.sourcePath),
+          contentSignature: makeContentSignature(outcome.size, outcome.modified, outcome.paths),
+          source: { type: 'native-file', path: outcome.sourcePath, signature: sourceKey, status: 'available' },
+          tags: ['pdf'],
+        })
+      })
+      batchComics.push(...builtPdfs)
+    }
+
+    if (batchComics.length) {
+      await safePutBulk(batchComics)
+      comics.value = [...batchComics.slice().reverse(), ...comics.value]
+      result.added.push(...batchComics)
+    }
+
+    for (const candidate of passwordCandidates) {
+      await importNativeCandidate(candidate, result)
+    }
+  }
+
   async function importNativeDirectory(): Promise<ImportResult> {
     if (!nativeAvailable()) return emptyResult()
     const root = await pickNativeDirectory()
@@ -557,7 +913,8 @@ export const useLibrary = defineStore('library', () => {
     const result = emptyResult()
     scanning.value = true
     try {
-      for (const candidate of await scanNativeDirectory(root)) await importNativeCandidate(candidate, result)
+      const candidates = await scanNativeDirectory(root)
+      await importNativeCandidatesBatch(candidates, result)
       result.durability = result.failed.length && !result.added.length ? 'failed' : 'permanent'
       return result
     } finally {
@@ -571,6 +928,7 @@ export const useLibrary = defineStore('library', () => {
 
   async function importNativePaths(paths: string[]): Promise<ImportResult> {
     const result = emptyResult()
+    const directCandidates: NativeBookCandidate[] = []
     for (const path of paths) {
       // 拖入/启动参数可能是目录: 交给目录扫描(递归收集图片目录与压缩包/PDF), 而不是当作单文件读取
       if (await isNativeDirectory(path)) {
@@ -581,18 +939,29 @@ export const useLibrary = defineStore('library', () => {
         continue
       }
       const info = await nativeFileInfo(path)
-      await importNativeCandidate({
+      directCandidates.push({
         rootPath: path,
         sourcePath: path,
-        title: info.name.replace(/\.(pdf|cbz|zip|cbr|rar|cb7|7z)$/i, ''),
+        title: info.name.replace(/\.(pdf|cbz|zip|cbr|rar|cb7|7z|epub)$/i, ''),
         kind: /\.pdf$/i.test(info.name) ? 'pdf' : 'archive',
         paths: [path],
         size: info.size,
         modified: info.modified,
-      }, result)
+      })
+    }
+    if (directCandidates.length) {
+      await importNativeCandidatesBatch(directCandidates, result)
     }
     result.durability = result.failed.length && !result.added.length ? 'failed' : 'permanent'
     return result
+  }
+
+  async function ensureComicPagePaths(comic: Comic): Promise<string[]> {
+    if (comic.source.pagePaths?.length) return comic.source.pagePaths
+    if (useSqliteLibrary() && comic.source.type === 'native-dir') {
+      return getNativeComicPagePaths(comic.id, comic.source.rootPath)
+    }
+    return []
   }
 
   async function previewNativeRescan(id: string) {
@@ -601,7 +970,7 @@ export const useLibrary = defineStore('library', () => {
     const candidates = await scanNativeDirectory(comic.source.rootPath)
     const candidate = candidates.find((item) => item.sourcePath.toLocaleLowerCase() === comic.source.rootPath!.toLocaleLowerCase())
     if (!candidate) throw new Error('原目录不存在或已不再包含图片。')
-    const before = comic.source.pagePaths || []
+    const before = await ensureComicPagePaths(comic)
     const beforeSet = new Set(before.map((path) => path.toLocaleLowerCase()))
     const afterSet = new Set(candidate.paths.map((path) => path.toLocaleLowerCase()))
     return {
@@ -633,7 +1002,8 @@ export const useLibrary = defineStore('library', () => {
       const root = await pickNativeDirectory()
       if (!root) return false
       const candidates = await scanNativeDirectory(root)
-      const oldNames = (comic.source.pagePaths || []).map((path) => path.split(/[\\/]/).pop() || '').sort(naturalCompare)
+      const priorPages = await ensureComicPagePaths(comic)
+      const oldNames = priorPages.map((path) => path.split(/[\\/]/).pop() || '').sort(naturalCompare)
       const candidate = candidates.find((item) => {
         if (item.kind !== 'images' || item.paths.length !== oldNames.length) return false
         const names = item.paths.map((path) => path.split(/[\\/]/).pop() || '').sort(naturalCompare)
@@ -657,7 +1027,7 @@ export const useLibrary = defineStore('library', () => {
       if (!path) throw new Error('文件名与原书来源不匹配，未进行关联。')
       const info = await nativeFileInfo(path)
       if (comic.format === 'images') {
-        const pages = await openNativeReaderSource(path)
+        const pages = await openNativeSourceWithPassword(path)
         try {
           if (comic.totalPages && pages.length !== comic.totalPages) throw new Error('压缩包页数与原书不匹配，未进行关联。')
         } finally {
@@ -768,7 +1138,49 @@ export const useLibrary = defineStore('library', () => {
 
   // ---- Batch delete / clear shelf ----
   async function removeComics(ids: string[]) {
-    for (const id of ids) await removeComic(id)
+    const uniqueIds = [...new Set(ids.filter(Boolean))]
+    if (!uniqueIds.length) return
+    if (uniqueIds.length === 1) {
+      await removeComic(uniqueIds[0]!)
+      return
+    }
+    const idSet = new Set(uniqueIds)
+    await clearBooksTranslations(uniqueIds, true)
+    const sourcePaths = [...new Set(
+      comics.value
+        .filter((comic) => idSet.has(comic.id))
+        .map((comic) => comic.source.rootPath || comic.source.path)
+        .filter((path): path is string => !!path),
+    )]
+    await Promise.all(sourcePaths.map((path) => clearNativeReaderCache(path).catch(() => undefined)))
+    if (useSqliteLibrary()) {
+      await deleteNativeComics(uniqueIds)
+    } else {
+      await db.transaction('rw', [db.comics, db.bookmarks, db.blobs, db.covers, db.readingSessions], async () => {
+        await db.comics.bulkDelete(uniqueIds)
+        await db.bookmarks.where('comicId').anyOf(uniqueIds).delete()
+        await db.blobs.bulkDelete(uniqueIds)
+        await db.covers.bulkDelete(uniqueIds)
+        await db.readingSessions.where('comicId').anyOf(uniqueIds).delete()
+      }).catch(async () => {
+        await db.comics.bulkDelete(uniqueIds)
+        await db.bookmarks.where('comicId').anyOf(uniqueIds).delete()
+        try { await db.blobs.bulkDelete(uniqueIds) } catch { /* ignore */ }
+        try { await db.covers.bulkDelete(uniqueIds) } catch { /* ignore */ }
+        try { await db.readingSessions.where('comicId').anyOf(uniqueIds).delete() } catch { /* ignore */ }
+      })
+    }
+    await deleteBrowserPagesBulk(uniqueIds).catch(() => undefined)
+    for (const id of uniqueIds) {
+      const cover = coverUrls.get(id)
+      if (cover) URL.revokeObjectURL(cover.url)
+      coverUrls.delete(id)
+      coverBlobPrefetch.delete(id)
+      sessionDelete(id)
+      restorableIds.delete(id)
+    }
+    comics.value = comics.value.filter((comic) => !idSet.has(comic.id))
+    bookmarks.value = bookmarks.value.filter((bookmark) => !idSet.has(bookmark.comicId))
   }
   async function deleteSourceFiles(id: string) {
     const comic = comics.value.find((item) => item.id === id)
@@ -776,25 +1188,32 @@ export const useLibrary = defineStore('library', () => {
     const source = comic.source
     if (source.type === 'native-file' && source.path) {
       await removeNativeFile(source.path)
-    } else if (source.type === 'native-dir' && source.pagePaths?.length) {
+    } else if (source.type === 'native-dir') {
+      const pagePaths = await ensureComicPagePaths(comic)
+      if (!pagePaths.length) throw new Error('未找到此目录书目的页面文件清单。')
       // Delete only the explicit page files belonging to this book; never recurse into the directory.
-      for (const path of source.pagePaths) await removeNativeFile(path)
+      for (const path of pagePaths) await removeNativeFile(path)
     } else {
-      throw new Error('此来源不能由 Manga Reader 删除。')
+      throw new Error('此来源不能由 Koma 删除。')
     }
     await removeComic(id)
   }
   async function clearAll() {
     await clearAllTranslations()
     await clearNativeReaderCache().catch(() => undefined)
-    await db.comics.clear()
-    await db.bookmarks.clear()
+    if (useSqliteLibrary()) {
+      await clearNativeLibrary()
+    } else {
+      await db.comics.clear()
+      await db.bookmarks.clear()
+    }
     try { await db.blobs.clear() } catch { /* ignore */ }
     await clearBrowserPages().catch(() => undefined)
     try { await db.covers.clear() } catch { /* ignore */ }
     try { await db.readingSessions.clear() } catch { /* ignore */ }
     for (const cover of coverUrls.values()) URL.revokeObjectURL(cover.url)
     coverUrls.clear()
+    coverBlobPrefetch.clear()
     sessionClear()
     restorableIds.clear()
     comics.value = []
@@ -809,7 +1228,7 @@ export const useLibrary = defineStore('library', () => {
     return {
       schemaVersion: 2,
       exportedAt: new Date().toISOString(),
-      app: 'Manga Reader',
+      app: 'Koma',
       comics: exportedComics,
       bookmarks: bookmarks.value.map((bookmark) => ({ ...bookmark })),
     }
@@ -834,18 +1253,23 @@ export const useLibrary = defineStore('library', () => {
         },
       }
     })
-    await db.transaction('rw', db.comics, db.bookmarks, db.covers, async () => {
-      for (const comic of restoredComics) await safePut(comic)
-      await db.bookmarks.bulkPut(data.bookmarks!)
-    })
+    if (useSqliteLibrary()) {
+      await safePutBulk(restoredComics)
+      await putNativeBookmarksBulk(data.bookmarks!)
+    } else {
+      await db.transaction('rw', db.comics, db.bookmarks, db.covers, async () => {
+        for (const comic of restoredComics) await safePut(comic)
+        await db.bookmarks.bulkPut(data.bookmarks!)
+      })
+    }
     await load()
     return { comics: restoredComics.length, bookmarks: data.bookmarks.length }
   }
 
   return {
     comics, bookmarks, query, activeTag, shelfFilter, sortMode, filtered, allTags, recent, scanning,
-    load, addComic, updateComic, updateComics, resetProgress, toggleFavorite, markSourcesChanged, beginReadingSession, finishReadingSession, removeComic, removeComics, deleteSourceFiles, clearAll, touch, addTag, setPageMode, setPageDir, setFitMode, setReadMode, setSpreadOffset, setAutoSpread, setRotation, setAutoCrop, addBookmark, updateBookmark, removeBookmark, bookmarksFor, readingStats,
+    load, addComic, updateComic, updateComics, getSeriesPreset, applySeriesPreset, applySeriesMetadata, resetProgress, toggleFavorite, markSourcesChanged, beginReadingSession, finishReadingSession, removeComic, removeComics, deleteSourceFiles, clearAll, touch, addTag, setPageMode, setPageDir, setFitMode, setReadMode, setSpreadOffset, setAutoSpread, setRotation, setAutoCrop, addBookmark, updateBookmark, removeBookmark, bookmarksFor, readingStats,
     importInputFiles, batchImportFromInput, importArchive, relinkBrowserFiles, importNativeFiles, importNativePaths, importNativeDirectory, importNativeRoot, previewNativeRescan, applyNativeRescan, relinkSource, importFSADirectory, importScanDirectory, resolveFiles,
-    exportMetadata, restoreMetadata, acquireCoverUrl, releaseCoverUrl, coverDataUrl,
+    exportMetadata, restoreMetadata, acquireCoverUrl, releaseCoverUrl, prefetchCovers, trimCoverPrefetch, coverDataUrl,
   }
 })

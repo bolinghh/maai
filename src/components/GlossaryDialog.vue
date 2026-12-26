@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { Comic } from '../types'
-import type { GlossaryEntry } from '../types/translation'
-import { deleteGlossary, getEffectiveGlossary, getGlossary, glossaryScopeKeys, parseGlossaryText, saveGlossary } from '../services/translationCache'
+import type { GlossaryEntry, TranslationConfig } from '../types/translation'
+import { collectComicDialogueSamples, deleteGlossary, getEffectiveGlossary, getGlossary, glossaryScopeKeys, parseGlossaryText, saveGlossary } from '../services/translationCache'
+import { extractGlossaryCandidates } from '../services/translation'
 import { useOverlayFocus } from '../composables/useOverlayFocus'
 import Icon from './Icon.vue'
 
-const props = defineProps<{ modelValue: boolean; comic: Comic }>()
+const props = defineProps<{ modelValue: boolean; comic: Comic; translationConfig?: TranslationConfig }>()
 const emit = defineEmits<{ (e: 'update:modelValue', value: boolean): void; (e: 'updated'): void }>()
 
 const open = ref(props.modelValue)
@@ -21,9 +22,13 @@ const draftSource = ref('')
 const draftTarget = ref('')
 const draftNote = ref('')
 const busy = ref(false)
+const extracting = ref(false)
+const candidates = ref<(GlossaryEntry & { selected: boolean })[]>([])
 const message = ref('')
 const error = ref('')
 const importInput = ref<HTMLInputElement>()
+let extractController: AbortController | null = null
+const canAiExtract = computed(() => props.translationConfig?.provider === 'compatible' || props.translationConfig?.provider === 'indextranslate')
 
 const scopes = computed(() => glossaryScopeKeys(props.comic))
 const activeScopeKey = computed(() => scope.value === 'series' ? scopes.value.series : scope.value === 'book' ? scopes.value.book : scopes.value.global)
@@ -47,8 +52,11 @@ async function loadScope() {
 
 watch(() => props.modelValue, (value) => {
   open.value = value
-  if (value) { message.value = ''; error.value = ''; void loadScope() }
+  if (value) { message.value = ''; error.value = ''; candidates.value = []; void loadScope() }
+  else { extractController?.abort(); extractController = null; extracting.value = false }
 }, { immediate: true })
+
+onBeforeUnmount(() => { extractController?.abort() })
 
 watch(scope, () => {
   if (open.value) { message.value = ''; void loadScope() }
@@ -111,6 +119,48 @@ function exportGlossary() {
   document.body.appendChild(link)
   try { link.click() } finally { link.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000) }
 }
+
+async function aiExtractGlossary() {
+  if (!props.translationConfig || extracting.value) return
+  extractController?.abort()
+  const control = new AbortController()
+  extractController = control
+  extracting.value = true
+  error.value = ''
+  message.value = ''
+  try {
+    const samples = await collectComicDialogueSamples(props.comic.id, 100)
+    if (!samples.length) {
+      error.value = '本书暂无已识别的对白记录，请先翻译至少一页后再提取。'
+      return
+    }
+    const existing = await getEffectiveGlossary(props.comic)
+    const mergedExisting = [...existing, ...entries.value]
+    const extracted = await extractGlossaryCandidates(samples, mergedExisting, props.translationConfig, control.signal)
+    if (control.signal.aborted) return
+    if (!extracted.length) {
+      message.value = '未从当前对白中发现新的专有名词候选。'
+      candidates.value = []
+      return
+    }
+    candidates.value = extracted.map(item => ({ ...item, selected: true }))
+    message.value = `已提取 ${extracted.length} 条候选词条，勾选后点击“加入当前作用域”。`
+  } catch (cause) {
+    if (!control.signal.aborted) error.value = cause instanceof Error ? cause.message : 'AI 提取术语失败。'
+  } finally {
+    if (extractController === control) extracting.value = false
+  }
+}
+
+function applyCandidates() {
+  const chosen = candidates.value.filter(c => c.selected)
+  if (!chosen.length) return
+  const merged = new Map(entries.value.map(item => [item.source, item]))
+  for (const item of chosen) merged.set(item.source, { source: item.source, target: item.target, ...(item.note ? { note: item.note } : {}) })
+  entries.value = [...merged.values()]
+  candidates.value = []
+  message.value = `已加入 ${chosen.length} 条词条，请点击“保存术语表”生效。`
+}
 </script>
 
 <template>
@@ -141,7 +191,27 @@ function exportGlossary() {
         <div class="translation-row flex-wrap mt-3">
           <button type="button" class="comic-btn" @click="importInput?.click()"><Icon name="upload" :size="15" />导入词表 (.txt/.tsv)</button>
           <button type="button" class="comic-btn" :disabled="!entries.length" @click="exportGlossary"><Icon name="download" :size="15" />导出当前作用域</button>
+          <button v-if="canAiExtract" type="button" class="comic-btn" :disabled="extracting || busy" @click="aiExtractGlossary"><Icon name="sparkles" :size="15" />{{ extracting ? 'AI 提取中…' : 'AI 提取术语' }}</button>
           <input ref="importInput" type="file" accept=".txt,.tsv,.csv" hidden @change="onImportFile" />
+        </div>
+
+        <div v-if="candidates.length" class="mt-3 rounded-lg border border-[color:var(--accent)]/40 bg-[color:var(--wash)] p-3">
+          <div class="flex items-center justify-between gap-2 mb-2">
+            <span class="text-xs font-semibold">AI 提取候选词条</span>
+            <div class="flex items-center gap-2">
+              <button type="button" class="translation-link text-xs" @click="candidates = []">忽略</button>
+              <button type="button" class="comic-btn comic-btn--accent !py-1 !px-2.5 text-xs" @click="applyCandidates">加入当前作用域</button>
+            </div>
+          </div>
+          <ul class="max-h-36 space-y-1 overflow-y-auto pr-1 text-xs">
+            <li v-for="cand in candidates" :key="cand.source" class="flex items-center gap-2">
+              <input v-model="cand.selected" type="checkbox" />
+              <span class="font-medium">{{ cand.source }}</span>
+              <span>→</span>
+              <span class="text-[color:var(--accent)]">{{ cand.target }}</span>
+              <span v-if="cand.note" class="translation-muted truncate">({{ cand.note }})</span>
+            </li>
+          </ul>
         </div>
 
         <ul v-if="entries.length" class="mt-4 max-h-60 space-y-2 overflow-y-auto pr-1">

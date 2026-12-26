@@ -2,6 +2,8 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { ReaderFile } from '../types'
 import { closeBrowserArchiveFiles } from './archiveReader'
+import { getArchivePasswords, rememberArchivePassword } from './credentials'
+import { promptDialog } from '../composables/useDialog'
 
 interface NativePageMeta {
   index: number
@@ -39,9 +41,9 @@ function resourceUrl(token: string, variant: 'page' | 'thumb' | 'document', inde
   return `${resourceOrigin()}/${token}/${variant}${suffix}`
 }
 
-export async function openNativeReaderSource(path: string, pagePaths?: string[]): Promise<ReaderFile[]> {
+export async function openNativeReaderSource(path: string, pagePaths?: string[], password?: string): Promise<ReaderFile[]> {
   if (!isTauri()) return []
-  const session = await invoke<NativeReaderSession>('open_reader_source', { path, pagePaths })
+  const session = await invoke<NativeReaderSession>('open_reader_source', { path, pagePaths, password })
   if (session.kind === 'pdf') {
     const documentUrl = session.documentUrl || resourceUrl(session.token, 'document')
     return [{
@@ -65,6 +67,57 @@ export async function openNativeReaderSource(path: string, pagePaths?: string[])
     url: resourceUrl(session.token, 'page', page.index),
     thumbnailUrl: resourceUrl(session.token, 'thumb', page.index),
   }))
+}
+
+function extractPasswordError(err: unknown): string | null {
+  const msg = typeof err === 'string' ? err : err instanceof Error ? err.message : ''
+  return msg.startsWith('PASSWORD_REQUIRED:') ? msg.slice('PASSWORD_REQUIRED:'.length) || '此压缩包已加密，请输入解压密码。' : null
+}
+
+export async function openNativeSourceWithPassword(path: string, pagePaths?: string[]): Promise<ReaderFile[]> {
+  try {
+    return await openNativeReaderSource(path, pagePaths)
+  } catch (err) {
+    const firstHint = extractPasswordError(err)
+    if (!firstHint) throw err
+    const saved = await getArchivePasswords()
+    for (const pw of saved) {
+      try {
+        return await openNativeReaderSource(path, pagePaths, pw)
+      } catch (nextErr) {
+        if (!extractPasswordError(nextErr)) throw nextErr
+      }
+    }
+    const name = path.split(/[\\/]/).pop() || path
+    let hint = firstHint
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const result = await promptDialog({
+        title: '需要解压密码',
+        message: `${name}\n${hint}`,
+        inputType: 'password',
+        placeholder: '输入压缩包密码',
+        confirmText: '解锁打开',
+        checkboxLabel: '记住此密码到系统常用密码本',
+        defaultChecked: true,
+      })
+      if (!result) throw new Error('已取消打开加密压缩包。')
+      const pw = result.value
+      if (!pw) {
+        hint = '密码不能为空，请重新输入。'
+        continue
+      }
+      try {
+        const files = await openNativeReaderSource(path, pagePaths, pw)
+        if (result.checked) await rememberArchivePassword(pw).catch(() => undefined)
+        return files
+      } catch (retryErr) {
+        const nextHint = extractPasswordError(retryErr)
+        if (!nextHint) throw retryErr
+        hint = nextHint
+      }
+    }
+    throw new Error('多次密码尝试失败，已取消打开。')
+  }
 }
 
 export async function closeNativeReaderFiles(files: ReaderFile[]) {
@@ -118,4 +171,9 @@ export async function readNativeComicInfo(path: string): Promise<ComicInfoMeta |
   } catch {
     return null
   }
+}
+
+export async function writeNativeComicInfo(path: string, meta: ComicInfoMeta): Promise<string> {
+  if (!isTauri()) throw new Error('写入 ComicInfo.xml 仅支持桌面版。')
+  return invoke<string>('write_comic_info', { path, meta })
 }

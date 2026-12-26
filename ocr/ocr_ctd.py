@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 import pyclipper
+import ocr_manga_ocr
 import ocr_providers
 
 _CTD_CACHE = ocr_providers.PackSessionCache("ctd")
@@ -145,13 +146,26 @@ def detect_ctd(rgb, session=None, input_size=1024, thresh=0.3, box_thresh=0.6, u
     return boxes, scores, raw_mask
 
 
-def recognize_with_ctd(engine, rgb, session=None):
-    """Detect text lines with CTD ONNX, then classify/recognize crops using RapidOCR's Rec stage."""
+def _recognize_crops_with_manga_ocr(rgb, boxes, manga_ocr_runtime):
+    kept_boxes, kept_txts, kept_scores = [], [], []
+    for box in boxes:
+        crop = ocr_manga_ocr.crop_axis_aligned(rgb, box)
+        if crop is None:
+            continue
+        text = manga_ocr_runtime.recognize_crop(crop)
+        if text:
+            kept_boxes.append(box)
+            kept_txts.append(text)
+            kept_scores.append(0.95)
+    return kept_boxes, kept_txts, kept_scores
+
+
+def recognize_with_ctd(engine, rgb, session=None, manga_ocr_runtime=None):
+    """Detect text lines with CTD ONNX, then classify/recognize crops using MangaOCR or RapidOCR."""
     boxes, _, raw_mask = detect_ctd(rgb, session=session)
     if not len(boxes):
         return SimpleNamespace(boxes=None, txts=[], scores=[]), raw_mask
 
-    bgr = np.ascontiguousarray(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
     candidate_boxes = []
     for box in boxes:
         bw = float(np.max(box[:, 0]) - np.min(box[:, 0]))
@@ -161,6 +175,19 @@ def recognize_with_ctd(engine, rgb, session=None):
     if not candidate_boxes:
         return SimpleNamespace(boxes=None, txts=[], scores=[]), raw_mask
 
+    if manga_ocr_runtime is not None:
+        try:
+            kept_boxes, kept_txts, kept_scores = _recognize_crops_with_manga_ocr(rgb, candidate_boxes, manga_ocr_runtime)
+            if kept_boxes:
+                return SimpleNamespace(
+                    boxes=np.asarray(kept_boxes, dtype=np.float32),
+                    txts=kept_txts,
+                    scores=kept_scores,
+                ), raw_mask
+        except Exception:
+            pass
+
+    bgr = np.ascontiguousarray(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
     valid_arr = np.asarray(candidate_boxes, dtype=np.float32)
     raw_crops = engine.crop_text_regions(bgr, valid_arr)
     crops, paired_boxes = [], []

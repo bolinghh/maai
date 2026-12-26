@@ -12,7 +12,7 @@ export function useTypesettingExport(comic:()=>Comic,config:()=>TranslationConfi
     const current=new AbortController();control=current;exporting.value=true;exportStatus.value='正在读取漫画…'
     try{
       const files=await lib.resolveFiles(comic())
-      await exportTypesetComic({...comic()},files,{...config()},kind,page(),current.signal,value=>{if(!disposed)exportStatus.value=value},settings.defaultTypesetFont)
+      await exportTypesetComic({...comic()},files,{...config()},kind,page(),current.signal,value=>{if(!disposed)exportStatus.value=value},settings.defaultTypesetFont,kind==='cbz'?settings.exportFormat:'png')
     }catch(cause){if(!disposed)exportStatus.value=current.signal.aborted||cause instanceof DOMException&&cause.name==='AbortError'?'已取消导出。':cause instanceof Error?cause.message:String(cause)}
     finally{if(control===current){control=null;exporting.value=false}}
   }

@@ -1,10 +1,9 @@
 import { reactive } from 'vue'
 import type { ReaderFile } from '../types'
 import { readerFileBlob } from '../services/readerFiles'
-import { autoCropFileToUrl } from '../utils/autoCrop'
 
 interface PageUrlOptions {
-  files: () => ReaderFile[]; autoCrop: () => boolean; disposed: () => boolean
+  files: () => ReaderFile[]; autoCrop?: () => boolean; disposed: () => boolean
   holdsUrl: (url: string) => boolean; inActiveRange: (index: number) => boolean
   onRelease: (index: number) => void; onClear: () => void
 }
@@ -33,10 +32,7 @@ export function useImagePageUrls(options: PageUrlOptions) {
       const source = options.files()[i]
       let url = ''
       let objectUrl = false
-      if (options.autoCrop()) {
-        url = await autoCropFileToUrl(await materialize(i))
-        objectUrl = true
-      } else if (source.kind === 'native-resource') {
+      if (source.kind === 'native-resource') {
         url = source.url
       } else if (source.kind === 'native-path') {
         url = URL.createObjectURL(await materialize(i))

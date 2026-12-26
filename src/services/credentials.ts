@@ -7,6 +7,7 @@ export type CredentialKey =
   | 'compatible'
   | 'indextranslate'
   | 'mymemory-email'
+  | 'archive-passwords'
 
 const ALL_KEYS: CredentialKey[] = [
   'deepl',
@@ -44,4 +45,24 @@ export async function deleteStoredCredential(key: CredentialKey): Promise<void> 
 export async function clearAllStoredCredentials(): Promise<void> {
   if (!isTauri()) return
   await Promise.all(ALL_KEYS.map((key) => deleteStoredCredential(key)))
+}
+
+export async function getArchivePasswords(): Promise<string[]> {
+  if (!isTauri()) return []
+  const raw = await getStoredCredential('archive-passwords')
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string' && item.length > 0) : []
+  } catch {
+    return []
+  }
+}
+
+export async function rememberArchivePassword(password: string): Promise<void> {
+  const pw = password
+  if (!isTauri() || !pw) return
+  const current = await getArchivePasswords()
+  const next = [pw, ...current.filter(item => item !== pw)].slice(0, 32)
+  await setStoredCredential('archive-passwords', JSON.stringify(next))
 }

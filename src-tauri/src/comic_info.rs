@@ -1,5 +1,5 @@
 use quick_xml::{events::Event, Reader};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
     io::Read,
@@ -8,7 +8,7 @@ use std::{
 
 const MAX_COMIC_INFO_BYTES: u64 = 1024 * 1024;
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComicInfoMeta {
     pub title: Option<String>,
@@ -197,13 +197,96 @@ fn read_comic_info_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+fn sidecar_comic_info_path(path: &Path) -> Option<std::path::PathBuf> {
+    let parent = path.parent()?;
+    let stem = path.file_stem()?.to_str()?;
+    Some(parent.join(format!("{stem}.ComicInfo.xml")))
+}
+
+fn escape_xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn build_comic_info_xml(meta: &ComicInfoMeta) -> String {
+    let mut lines = vec![
+        r#"<?xml version="1.0" encoding="utf-8"?>"#.to_string(),
+        "<ComicInfo>".to_string(),
+    ];
+    let mut push = |tag: &str, value: Option<&str>| {
+        if let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("  <{tag}>{}</{tag}>", escape_xml(v)));
+        }
+    };
+    push("Title", meta.title.as_deref());
+    push("Series", meta.series.as_deref());
+    push("Number", meta.number.as_deref());
+    push("Writer", meta.writer.as_deref());
+    push("Penciller", meta.penciller.as_deref());
+    push("Summary", meta.summary.as_deref());
+    push("Genre", meta.genre.as_deref());
+    push("Tags", meta.tags.as_deref());
+    push("Manga", meta.manga.as_deref());
+    push("LanguageISO", meta.language_iso.as_deref());
+    if let Some(year) = meta.year {
+        lines.push(format!("  <Year>{year}</Year>"));
+    }
+    if let Some(count) = meta.page_count {
+        lines.push(format!("  <PageCount>{count}</PageCount>"));
+    }
+    lines.push("</ComicInfo>".to_string());
+    lines.join("\n")
+}
+
 #[tauri::command]
 pub fn read_comic_info(path: String) -> Result<Option<ComicInfoMeta>, String> {
-    let Some(bytes) = read_comic_info_bytes(Path::new(&path))? else {
-        return Ok(None);
+    let target = Path::new(&path);
+    if let Ok(Some(bytes)) = read_comic_info_bytes(target) {
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(parsed) = parse_comic_info_xml(&text) {
+            return Ok(Some(parsed));
+        }
+    }
+    if let Some(sidecar) = sidecar_comic_info_path(target) {
+        if sidecar.is_file() {
+            if let Ok(bytes) = fs::read(&sidecar) {
+                if bytes.len() as u64 <= MAX_COMIC_INFO_BYTES {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if let Some(parsed) = parse_comic_info_xml(&text) {
+                        return Ok(Some(parsed));
+                    }
+                }
+            }
+        }
+    }
+    if target
+        .extension()
+        .and_then(|v| v.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("epub"))
+    {
+        if let Ok((_, _, epub_meta)) = crate::epub::list_epub_with_archive(target) {
+            return Ok(epub_meta);
+        }
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+pub fn write_comic_info(path: String, meta: ComicInfoMeta) -> Result<String, String> {
+    let target = Path::new(&path);
+    let fs_meta = fs::metadata(target).map_err(|e| e.to_string())?;
+    let out_path = if fs_meta.is_dir() {
+        target.join("ComicInfo.xml")
+    } else {
+        sidecar_comic_info_path(target).ok_or_else(|| "无法确定 ComicInfo.xml 保存路径。".to_string())?
     };
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(parse_comic_info_xml(&text))
+    let xml = build_comic_info_xml(&meta);
+    crate::atomic_write_file(&out_path, xml.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(out_path.to_string_lossy().to_string())
 }
 
 #[cfg(test)]

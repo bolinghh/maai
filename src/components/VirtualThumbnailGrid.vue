@@ -28,6 +28,9 @@ const bottomHeight = computed(() => Math.max(0, (rowCount.value - lastRow.value 
 let generation = 0
 let controller = new AbortController()
 let ro: ResizeObserver | undefined
+let scrollRaf = 0
+let loadTimer: number | undefined
+let initialLoaded = false
 
 async function loadVisible() {
   const my = ++generation
@@ -57,13 +60,37 @@ async function loadVisible() {
   }))
 }
 
-function onScroll() {
-  if (!scroller.value) return
-  scrollTop.value = scroller.value.scrollTop
-  viewportHeight.value = scroller.value.clientHeight
+function scheduleLoadVisible(immediate = false) {
+  window.clearTimeout(loadTimer)
+  loadTimer = undefined
+  if (immediate) {
+    void loadVisible()
+    return
+  }
+  loadTimer = window.setTimeout(() => {
+    loadTimer = undefined
+    void loadVisible()
+  }, 70)
 }
 
-watch(visiblePages, () => void loadVisible(), { immediate: true })
+function onScroll() {
+  if (scrollRaf) return
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0
+    if (!scroller.value) return
+    scrollTop.value = scroller.value.scrollTop
+    viewportHeight.value = scroller.value.clientHeight
+  })
+}
+
+watch(visiblePages, () => {
+  if (!initialLoaded) {
+    initialLoaded = true
+    scheduleLoadVisible(true)
+  } else {
+    scheduleLoadVisible(false)
+  }
+}, { immediate: true })
 // provider 换新(换书/文件重解析)时, 旧 provider 已 revoke 其 blob URL; 必须清空本地缓存,
 // 否则 loadVisible 见 key 已存在会跳过重取, 于是渲染出已失效的 blob URL -> 裂图。
 watch(
@@ -71,7 +98,7 @@ watch(
   () => {
     urls.clear()
     loading.clear()
-    void loadVisible()
+    scheduleLoadVisible(true)
   },
 )
 onMounted(async () => {
@@ -91,6 +118,8 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   generation++
+  if (scrollRaf) cancelAnimationFrame(scrollRaf)
+  window.clearTimeout(loadTimer)
   controller.abort()
   props.provider.retain?.([])
   ro?.disconnect()

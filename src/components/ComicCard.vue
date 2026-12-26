@@ -16,7 +16,7 @@ const emit = defineEmits<{
   (e: 'rescan', id: string): void
   (e: 'relink', id: string): void
   (e: 'delete-source', comic: Comic): void
-  (e: 'toggle', id: string): void
+  (e: 'toggle', id: string, shiftKey?: boolean): void
 }>()
 const menuOpen = ref(false)
 const lib = useLibrary()
@@ -36,8 +36,8 @@ const readingProgress = computed(() =>
     : ''
 )
 
-function activate() {
-  props.selectable ? emit('toggle', props.comic.id) : emit('open', props.comic)
+function activate(event: MouseEvent) {
+  props.selectable ? emit('toggle', props.comic.id, event.shiftKey) : emit('open', props.comic)
 }
 
 function positionMenu() {
@@ -95,10 +95,15 @@ watch(menuOpen, (open) => {
 watch(() => props.comic.id, async (id, previous) => {
   const generation = ++coverGeneration
   if (previous) lib.releaseCoverUrl(previous)
-  const url = await lib.acquireCoverUrl(id, props.comic.cover)
+  const url = await lib.acquireCoverUrl(id, props.comic.cover, props.comic.coverRev)
   if (generation === coverGeneration) coverUrl.value = url
   else lib.releaseCoverUrl(id)
 }, { immediate: true })
+watch([() => props.comic.cover, () => props.comic.coverRev], async () => {
+  const generation = ++coverGeneration
+  const url = await lib.acquireCoverUrl(props.comic.id, props.comic.cover, props.comic.coverRev)
+  if (generation === coverGeneration) coverUrl.value = url
+})
 
 onBeforeUnmount(() => {
   coverGeneration++
@@ -113,7 +118,7 @@ onBeforeUnmount(() => {
   <article class="comic-card group relative" :class="{ 'comic-card--compact': compact, 'is-selected': selected, 'has-progress': comic.lastReadAt > 0 && !!comic.totalPages }">
     <button type="button" class="comic-card__body" :aria-label="selectable ? `${selected ? '取消选择' : '选择'} ${comic.title}` : `打开 ${comic.title}${readingProgress}`" :aria-pressed="selectable ? !!selected : undefined" @click="activate">
       <div class="comic-card__cover">
-        <img v-if="coverUrl" :src="coverUrl" :alt="`${comic.title} 封面`" loading="lazy" />
+        <img v-if="coverUrl" :src="coverUrl" :alt="`${comic.title} 封面`" loading="lazy" decoding="async" />
         <div v-else class="comic-card__placeholder"><Icon name="book-open" :size="compact ? 24 : 36" :stroke-width="1.4" /></div>
         <span v-if="selectable" class="comic-card__selection" :class="{ 'is-selected': selected }" aria-hidden="true"><Icon v-if="selected" name="check" :size="15" /></span>
         <span v-if="sourceIssueLabel(comic.source)" class="comic-card__source-issue"><Icon name="alert-triangle" :size="13" />{{ sourceIssueLabel(comic.source) }}</span>

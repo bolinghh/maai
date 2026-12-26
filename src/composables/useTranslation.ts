@@ -1,6 +1,6 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import type { Comic, ReaderController } from '../types'
-import type { TranslationActivation, TranslationConfig, TranslationLayerState, TranslationRecord, TranslationRect, TranslationSelection, TypesettingEdit } from '../types/translation'
+import type { TranslationActivation, TranslationBlock, TranslationConfig, TranslationLayerState, TranslationRecord, TranslationRect, TranslationSelection, TypesettingEdit } from '../types/translation'
 import { useTranslationSettings } from '../stores/translation'
 import { useTranslationJobs } from '../stores/translationJobs'
 import {
@@ -12,7 +12,7 @@ import { recognizeTranslation, translateBlocks } from '../services/translation'
 import { mergeTypesettingGeometry } from '../services/typesettingGeometry'
 import { pageTranslationKey, translatePageTask } from '../services/translationTask'
 import { validateTranslationConfig } from '../services/translationProviders'
-import { throwIfAborted } from '../utils/translationImage'
+import { normalizeRect, throwIfAborted } from '../utils/translationImage'
 
 export function useTranslation(comic: () => Comic, reader: Ref<ReaderController | null>, position: Ref<number>, ready: Ref<boolean>, direction: () => 'ltr' | 'rtl') {
   const settings = useTranslationSettings()
@@ -23,6 +23,9 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
   const displayMode = ref<'point' | 'typeset'>('point')
   const peekingOriginal = ref(false)
   const editingTypeset = ref(false)
+  const editingBlockId = ref<string | null>(null)
+  const deletedUndo = ref<{ pageIndex: number; recordKey: string; recognitionKey?: string; block: TranslationBlock; index: number; edit?: TypesettingEdit } | null>(null)
+  const canUndoDelete = computed(() => !!deletedUndo.value)
   const glossaryCount = ref(0)
   const glossaryHash = ref('')
   const edits = ref<Record<number, Record<string, TypesettingEdit>>>({})
@@ -31,9 +34,9 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
   const busyPage = ref<number | null>(null)
   const prefetching = ref(false), prefetchPage = ref<number | null>(null)
   const currentPage = computed(() => Math.max(0, Math.floor(position.value) - 1))
-  const config = computed<TranslationConfig>(() => ({ provider: settings.provider, ocrEndpoint: settings.ocrEndpoint, ocrDetector: settings.ocrDetector, ocrInpainter: settings.ocrInpainter, ocrExecutionProvider: settings.ocrExecutionProvider, endpoint: settings.provider === 'indextranslate' ? settings.indexEndpoint : settings.endpoint, model: settings.provider === 'indextranslate' ? settings.indexModel : settings.model, apiKey: settings.provider === 'indextranslate' ? settings.indexApiKey : settings.apiKey, jsonMode: settings.jsonMode, secretId: settings.secretId, region: settings.region, email: settings.email, sourceLanguage: sourceLanguage.value, targetLanguage: targetLanguage.value, readingDirection: direction() }))
+  const config = computed<TranslationConfig>(() => ({ provider: settings.provider, ocrEndpoint: settings.ocrEndpoint, ocrDetector: settings.ocrDetector, ocrRecognizer: settings.ocrRecognizer, ocrInpainter: settings.ocrInpainter, ocrExecutionProvider: settings.ocrExecutionProvider, endpoint: settings.provider === 'indextranslate' ? settings.indexEndpoint : settings.endpoint, model: settings.provider === 'indextranslate' ? settings.indexModel : settings.model, apiKey: settings.provider === 'indextranslate' ? settings.indexApiKey : settings.apiKey, jsonMode: settings.jsonMode, secretId: settings.secretId, region: settings.region, email: settings.email, sourceLanguage: sourceLanguage.value, targetLanguage: targetLanguage.value, readingDirection: direction() }))
   const layerPages = computed(() => Object.fromEntries(Object.entries(records.value).map(([key, record]) => [key, record.blocks])))
-  const layer = computed<TranslationLayerState>(() => ({ enabled: enabled.value, selecting: selecting.value, displayMode: displayMode.value, peekingOriginal: peekingOriginal.value, editingTypeset: editingTypeset.value, defaultFontFamily: settings.defaultTypesetFont, edits: edits.value, targetLanguage: targetLanguage.value, pages: layerPages.value, activeId: active.value ? `${active.value.pageIndex}:${active.value.block.id}` : null }))
+  const layer = computed<TranslationLayerState>(() => ({ enabled: enabled.value, selecting: selecting.value, displayMode: displayMode.value, peekingOriginal: peekingOriginal.value, editingTypeset: editingTypeset.value, editingBlockId: editingBlockId.value, defaultFontFamily: settings.defaultTypesetFont, edits: edits.value, targetLanguage: targetLanguage.value, pages: layerPages.value, activeId: active.value ? `${active.value.pageIndex}:${active.value.block.id}` : null }))
   const currentRecord = computed(() => records.value[currentPage.value])
   const visibleRecords = computed(() => (reader.value?.visiblePages() || [currentPage.value]).map((index) => records.value[index]).filter((record): record is TranslationRecord => !!record))
   let request: AbortController | null = null
@@ -91,12 +94,27 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
   }
   function toggleEditingTypeset() {
     editingTypeset.value = !editingTypeset.value
-    if (editingTypeset.value) { selecting.value = false; active.value = null }
+    if (editingTypeset.value) { selecting.value = false; active.value = null; editingBlockId.value = null }
+  }
+  function toggleEditBlock(pageIndex: number, blockId: string) {
+    const key = `${pageIndex}:${blockId}`
+    if (editingBlockId.value === key) {
+      editingBlockId.value = null
+      return
+    }
+    editingBlockId.value = key
+    editingTypeset.value = false
+    selecting.value = false
+    active.value = null
+  }
+  function stopEditBlock() {
+    editingBlockId.value = null
   }
   function toggle() {
     enabled.value = !enabled.value
     sidebarOpen.value = enabled.value
-    if (!enabled.value) { selecting.value = false; active.value = null; peekingOriginal.value = false; editingTypeset.value = false; cancel() }
+    if (enabled.value) void settings.loadStoredCredentials().catch(() => undefined)
+    else { selecting.value = false; active.value = null; peekingOriginal.value = false; editingTypeset.value = false; editingBlockId.value = null; cancel() }
   }
   function select(activation: TranslationActivation) { active.value = activation }
   function closeCard() { active.value = null }
@@ -106,6 +124,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
     enabled.value = true
     active.value = null
     editingTypeset.value = false
+    editingBlockId.value = null
     if (selecting.value) sidebarOpen.value = false
   }
   function checkConfig() {
@@ -198,6 +217,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
     }
   }
   async function runPage(pageIndex: number, force = false, region?: TranslationRect) {
+    await settings.loadStoredCredentials().catch(() => undefined)
     if (!checkConfig()) return
     enabled.value = true; selecting.value = false; active.value = null
     cancel(); cacheRead?.abort()
@@ -292,18 +312,148 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
       if (value === null) { await resetTypesettingEdit(key); delete next[blockId] }
       else {
         const edit: TypesettingEdit = { ...next[blockId], ...value, key, comicId: comic().id, recordKey: record.key, pageIndex: page, blockId, source: block.source }
+        for (const [field, fieldVal] of Object.entries(value)) {
+          if (fieldVal === undefined) delete (edit as unknown as Record<string, unknown>)[field]
+        }
         await saveTypesettingEdit(edit); next[blockId] = edit
       }
       edits.value = { ...edits.value, [page]: next }; notice.value = '嵌字调整已保存。'; error.value = ''
     } catch { error.value = '嵌字调整未能保存，请检查本地存储空间后重试。' }
   }
+  function clampBlockRect(rect: TranslationRect): TranslationRect {
+    const minSize = 0.02
+    const width = Math.min(1, Math.max(minSize, Number.isFinite(rect.width) ? rect.width : minSize))
+    const height = Math.min(1, Math.max(minSize, Number.isFinite(rect.height) ? rect.height : minSize))
+    const x = Math.min(1 - width, Math.max(0, Number.isFinite(rect.x) ? rect.x : 0))
+    const y = Math.min(1 - height, Math.max(0, Number.isFinite(rect.y) ? rect.y : 0))
+    return normalizeRect({ x, y, width, height })
+  }
+  async function syncRecognitionBlocks(record: TranslationRecord, blocks: TranslationBlock[]) {
+    const recognitionKey = record.recognitionKey || recognitionCacheKey(comic(), record.pageIndex, config.value)
+    const prior = await getRecognitionCache(recognitionKey).catch(() => undefined)
+    if (!prior) return
+    await saveRecognitionCache({
+      ...prior,
+      blocks: blocks.map(block => ({ ...block, translation: '' })),
+      updatedAt: Date.now(),
+    }).catch(() => undefined)
+  }
+  async function moveBlock(pageIndex: number, blockId: string, rect: TranslationRect) {
+    const normalized = clampBlockRect(rect)
+    if (displayMode.value === 'typeset') {
+      await updateTypesetting(pageIndex, blockId, { layoutRect: normalized })
+      return
+    }
+    const record = records.value[pageIndex]
+    const target = record?.blocks.find(item => item.id === blockId)
+    if (!record || !target) return
+    const nextBlocks = record.blocks.map(block => block.id === blockId ? { ...block, originalRect: block.originalRect || block.rect, rect: normalized } : block)
+    const updated: TranslationRecord = { ...record, blocks: nextBlocks, updatedAt: Date.now() }
+    records.value = { ...records.value, [pageIndex]: updated }
+    if (active.value?.pageIndex === pageIndex && active.value.block.id === blockId) {
+      active.value = { ...active.value, block: nextBlocks.find(item => item.id === blockId)! }
+    }
+    try {
+      await saveTranslationCache(updated)
+      await syncRecognitionBlocks(updated, nextBlocks)
+      notice.value = '词条位置已更新。'; error.value = ''
+    } catch {
+      error.value = '位置未能保存到本地缓存。'
+    }
+  }
+  async function resetBlockPosition(pageIndex: number, blockId: string) {
+    const record = records.value[pageIndex]
+    const target = record?.blocks.find(item => item.id === blockId)
+    if (!record || !target) return
+    if (displayMode.value === 'typeset') {
+      const existing = edits.value[pageIndex]?.[blockId]
+      if (!existing?.layoutRect) return
+      const { key: _k, comicId: _c, recordKey: _r, pageIndex: _p, blockId: _b, source: _s, layoutRect: _l, ...others } = existing
+      const hasOtherEdits = Object.values(others).some(v => v !== undefined)
+      await updateTypesetting(pageIndex, blockId, hasOtherEdits ? { layoutRect: undefined } : null)
+      notice.value = '已恢复词条原始位置。'
+      return
+    }
+    if (!target.originalRect) return
+    const restored = target.originalRect
+    const nextBlocks = record.blocks.map(block => {
+      if (block.id !== blockId) return block
+      const { originalRect: _drop, ...rest } = block
+      return { ...rest, rect: restored }
+    })
+    const updated: TranslationRecord = { ...record, blocks: nextBlocks, updatedAt: Date.now() }
+    records.value = { ...records.value, [pageIndex]: updated }
+    if (active.value?.pageIndex === pageIndex && active.value.block.id === blockId) {
+      active.value = { ...active.value, block: nextBlocks.find(item => item.id === blockId)! }
+    }
+    try {
+      await saveTranslationCache(updated)
+      await syncRecognitionBlocks(updated, nextBlocks)
+      notice.value = '已恢复词条原始位置。'; error.value = ''
+    } catch {
+      error.value = '位置重置未能保存到本地缓存。'
+    }
+  }
+  async function deleteBlock(pageIndex: number, blockId: string) {
+    const record = records.value[pageIndex]
+    if (!record) return
+    const index = record.blocks.findIndex(item => item.id === blockId)
+    if (index < 0) return
+    const block = record.blocks[index]!
+    const edit = edits.value[pageIndex]?.[blockId]
+    deletedUndo.value = { pageIndex, recordKey: record.key, recognitionKey: record.recognitionKey, block, index, edit }
+    const nextBlocks = record.blocks.filter(item => item.id !== blockId)
+    const updated: TranslationRecord = { ...record, blocks: nextBlocks, updatedAt: Date.now() }
+    records.value = { ...records.value, [pageIndex]: updated }
+    if (edit) {
+      const nextEdits = { ...edits.value[pageIndex] }
+      delete nextEdits[blockId]
+      edits.value = { ...edits.value, [pageIndex]: nextEdits }
+    }
+    if (active.value?.pageIndex === pageIndex && active.value.block.id === blockId) active.value = null
+    if (editingBlockId.value === `${pageIndex}:${blockId}`) editingBlockId.value = null
+    try {
+      await saveTranslationCache(updated)
+      await syncRecognitionBlocks(updated, nextBlocks)
+      if (edit) await resetTypesettingEdit(edit.key)
+      notice.value = '已删除 1 条译文词条。'; error.value = ''
+    } catch {
+      error.value = '删除未能保存到本地缓存。'
+    }
+  }
+  async function undoDeleteBlock() {
+    const snap = deletedUndo.value
+    if (!snap) return
+    const record = records.value[snap.pageIndex]?.key === snap.recordKey
+      ? records.value[snap.pageIndex]
+      : await getTranslationCache(snap.recordKey).catch(() => undefined)
+    if (!record) { deletedUndo.value = null; return }
+    if (record.blocks.some(item => item.id === snap.block.id)) { deletedUndo.value = null; return }
+    const nextBlocks = [...record.blocks]
+    nextBlocks.splice(Math.min(snap.index, nextBlocks.length), 0, snap.block)
+    const updated: TranslationRecord = { ...record, blocks: nextBlocks, updatedAt: Date.now() }
+    records.value = { ...records.value, [snap.pageIndex]: updated }
+    if (snap.edit) {
+      edits.value = { ...edits.value, [snap.pageIndex]: { ...edits.value[snap.pageIndex], [snap.block.id]: snap.edit } }
+    }
+    deletedUndo.value = null
+    try {
+      await saveTranslationCache(updated)
+      await syncRecognitionBlocks(updated, nextBlocks)
+      if (snap.edit) await saveTypesettingEdit(snap.edit)
+      notice.value = '已恢复刚才删除的词条。'; error.value = ''
+    } catch {
+      error.value = '词条恢复未能保存到本地缓存。'
+    }
+  }
   async function clearCache() {
-    cancel(); cacheRead?.abort(); active.value = null
+    cancel(); cacheRead?.abort(); active.value = null; editingBlockId.value = null; deletedUndo.value = null
     try { await clearBookTranslations(comic().id); records.value = {}; edits.value = {}; notice.value = '已清除此书的翻译缓存。'; error.value = '' }
     catch { error.value = '缓存清理失败，请重试。' }
   }
   function escape() {
     if (glossaryOpen.value) { glossaryOpen.value = false; return true }
+    if (editingBlockId.value) { editingBlockId.value = null; return true }
     if (editingTypeset.value) { editingTypeset.value = false; return true }
     if (active.value) { closeCard(); return true }
     if (selecting.value) { selecting.value = false; sidebarOpen.value = true; return true }
@@ -312,13 +462,13 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
     return false
   }
   watch([() => comic().id, currentPage, () => JSON.stringify([settings.provider, settings.ocrEndpoint, settings.ocrDetector, settings.ocrInpainter, settings.ocrExecutionProvider, settings.endpoint, settings.model, settings.region, sourceLanguage.value, targetLanguage.value, direction(), comic().autoCrop, glossaryHash.value])], (now, old) => {
-    cancel(); cacheRead?.abort(); active.value = null; selecting.value = false; error.value = ''; notice.value = ''; pendingRetry = null
+    cancel(); cacheRead?.abort(); active.value = null; selecting.value = false; editingBlockId.value = null; error.value = ''; notice.value = ''; pendingRetry = null
     if (old && now[0] !== old[0]) {
-      records.value = {}; edits.value = {}; autoAttempted.clear()
+      records.value = {}; edits.value = {}; autoAttempted.clear(); deletedUndo.value = null
       void refreshGlossaryState()
       void loadLanguages()
     } else if (old && now[2] !== old[2]) {
-      records.value = {}; edits.value = {}; autoAttempted.clear()
+      records.value = {}; edits.value = {}; autoAttempted.clear(); deletedUndo.value = null
     } else {
       records.value = Object.fromEntries(Object.entries(records.value).filter(([index]) => Math.abs(Number(index) - currentPage.value) <= 3))
       edits.value = Object.fromEntries(Object.entries(edits.value).filter(([index]) => Math.abs(Number(index) - currentPage.value) <= 3))
@@ -335,7 +485,8 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
   return {
     settings, enabled, sidebarOpen, selecting, configOpen, glossaryOpen, glossaryCount, refreshGlossaryState,
     sourceLanguage, targetLanguage, records, layer, active, busy, phase, error, notice, busyPage, prefetching, prefetchPage,
-    peekingOriginal, setPeekingOriginal, editingTypeset, toggleEditingTypeset, currentPage, currentRecord, visibleRecords,
+    peekingOriginal, setPeekingOriginal, editingTypeset, toggleEditingTypeset, editingBlockId, toggleEditBlock, stopEditBlock,
+    moveBlock, resetBlockPosition, deleteBlock, canUndoDelete, undoDeleteBlock, currentPage, currentRecord, visibleRecords,
     toggle, select, closeCard, startSelection, translatePage, translateRegion, correctSource, cancel, retry, clearCache, escape,
     config, displayMode, edits, setDisplayMode, prepareTypesetting, updateTypesetting,
   }

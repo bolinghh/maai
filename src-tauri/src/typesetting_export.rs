@@ -23,7 +23,13 @@ pub fn start_typesetting_export(state: tauri::State<'_, crate::NativeState>, des
     sessions().lock().map_err(|_|"无法创建导出会话。")?.insert(token.clone(),Session{output,temporary,destination});
     Ok(token)
 }
-fn valid_entry(name:&str)->bool {name=="unprocessed.json" || (name.len()==9 && name.ends_with(".png") && name[..5].bytes().all(|value|value.is_ascii_digit()))}
+fn valid_entry(name:&str)->bool {
+    if name=="unprocessed.json" || name=="ComicInfo.xml" { return true; }
+    let Some(dot)=name.rfind('.') else { return false };
+    let stem=&name[..dot];
+    let ext=&name[dot+1..];
+    stem.len()==5 && stem.bytes().all(|value|value.is_ascii_digit()) && matches!(ext,"png"|"jpg"|"jpeg"|"webp")
+}
 #[tauri::command]
 pub fn write_typesetting_export(request:Request<'_>)->Result<(),String>{
     let token=request.headers().get("x-export-token").and_then(|value|value.to_str().ok()).ok_or("缺少导出会话。")?;
@@ -56,7 +62,7 @@ pub fn finish_typesetting_export(token:String, report:Option<String>)->Result<()
 #[tauri::command]
 pub fn cancel_typesetting_export(token:String){if let Ok(mut sessions)=sessions().lock(){if let Some(session)=sessions.remove(&token){drop(session.output);let _=fs::remove_file(session.temporary);}}}
 pub fn cleanup(){if let Ok(mut sessions)=sessions().lock(){for (_,session) in sessions.drain(){drop(session.output);let _=fs::remove_file(session.temporary);}}}
-#[cfg(test)]mod tests{use super::*;#[test]fn names_cannot_escape_export(){for name in ["../a.png","/00001.png","éé.png","12345.jpg"]{assert!(!valid_entry(name));}assert!(valid_entry("00001.png"));assert!(valid_entry("unprocessed.json"));}}
+#[cfg(test)]mod tests{use super::*;#[test]fn names_cannot_escape_export(){for name in ["../a.png","/00001.png","éé.png","12345.gif","00001.txt"]{assert!(!valid_entry(name));}for ok in ["00001.png","00001.webp","00001.jpg","00001.jpeg","unprocessed.json","ComicInfo.xml"]{assert!(valid_entry(ok));}}}
 
 #[cfg(test)]
 mod lifecycle_tests {

@@ -1,5 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import type { OptionalPackStatus, TranslationBlock, TranslationConfig, TranslationContext, TranslationFrame, TranslationRect } from '../types/translation'
+import type { GlossaryEntry, OptionalPackStatus, TranslationBlock, TranslationConfig, TranslationContext, TranslationFrame, TranslationRect } from '../types/translation'
 import { normalizeRect, throwIfAborted } from '../utils/translationImage'
 import { ensureOCRRuntime } from './ocrRuntime'
 import { indexTranslateBatches, indexTranslateEntries, indexTranslatePrompt } from './indexTranslate'
@@ -48,10 +48,10 @@ async function withCancelAndTimeout<T>(signal: AbortSignal, messages: { timeout:
 
 export const requestService: ServiceRequest = async (kind, endpoint, body, config, signal, extra = {}) => {
   throwIfAborted(signal)
-  if (kind === 'ocr' || kind === 'ocr-model') await ensureOCRRuntime(endpoint, signal)
+  if (kind === 'ocr' || kind === 'ocr-model' || kind === 'panels') await ensureOCRRuntime(endpoint, signal)
   return withCancelAndTimeout(signal, {
-    timeout: kind === 'ocr' ? '本地 OCR 超时。首次使用可能正在加载模型，请稍后重试。' : '翻译请求超时，请稍后重试。',
-    network: kind === 'ocr' || kind === 'tencent' ? '无法连接本地服务，请先启动或重启 OCR 服务，并在设置中检测连接。' : '无法连接翻译服务，请检查网络；浏览器模式还需要服务允许跨域访问。',
+    timeout: kind === 'ocr' || kind === 'panels' ? '本地 OCR 超时。首次使用可能正在加载模型，请稍后重试。' : '翻译请求超时，请稍后重试。',
+    network: kind === 'ocr' || kind === 'panels' || kind === 'tencent' ? '无法连接本地服务，请先启动或重启 OCR 服务，并在设置中检测连接。' : '无法连接翻译服务，请检查网络；浏览器模式还需要服务允许跨域访问。',
   }, async (id, abortSignal) => {
     const payload = JSON.stringify(body)
     if (isTauri()) return invoke('translation_service_request', { requestId: id, kind, endpoint, payload, apiKey: kind === 'deepl' ? config.apiKey.trim() : '', extra })
@@ -90,7 +90,7 @@ export async function prepareLocalOCR(endpoint: string, language: string, signal
   const url = localOCREndpoint(endpoint).replace(/\/ocr$/, '/models/prepare')
   return requestService('ocr-model', url, { language: language === 'auto' ? 'ja' : language }, { apiKey: '' } as TranslationConfig, signal)
 }
-export async function manageOptionalPack(endpoint: string, pack: 'ctd' | 'lama', action: 'download' | 'delete', signal: AbortSignal) {
+export async function manageOptionalPack(endpoint: string, pack: 'ctd' | 'lama' | 'manga_ocr', action: 'download' | 'delete', signal: AbortSignal) {
   const url = localOCREndpoint(endpoint).replace(/\/ocr$/, '/models/prepare')
   return requestService('ocr-model', url, { pack, action }, { apiKey: '' } as TranslationConfig, signal) as Promise<{ state: string; installed: boolean }>
 }
@@ -138,8 +138,10 @@ export async function requestTranslation(config: TranslationConfig, messages: un
   if (choice?.finish_reason === 'content_filter' || choice?.message?.refusal) throw new Error('服务未能处理这些内容，请换用其他服务或缩小翻译范围。')
   const content = choice?.message?.content
   if (typeof content !== 'string' || !content.trim()) throw new Error('服务没有返回译文，请确认模型和接口兼容。')
-  const result = index && content.includes('</think>') ? content.split('</think>').pop()! : content
-  const cleaned = result.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim()
+  const stripped = (index || config.provider === 'compatible')
+    ? content.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*<\/think>/i, '')
+    : content
+  const cleaned = stripped.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim()
   try { return JSON.parse(cleaned) }
   catch {
     if (index && cleaned && !/^(?:[\{\[]|<think>)/i.test(cleaned)) return cleaned
@@ -161,12 +163,31 @@ export function parseRecognition(value: unknown, region?: TranslationRect): Tran
   })
 }
 
+export async function detectPagePanels(
+  frame: TranslationFrame,
+  ocrEndpoint: string,
+  readingDirection: 'ltr' | 'rtl',
+  signal: AbortSignal,
+): Promise<TranslationRect[]> {
+  const endpoint = localOCREndpoint(ocrEndpoint, 'panels')
+  const value = await requestService('panels', endpoint, {
+    image: frame.dataUrl,
+    readingDirection,
+  }, { apiKey: '' } as TranslationConfig, signal)
+  const raw = (value as { panels?: unknown })?.panels
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((p): p is TranslationRect => !!p && typeof p === 'object' && Number.isFinite((p as any).x) && Number.isFinite((p as any).y) && Number.isFinite((p as any).width) && Number.isFinite((p as any).height))
+    .map(p => normalizeRect(p))
+}
+
 export async function recognizeTranslation(frame: TranslationFrame, config: TranslationConfig, signal: AbortSignal, region?: TranslationRect) {
   const value = await requestService('ocr', localOCREndpoint(config.ocrEndpoint), {
     image: frame.dataUrl,
     language: config.sourceLanguage === 'auto' ? 'ja' : config.sourceLanguage,
     readingDirection: config.readingDirection,
     ...(config.ocrDetector ? { detector: config.ocrDetector } : {}),
+    ...(config.ocrRecognizer ? { recognizer: config.ocrRecognizer } : {}),
     ...(config.ocrInpainter ? { inpainter: config.ocrInpainter } : {}),
     ...(config.ocrExecutionProvider ? { executionProvider: config.ocrExecutionProvider } : {}),
   }, config, signal)
@@ -212,4 +233,47 @@ export async function translateBlocks(blocks: TranslationBlock[], config: Transl
   const translated = applyTranslations(blocks, value, expectedIds)
   if (onProgress) await onProgress(translated)
   return translated
+}
+
+export async function extractGlossaryCandidates(
+  samples: { source: string; translation?: string }[],
+  existingGlossary: GlossaryEntry[],
+  config: TranslationConfig,
+  signal: AbortSignal,
+): Promise<GlossaryEntry[]> {
+  if (!samples.length) return []
+  if (config.provider !== 'compatible' && config.provider !== 'indextranslate') {
+    throw new Error('AI 提取术语需要配置「兼容 API · 文字模型」或「Index-Translate」。')
+  }
+  const targetName = languageNames[config.targetLanguage] || config.targetLanguage
+  const existing = existingGlossary.map(item => item.source).slice(0, 80)
+  const dialogueList = samples.slice(0, 80).map((item, idx) => ({
+    i: idx + 1,
+    s: item.source.slice(0, 120),
+    ...(item.translation ? { t: item.translation.slice(0, 120) } : {}),
+  }))
+  const value = await requestTranslation(config, [
+    {
+      role: 'system',
+      content: `Extract recurring proper nouns (character names, locations, organizations, signature techniques/items) from the manga dialogue samples, and provide consistent translations into ${targetName}. Skip common everyday words and skip terms already listed in existingSources. Return ONLY JSON: {"glossary":[{"source":"original term","target":"translated term","note":"optional brief role/gender/tone note"}]}.`,
+    },
+    {
+      role: 'user',
+      content: JSON.stringify({ existingSources: existing, samples: dialogueList }),
+    },
+  ], signal)
+  const rawList = (value as { glossary?: unknown })?.glossary
+  if (!Array.isArray(rawList)) return []
+  const existingSet = new Set(existingGlossary.map(e => e.source.trim()))
+  const deduped = new Map<string, GlossaryEntry>()
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== 'object') continue
+    const item = raw as { source?: unknown; target?: unknown; note?: unknown }
+    const source = typeof item.source === 'string' ? item.source.trim() : ''
+    const target = typeof item.target === 'string' ? item.target.trim() : ''
+    const note = typeof item.note === 'string' ? item.note.trim() : ''
+    if (!source || !target || existingSet.has(source) || source.length > 80 || target.length > 80) continue
+    deduped.set(source, { source, target, ...(note ? { note: note.slice(0, 120) } : {}) })
+  }
+  return [...deduped.values()]
 }

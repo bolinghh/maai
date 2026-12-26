@@ -8,6 +8,7 @@ const ALLOWED_KEYS: &[&str] = &[
     "compatible",
     "indextranslate",
     "mymemory-email",
+    "archive-passwords",
 ];
 const MAX_CREDENTIAL_LEN: usize = 8192;
 

@@ -50,9 +50,11 @@ export const useReadingSettings = defineStore('readingSettings', () => {
   const sharpenRadius = ref(s.sharpenRadius)
   const sharpenThreshold = ref(s.sharpenThreshold)
 
-  watch(
-    [brightness, contrast, warmth, invert, loupeZoom, sharpen, sharpenStrength, sharpenRadius, sharpenThreshold],
-    () => {
+  let saveTimer: number | undefined
+  function persistNow() {
+    clearTimeout(saveTimer)
+    saveTimer = undefined
+    try {
       localStorage.setItem(
         KEY,
         JSON.stringify({
@@ -67,6 +69,16 @@ export const useReadingSettings = defineStore('readingSettings', () => {
           sharpenThreshold: sharpenThreshold.value,
         }),
       )
+    } catch {
+      /* 隐私模式或空间不足时忽略写失败 */
+    }
+  }
+
+  watch(
+    [brightness, contrast, warmth, invert, loupeZoom, sharpen, sharpenStrength, sharpenRadius, sharpenThreshold],
+    () => {
+      clearTimeout(saveTimer)
+      saveTimer = window.setTimeout(persistNow, 200)
     },
   )
 
@@ -80,6 +92,7 @@ export const useReadingSettings = defineStore('readingSettings', () => {
     sharpenStrength.value = defaults.sharpenStrength
     sharpenRadius.value = defaults.sharpenRadius
     sharpenThreshold.value = defaults.sharpenThreshold
+    persistNow()
   }
 
   return {

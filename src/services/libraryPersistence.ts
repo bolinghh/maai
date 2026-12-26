@@ -1,6 +1,7 @@
 import Dexie from 'dexie'
 import type { Bookmark, Comic, ComicSource, ReadingSession } from '../types'
 import { makeSourceId, makeSourceKey, isImage } from '../utils/library'
+import { upsertNativeComics, useSqliteLibrary } from './nativeLibraryDb'
 
 // 持久化 input 类型导入的「原始文件字节」。浏览器无法持久化 File/Blob 对象
 // (本环境开启 COOP/COEP 后尤甚, 直接 put 会抛 DataCloneError), 但 ArrayBuffer
@@ -118,7 +119,7 @@ export function toPersistable(c: Comic): Comic {
   } else if (s.type === 'fsa-file') {
     source = { type: 'fsa-file', filePaths: s.filePaths || (s.fileHandles || []).map((h: any) => h.name), signature: s.signature, status: s.status }
   } else if (s.type === 'native-dir') {
-    source = { type: s.type, rootPath: s.rootPath, pagePaths: s.pagePaths ? [...s.pagePaths] : [], signature: s.signature, status: s.status }
+    source = { type: s.type, rootPath: s.rootPath, pagePaths: s.pagePaths ? [...s.pagePaths] : undefined, signature: s.signature, status: s.status }
   } else if (s.type === 'native-file') {
     source = { type: s.type, path: s.path, signature: s.signature, status: s.status }
   } else {
@@ -134,6 +135,7 @@ export function toPersistable(c: Comic): Comic {
     title: c.title,
     format: c.format,
     cover: c.cover,
+    coverRev: c.coverRev,
     addedAt: c.addedAt,
     lastReadAt: c.lastReadAt,
     lastPosition: c.lastPosition,
@@ -145,6 +147,9 @@ export function toPersistable(c: Comic): Comic {
     contentSignature: c.contentSignature,
     favorite: c.favorite,
     series: c.series,
+    author: c.author,
+    summary: c.summary,
+    language: c.language,
     pageMode: c.pageMode,
     pageDir: c.pageDir,
     readMode: c.readMode,
@@ -176,7 +181,46 @@ function metaOnly(c: Comic): Comic {
   }
 }
 
+export function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(blob)
+  })
+}
+
+export async function safePutBulk(comics: Comic[]): Promise<boolean> {
+  if (!comics.length) return true
+  if (useSqliteLibrary()) {
+    try {
+      const payload = comics.map((c) => toPersistable(c))
+      const revs = await upsertNativeComics(payload)
+      for (const comic of comics) {
+        if (revs[comic.id]) comic.coverRev = revs[comic.id]
+        if (comic.cover?.startsWith('data:')) comic.cover = undefined
+        if (comic.source.type === 'native-dir' && comic.source.pagePaths?.length) {
+          comic.totalPages ||= comic.source.pagePaths.length
+          comic.source.pagePaths = undefined
+        }
+      }
+      return true
+    } catch (err) {
+      console.error('[library] SQLite 批量写入失败:', err)
+      return false
+    }
+  }
+  let ok = true
+  for (const comic of comics) {
+    if (!(await safePut(comic))) ok = false
+  }
+  return ok
+}
+
 export async function safePut(comic: Comic): Promise<boolean> {
+  if (useSqliteLibrary()) {
+    return safePutBulk([comic])
+  }
   const persisted = toPersistable(comic)
   const coverUrl = comic.cover?.startsWith('data:') ? comic.cover : null
   try {
@@ -273,6 +317,10 @@ export async function readBrowserPage(comicId: string, index: number): Promise<F
 
 export async function deleteBrowserPages(comicId: string): Promise<void> {
   await cachedPages.where('comicId').equals(comicId).delete()
+}
+export async function deleteBrowserPagesBulk(comicIds: string[]): Promise<void> {
+  if (!comicIds.length) return
+  await cachedPages.where('comicId').anyOf(comicIds).delete()
 }
 
 export async function clearBrowserPages(): Promise<void> {

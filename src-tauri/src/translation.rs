@@ -1,7 +1,37 @@
 use serde_json::Value;
-use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
+};
 use tokio::sync::oneshot;
 use std::future::Future;
+
+static ACTIVE_LOCAL_OCR: AtomicUsize = AtomicUsize::new(0);
+
+pub fn active_local_ocr_requests() -> usize {
+    ACTIVE_LOCAL_OCR.load(Ordering::Relaxed)
+}
+
+struct LocalOcrActivityGuard;
+
+impl LocalOcrActivityGuard {
+    fn enter() -> Self {
+        ACTIVE_LOCAL_OCR.fetch_add(1, Ordering::Relaxed);
+        crate::ocr::touch_ocr_activity();
+        Self
+    }
+}
+
+impl Drop for LocalOcrActivityGuard {
+    fn drop(&mut self) {
+        ACTIVE_LOCAL_OCR.fetch_sub(1, Ordering::Relaxed);
+        crate::ocr::touch_ocr_activity();
+    }
+}
 
 const TOMBSTONE_TTL: Duration = Duration::from_secs(60);
 const MAX_TOMBSTONES: usize = 256;
@@ -77,6 +107,7 @@ fn service_endpoint(kind: &str, endpoint: &str) -> Result<reqwest::Url, String> 
     }
     let valid = match kind {
         "ocr" => local && matches!(url.scheme(), "http" | "https") && url.path().ends_with("/ocr"),
+        "panels" => local && matches!(url.scheme(), "http" | "https") && url.path().ends_with("/panels"),
         "health" => local && matches!(url.scheme(), "http" | "https") && url.path().ends_with("/health"),
         "ocr-model" => local && matches!(url.scheme(), "http" | "https") && url.path() == "/models/prepare",
         "mymemory" => url.as_str() == "https://api.mymemory.translated.net/get",
@@ -111,7 +142,8 @@ async fn send_service(kind: String, mut endpoint: reqwest::Url, payload: String,
         let region = extra.get("region").and_then(Value::as_str).filter(|value| value.len() < 80 && value.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-')).ok_or("腾讯云地域无效。")?;
         request = request.header("Authorization", authorization).header("X-TC-Action", "TextTranslate").header("X-TC-Version", "2018-03-21").header("X-TC-Timestamp", timestamp).header("X-TC-Region", region);
     }
-    let local = kind == "ocr" || kind == "ocr-model";
+    let local = kind == "ocr" || kind == "ocr-model" || kind == "panels";
+    let _local_guard = local.then(LocalOcrActivityGuard::enter);
     let response = request.send().await.map_err(|_| if local { "无法连接本地 OCR，请先启动本地 OCR 服务。".to_string() } else { "无法连接翻译服务，请检查地址和网络。".to_string() })?;
     read_bounded_json(
         response,
@@ -142,6 +174,7 @@ async fn read_bounded_json(
 #[tauri::command]
 pub async fn local_ocr_health(endpoint: String) -> Result<Value, String> {
     let url = service_endpoint("health", &endpoint)?;
+    crate::ocr::touch_ocr_activity();
     let response = shared_client(true)?.get(url).timeout(Duration::from_secs(5)).send().await.map_err(|_| "无法连接本地 OCR。".to_string())?;
     read_bounded_json(response, Some("本地 OCR 未就绪。请启动服务、检查模型下载或缩小框选范围。".into()), |_| "读取服务结果失败，请重试。".to_string(), "服务未返回有效的 JSON 响应。").await
 }

@@ -10,14 +10,37 @@ export interface DialogOptions {
   danger?: boolean
 }
 
+export interface PromptOptions {
+  signal?: AbortSignal
+  title?: string
+  message: string
+  placeholder?: string
+  inputType?: 'text' | 'password'
+  defaultValue?: string
+  confirmText?: string
+  cancelText?: string
+  checkboxLabel?: string
+  defaultChecked?: boolean
+}
+
+export interface PromptResult {
+  value: string
+  checked: boolean
+}
+
 interface DialogState {
-  kind: 'confirm' | 'alert'
+  kind: 'confirm' | 'alert' | 'prompt'
   visible: boolean
   title: string
   message: string
   confirmText: string
   cancelText: string
   danger: boolean
+  inputType: 'text' | 'password'
+  inputValue: string
+  placeholder: string
+  checkboxLabel: string
+  checked: boolean
   resolve: ((value: boolean) => void) | null
 }
 
@@ -31,22 +54,29 @@ const state = reactive<DialogState>({
   confirmText: '',
   cancelText: '',
   danger: false,
+  inputType: 'text',
+  inputValue: '',
+  placeholder: '',
+  checkboxLabel: '',
+  checked: false,
   resolve: null,
 })
 
-function open(kind: 'confirm' | 'alert', opts: DialogOptions): Promise<boolean> {
+function open(kind: 'confirm' | 'alert' | 'prompt', opts: DialogOptions & Partial<PromptOptions>): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     if (opts.signal?.aborted) { resolve(false); return }
-    // 已有对话框未关闭时, 用带原因的方式结算它: 调用方能通过 lastDialogCloseReason() 区分
-    // 「被新对话框顶替(preempted)」与「用户点了取消(cancel)」。返回值仍为 false,
-    // 使 `if (await confirmDialog(...))` 这类常见写法不会把顶替误判成确认。
     if (state.resolve) settle(false, 'preempted')
     state.kind = kind
-    state.title = opts.title || (kind === 'confirm' ? '请确认' : '提示')
+    state.title = opts.title || (kind === 'prompt' ? '请输入' : kind === 'confirm' ? '请确认' : '提示')
     state.message = opts.message
-    state.confirmText = opts.confirmText || (kind === 'confirm' ? '确定' : '好的')
+    state.confirmText = opts.confirmText || (kind === 'confirm' || kind === 'prompt' ? '确定' : '好的')
     state.cancelText = opts.cancelText || '取消'
     state.danger = !!opts.danger
+    state.inputType = opts.inputType || 'text'
+    state.inputValue = opts.defaultValue || ''
+    state.placeholder = opts.placeholder || ''
+    state.checkboxLabel = opts.checkboxLabel || ''
+    state.checked = !!opts.defaultChecked
     const abort = () => { if (state.resolve === complete) settle(false, 'dismiss') }
     const complete = (value: boolean) => { opts.signal?.removeEventListener('abort', abort); resolve(value) }
     state.resolve = complete
@@ -76,6 +106,12 @@ export function confirmDialog(opts: DialogOptions | string): Promise<boolean> {
 /** 替代 window.alert —— 返回 Promise<void> */
 export async function alertDialog(opts: DialogOptions | string): Promise<void> {
   await open('alert', typeof opts === 'string' ? { message: opts } : opts)
+}
+
+/** 主题化输入弹窗（支持密码输入与可选记住复选框） */
+export async function promptDialog(opts: PromptOptions): Promise<PromptResult | null> {
+  const ok = await open('prompt', opts)
+  return ok ? { value: state.inputValue, checked: state.checked } : null
 }
 
 /** 对话框关闭原因: confirm/cancel 为用户操作, dismiss 为点击遮罩/Esc, preempted 为被新对话框顶替 */

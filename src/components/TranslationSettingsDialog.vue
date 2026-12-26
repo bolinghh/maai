@@ -4,6 +4,8 @@ import { translationProviders, useTranslationSettings, providerCredentialKey } f
 import { getStoredCredential } from '../services/credentials'
 import { checkLocalOCR, manageOptionalPack, prepareLocalOCR, translateBlocks } from '../services/translation'
 import { isTauri } from '@tauri-apps/api/core'
+import { open as openNativeDialog } from '@tauri-apps/plugin-dialog'
+import { getOCRRuntimeStatus, installOCRRuntimePack, removeOCRRuntimePack, type OcrRuntimeStatus } from '../services/ocrRuntime'
 import { validateTranslationConfig } from '../services/translationProviders'
 import type { OptionalPackStatus, TranslationConfig } from '../types/translation'
 import { useOverlayFocus } from '../composables/useOverlayFocus'
@@ -16,15 +18,66 @@ const endpoint = ref(''), model = ref(''), apiKey = ref(''), indexEndpoint = ref
 const provider = ref<TranslationConfig['provider']>('mymemory'), ocrEndpoint = ref(''), secretId = ref(''), region = ref('ap-guangzhou'), email = ref(''), rememberCredentials = ref(false)
 const checking = ref(false), ocrStatus = ref('')
 const optionalPacks = ref<Record<string, OptionalPackStatus>>({}), packBusy = ref<Record<string, boolean>>({}), packError = ref('')
-const enableCtd = ref(true), enableLama = ref(true)
+const enableCtd = ref(true), enableMangaOcr = ref(true), enableLama = ref(true)
 const executionProvider = ref<'auto' | 'gpu' | 'cpu'>('auto')
 const gpuHint = ref('')
 let packController: AbortController | null = null
 const packList = computed(() => [
   optionalPacks.value.ctd || { id: 'ctd' as const, name: '漫画文字检测器 (CTD)', description: '提升竖排、手写体、拟声词及无边框文字的检测召回率，并提供像素级文字掩码。', bytes: 94_669_756, installed: false, state: 'not_installed' as const, stage: '未检测（约 90 MB）', downloadedBytes: 0, totalBytes: 94_669_756 },
+  optionalPacks.value.manga_ocr || { id: 'manga_ocr' as const, name: '日漫专用识别模型 (MangaOCR)', description: '专为日本漫画竖排、手写体及花体字优化的本地 ViT+Transformer 识别模型（约 111 MB）。', bytes: 116_619_775, installed: false, state: 'not_installed' as const, stage: '未检测（约 111 MB）', downloadedBytes: 0, totalBytes: 116_619_775 },
   optionalPacks.value.lama || { id: 'lama' as const, name: '复杂背景修复模型 (LaMa)', description: '仅对复杂网点或画面背景文字区域进行局部 AI 去字修复（512×512 CPU 推理）。', bytes: 208_044_816, installed: false, state: 'not_installed' as const, stage: '未检测（约 198 MB）', downloadedBytes: 0, totalBytes: 208_044_816 },
 ])
 const native = isTauri(), preparing = ref(false), testing = ref(false), testStatus = ref('')
+const runtimeStatus = ref<OcrRuntimeStatus | null>(null)
+const runtimeBusy = ref(false)
+const runtimeMessage = ref('')
+const runtimeSourceLabel: Record<OcrRuntimeStatus['source'], string> = {
+  appdata: '已安装独立扩展包',
+  bundled: '随安装包内置',
+  portable: '便携目录已就绪',
+  dev: '开发环境 Python OCR',
+  none: '未安装',
+}
+async function refreshRuntimeStatus() {
+  if (!native) return
+  try {
+    runtimeStatus.value = await getOCRRuntimeStatus()
+  } catch {
+    runtimeStatus.value = null
+  }
+}
+async function importRuntimePack(directory: boolean) {
+  if (!native || runtimeBusy.value) return
+  const selected = await openNativeDialog({
+    multiple: false,
+    directory,
+    ...(directory ? {} : { filters: [{ name: 'OCR 扩展包', extensions: ['zip'] }] }),
+  })
+  if (typeof selected !== 'string' || !selected) return
+  runtimeBusy.value = true
+  runtimeMessage.value = directory ? '正在导入 ocr-runtime 目录…' : '正在解压并校验 OCR 扩展包…'
+  try {
+    runtimeStatus.value = await installOCRRuntimePack(selected)
+    runtimeMessage.value = 'OCR 运行时扩展包导入完成，升级主程序后无需重复导入。'
+  } catch (cause) {
+    runtimeMessage.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    runtimeBusy.value = false
+  }
+}
+async function uninstallRuntimePack() {
+  if (!native || runtimeBusy.value) return
+  runtimeBusy.value = true
+  runtimeMessage.value = '正在卸载独立 OCR 扩展包…'
+  try {
+    runtimeStatus.value = await removeOCRRuntimePack()
+    runtimeMessage.value = '已卸载独立 OCR 扩展包。'
+  } catch (cause) {
+    runtimeMessage.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    runtimeBusy.value = false
+  }
+}
 const modelNames: Record<string, string> = { auto: 'japan', ja: 'japan', en: 'en', ko: 'korean', 'zh-Hans': 'ch', 'zh-Hant': 'chinese_cht', fr: 'latin', es: 'latin', de: 'latin' }
 let testController: AbortController | null = null
 const selected = computed(() => translationProviders.find((item) => item.value === provider.value)!)
@@ -32,7 +85,7 @@ let checkController: AbortController | null = null
 const overlay = useOverlayFocus(open, dialog)
 watch(() => props.modelValue, (value) => {
   open.value = value
-  if (value) { provider.value = settings.provider; ocrEndpoint.value = settings.ocrEndpoint; endpoint.value = settings.endpoint; model.value = settings.model; apiKey.value = settings.apiKey; indexEndpoint.value = settings.indexEndpoint; indexModel.value = settings.indexModel; indexApiKey.value = settings.indexApiKey; jsonMode.value = settings.jsonMode; secretId.value = settings.secretId; region.value = settings.region; email.value = settings.email; rememberCredentials.value = settings.rememberCredentials; enableCtd.value = settings.ocrDetector !== 'rapidocr'; enableLama.value = settings.ocrInpainter !== 'telea'; executionProvider.value = settings.ocrExecutionProvider; error.value = ''; ocrStatus.value = ''; testStatus.value = ''; packError.value = ''; packBusy.value = {} }
+  if (value) { void settings.loadStoredCredentials().then(() => { if (!open.value) return; if (!apiKey.value && settings.apiKey) apiKey.value = settings.apiKey; if (!indexApiKey.value && settings.indexApiKey) indexApiKey.value = settings.indexApiKey; if (!email.value && settings.email) email.value = settings.email }).catch(() => undefined); provider.value = settings.provider; ocrEndpoint.value = settings.ocrEndpoint; endpoint.value = settings.endpoint; model.value = settings.model; apiKey.value = settings.apiKey; indexEndpoint.value = settings.indexEndpoint; indexModel.value = settings.indexModel; indexApiKey.value = settings.indexApiKey; jsonMode.value = settings.jsonMode; secretId.value = settings.secretId; region.value = settings.region; email.value = settings.email; rememberCredentials.value = settings.rememberCredentials; enableCtd.value = settings.ocrDetector !== 'rapidocr'; enableMangaOcr.value = settings.ocrRecognizer !== 'rapidocr'; enableLama.value = settings.ocrInpainter !== 'telea'; executionProvider.value = settings.ocrExecutionProvider; error.value = ''; ocrStatus.value = ''; testStatus.value = ''; packError.value = ''; packBusy.value = {}; runtimeMessage.value = ''; void refreshRuntimeStatus() }
 }, { immediate: true })
 function close() { checkController?.abort(); testController?.abort(); packController?.abort(); checkController = null; packController = null; preparing.value = false; checking.value = false; testing.value = false; packBusy.value = {}; emit('update:modelValue', false) }
 async function changeProvider(event: Event) {
@@ -59,7 +112,7 @@ async function checkOCR() {
   } catch (cause) { if (open.value && checkController === control) ocrStatus.value = native ? `OCR 未就绪：${cause instanceof Error ? cause.message : String(cause)}。可重试启动。` : '未连接到本机 OCR。浏览器模式请先运行 ocr/start-ocr.cmd；开发环境首次使用需运行 setup-ocr.cmd。' }
   finally { window.clearTimeout(timeout); if (checkController === control) checking.value = false }
 }
-function draftConfig(): TranslationConfig { return { provider: provider.value, ocrEndpoint: ocrEndpoint.value, ocrDetector: enableCtd.value ? 'auto' : 'rapidocr', ocrInpainter: enableLama.value ? 'auto' : 'telea', ocrExecutionProvider: executionProvider.value, endpoint: provider.value === 'indextranslate' ? indexEndpoint.value : endpoint.value, model: provider.value === 'indextranslate' ? indexModel.value : model.value, apiKey: provider.value === 'indextranslate' ? indexApiKey.value : apiKey.value, secretId: secretId.value, region: region.value, email: email.value, jsonMode: jsonMode.value, sourceLanguage: props.sourceLanguage === 'auto' ? 'ja' : props.sourceLanguage, targetLanguage: 'zh-Hans', readingDirection: 'rtl' } }
+function draftConfig(): TranslationConfig { return { provider: provider.value, ocrEndpoint: ocrEndpoint.value, ocrDetector: enableCtd.value ? 'auto' : 'rapidocr', ocrRecognizer: enableMangaOcr.value ? 'auto' : 'rapidocr', ocrInpainter: enableLama.value ? 'auto' : 'telea', ocrExecutionProvider: executionProvider.value, endpoint: provider.value === 'indextranslate' ? indexEndpoint.value : endpoint.value, model: provider.value === 'indextranslate' ? indexModel.value : model.value, apiKey: provider.value === 'indextranslate' ? indexApiKey.value : apiKey.value, secretId: secretId.value, region: region.value, email: email.value, jsonMode: jsonMode.value, sourceLanguage: props.sourceLanguage === 'auto' ? 'ja' : props.sourceLanguage, targetLanguage: 'zh-Hans', readingDirection: 'rtl' } }
 async function onOptionalToggle(event: Event) {
   if (!(event.target as HTMLDetailsElement).open || Object.keys(optionalPacks.value).length) return
   const control = new AbortController()
@@ -71,7 +124,7 @@ async function onOptionalToggle(event: Event) {
     if (!control.signal.aborted) packError.value = '请先连接或启动本地 OCR，再管理可选增强模型。'
   }
 }
-async function downloadOptional(pack: 'ctd' | 'lama') {
+async function downloadOptional(pack: 'ctd' | 'lama' | 'manga_ocr') {
   packController?.abort()
   const control = new AbortController(); packController = control
   packError.value = ''; packBusy.value = { ...packBusy.value, [pack]: true }
@@ -99,7 +152,7 @@ async function downloadOptional(pack: 'ctd' | 'lama') {
     if (packController === control) packBusy.value = { ...packBusy.value, [pack]: false }
   }
 }
-async function deleteOptional(pack: 'ctd' | 'lama') {
+async function deleteOptional(pack: 'ctd' | 'lama' | 'manga_ocr') {
   packController?.abort()
   const control = new AbortController(); packController = control
   packError.value = ''; packBusy.value = { ...packBusy.value, [pack]: true }
@@ -151,7 +204,7 @@ onBeforeUnmount(() => { checkController?.abort(); testController?.abort(); packC
 async function save() {
   try {
     validateTranslationConfig(draftConfig())
-    settings.provider = provider.value; settings.ocrEndpoint = ocrEndpoint.value.trim(); settings.ocrDetector = enableCtd.value ? 'auto' : 'rapidocr'; settings.ocrInpainter = enableLama.value ? 'auto' : 'telea'; settings.ocrExecutionProvider = executionProvider.value; settings.secretId = secretId.value.trim(); settings.region = region.value.trim(); settings.email = email.value.trim()
+    settings.provider = provider.value; settings.ocrEndpoint = ocrEndpoint.value.trim(); settings.ocrDetector = enableCtd.value ? 'auto' : 'rapidocr'; settings.ocrRecognizer = enableMangaOcr.value ? 'auto' : 'rapidocr'; settings.ocrInpainter = enableLama.value ? 'auto' : 'telea'; settings.ocrExecutionProvider = executionProvider.value; settings.secretId = secretId.value.trim(); settings.region = region.value.trim(); settings.email = email.value.trim()
     settings.endpoint = endpoint.value.trim(); settings.model = model.value.trim(); settings.apiKey = apiKey.value.trim(); settings.indexEndpoint = indexEndpoint.value.trim(); settings.indexModel = indexModel.value.trim(); settings.indexApiKey = indexApiKey.value.trim(); settings.jsonMode = jsonMode.value; settings.rememberCredentials = rememberCredentials.value
     try { await settings.persistCredentials() } catch (cause) { error.value = cause instanceof Error ? cause.message : '无法保存系统凭据。'; return }
     close()
@@ -171,7 +224,22 @@ async function save() {
           <label for="translation-ocr">本地 OCR 地址</label>
           <input id="translation-ocr" v-model="ocrEndpoint" type="url" class="translation-input" placeholder="http://127.0.0.1:8876" autocomplete="off" required />
           <div class="translation-row flex-wrap"><button type="button" class="comic-btn" :disabled="checking || preparing" @click="checkOCR">{{ checking ? '检测中…' : '检测 OCR' }}</button><button v-if="native" type="button" class="comic-btn" :disabled="checking || preparing" @click="startOCR">启动 OCR</button><button type="button" class="comic-btn" :disabled="checking || preparing" @click="prepareModel">{{ preparing ? '模型准备中…' : '准备所选语言模型' }}</button></div>
-          <p class="translation-muted">{{ native ? '桌面版已内置 OCR，首次识别时自动启动。日语、英语和简体中文模型无需下载；其他语言首次使用时联网准备。' : '浏览器模式需启动独立的本机 OCR 服务。' }}自动模式使用日语模型；OCR 离线可用，文字翻译仍取决于所选服务。</p>
+          <p class="translation-muted">{{ native ? '桌面版支持轻量主程序 + 独立 OCR 扩展包（或离线完整版内置 OCR）；首次识别时自动启动。日语、英语和简体中文模型无需额外下载，其他语言首次使用时联网准备。' : '浏览器模式需启动独立的本机 OCR 服务。' }}自动模式使用日语模型；OCR 离线可用，文字翻译仍取决于所选服务。</p>
+          <div v-if="native && runtimeStatus" class="rounded-lg border border-[color:var(--line)] bg-[color:var(--canvas)] p-3 space-y-2">
+            <div class="translation-row justify-between flex-wrap">
+              <strong class="text-xs">本地 OCR 运行时</strong>
+              <span class="text-xs" :class="runtimeStatus.installed ? 'text-[color:var(--accent)] font-semibold' : 'text-[color:var(--danger)] font-semibold'">{{ runtimeSourceLabel[runtimeStatus.source] }}</span>
+            </div>
+            <p class="translation-muted text-xs">
+              {{ runtimeStatus.installed ? '扩展包保存在本机用户数据目录或程序目录中，后续升级主程序无需重复打包或安装。' : '当前为轻量安装包，尚未导入 OCR 运行时。可导入独立扩展包（.zip）或已解出的 ocr-runtime 目录。' }}
+            </p>
+            <div class="translation-row flex-wrap">
+              <button type="button" class="comic-btn !py-1.5 text-xs" :disabled="runtimeBusy || checking" @click="importRuntimePack(false)">{{ runtimeBusy ? '处理中…' : '导入扩展包 (.zip)' }}</button>
+              <button type="button" class="comic-btn !py-1.5 text-xs" :disabled="runtimeBusy || checking" @click="importRuntimePack(true)">选择 ocr-runtime 目录</button>
+              <button v-if="runtimeStatus.removable" type="button" class="comic-btn comic-btn--ghost !py-1.5 text-xs text-[color:var(--danger)]" :disabled="runtimeBusy || checking" @click="uninstallRuntimePack">卸载扩展包</button>
+            </div>
+            <p v-if="runtimeMessage" class="translation-muted text-xs" role="status">{{ runtimeMessage }}</p>
+          </div>
           <p v-if="ocrStatus" class="translation-muted" role="status">{{ ocrStatus }}</p>
           <p v-if="gpuHint" class="translation-muted text-xs" role="status">{{ gpuHint }}</p>
           <label for="translation-ocr-device">OCR 推理设备</label>
@@ -193,6 +261,7 @@ async function save() {
                 <button v-if="!pack.installed" type="button" class="comic-btn" :disabled="packBusy[pack.id] || pack.state === 'downloading'" @click="downloadOptional(pack.id)">{{ pack.state === 'downloading' ? '下载中…' : `下载（${Math.round(pack.bytes / (1024 * 1024))} MB）` }}</button>
                 <button v-else type="button" class="comic-btn" :disabled="packBusy[pack.id]" @click="deleteOptional(pack.id)">删除模型</button>
                 <label v-if="pack.id === 'ctd'" class="translation-row text-sm"><input v-model="enableCtd" type="checkbox" />启用 CTD 检测（已下载时）</label>
+                <label v-else-if="pack.id === 'manga_ocr'" class="translation-row text-sm"><input v-model="enableMangaOcr" type="checkbox" />启用 MangaOCR 日语识别（已下载时）</label>
                 <label v-else class="translation-row text-sm"><input v-model="enableLama" type="checkbox" />启用 LaMa 修复（已下载时）</label>
               </div>
             </div>

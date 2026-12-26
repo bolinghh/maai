@@ -358,7 +358,7 @@ def result_blocks(result, image, direction, language=None, raw_mask=None, inpain
         final_groups.extend(split_unbounded_group(group))
 
     lama_active = inpainter in ("auto", "lama") and (ocr_inpaint.get_lama_session(execution_provider=execution_provider) is not None)
-    patch_budget = {"remaining": 360_000 if lama_active else 180_000, "lama_remaining": 8 if lama_active else 0}
+    patch_budget = {"remaining": 1_200_000 if lama_active else 240_000, "lama_remaining": 24 if lama_active else 0}
     blocks = []
     for group in final_groups:
         vertical = vertical_layout(group)

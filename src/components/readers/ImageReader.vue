@@ -4,11 +4,14 @@ import type { Comic, ReaderFile, ReaderUiState } from '../../types'
 import { useImagePageUrls } from '../../composables/useImagePageUrls'
 import { useReaderCore } from '../../composables/useReaderCore'
 import { useReadingSettings } from '../../stores/settings'
-import { sharpenFileToUrl } from '../../utils/sharpen'
+import { useTranslationSettings } from '../../stores/translation'
+import { detectPagePanels } from '../../services/translation'
+import { detectAutoCropBoxFromImage, detectAutoCropBoxFromSource, type AutoCropBox } from '../../utils/autoCrop'
 import { pagedIndexFromWebtoon, webtoonWindow, FenwickTree } from '../../utils/readerState'
 import TranslationLayer from '../TranslationLayer.vue'
+import SharpenCanvas from './SharpenCanvas.vue'
 import type { TranslationActivation, TranslationLayerState, TranslationRect, TranslationSelection } from '../../types/translation'
-import { frameFromBlob, throwIfAborted } from '../../utils/translationImage'
+import { encodeTranslationFrame, frameFromBlob, normalizeRect, throwIfAborted } from '../../utils/translationImage'
 
 const props = defineProps<{ comic: Comic; files: ReaderFile[]; initialPage?: number | null; translation?: TranslationLayerState; loupeActive?: boolean }>()
 const emit = defineEmits<{
@@ -17,6 +20,8 @@ const emit = defineEmits<{
   (e: 'translation-select', value: TranslationActivation): void
   (e: 'translation-region', value: TranslationSelection): void
   (e: 'translation-typeset-move', value: { pageIndex: number; blockId: string; layoutRect: TranslationRect }): void
+  (e: 'translation-block-delete', value: { pageIndex: number; blockId: string }): void
+  (e: 'translation-block-edit-done'): void
 }>()
 
 // 按需创建/回收 blob URL: 不一次性为所有图片 createObjectURL, 只在使用范围内持有,
@@ -26,6 +31,8 @@ type PageFrame = { index: number; url: string }
 const pageBuffers = shallowRef<PageFrame[][]>([[], []])
 const activeBuffer = ref(0)
 const bufferImages = [new Map<number, HTMLImageElement>(), new Map<number, HTMLImageElement>()]
+const webtoonImages = new Map<number, HTMLImageElement>()
+const cropBoxes = reactive(new Map<number, AutoCropBox>())
 const preloadImages = new Map<number, { url: string; image: HTMLImageElement; ready: Promise<void> }>()
 const pageLoading = ref(false)
 const loadingHint = ref(false)
@@ -35,13 +42,57 @@ let pageGeneration = 0
 let disposed = false
 function holdsUrl(url: string) { return pageBuffers.value.some((pages) => pages.some((page) => page.url === url)) }
 const pageSources = useImagePageUrls({
-  files: () => props.files, autoCrop: () => !!props.comic.autoCrop, disposed: () => disposed,
+  files: () => props.files, disposed: () => disposed,
   holdsUrl, inActiveRange,
   onRelease: index => { preloadImages.delete(index); loadedPages.delete(index) },
   onClear: () => preloadImages.clear(),
 })
-const { urlCache, urlFor, ensurePageUrl, releaseUrl, releaseAllUrls, flushRetiredUrls, materialize } = pageSources
+const { urlCache, urlFor, ensurePageUrl, releaseUrl, releaseAllUrls, flushRetiredUrls } = pageSources
+
+function activeCrop(index: number): AutoCropBox | null {
+  if (!props.comic.autoCrop) return null
+  const box = cropBoxes.get(index)
+  return box?.cropped ? box : null
+}
+
+function croppedImgStyle(index: number): Record<string, string> | undefined {
+  const crop = activeCrop(index)
+  if (!crop) return undefined
+  return {
+    position: 'absolute',
+    maxWidth: 'none',
+    maxHeight: 'none',
+    width: `${(crop.naturalWidth / crop.width) * 100}%`,
+    height: `${(crop.naturalHeight / crop.height) * 100}%`,
+    left: `${(-crop.x / crop.width) * 100}%`,
+    top: `${(-crop.y / crop.height) * 100}%`,
+  }
+}
+
+function getBufferImage(slot: number, index: number): HTMLImageElement | null {
+  return bufferImages[slot]?.get(index) || null
+}
+
+function setWebtoonImage(page: number, el: unknown) {
+  const next = (el as HTMLImageElement | null) || undefined
+  if (webtoonImages.get(page) === next) return
+  if (next) webtoonImages.set(page, next)
+  else webtoonImages.delete(page)
+}
+
+function getWebtoonImage(index: number): HTMLImageElement | null {
+  return webtoonImages.get(index) || null
+}
 const settings = useReadingSettings()
+const translationSettings = useTranslationSettings()
+
+// ---- 分镜引导阅读 (Guided Panel View) ----
+const panelGuide = ref(false)
+const panelIndex = ref(0)
+const currentPanels = ref<TranslationRect[]>([])
+const panelCache = new Map<string, TranslationRect[]>()
+let panelAbort: AbortController | null = null
+let pendingPanelTail = false
 
 // ---- 阅读状态 ----
 const {
@@ -53,7 +104,13 @@ const {
   comic: () => props.comic,
   initialPage: () => props.initialPage,
   onProgress: (p) => emit('progress', p),
-  onUiState: (state) => emit('ui-state', state),
+  onUiState: (state) => emit('ui-state', {
+    ...state,
+    panelGuide: panelGuide.value,
+    panelProgress: panelGuide.value && currentPanels.value.length > 0
+      ? { current: Math.min(panelIndex.value + 1, currentPanels.value.length), total: currentPanels.value.length }
+      : null,
+  }),
   onSwipeNext: () => next(),
   onSwipePrev: () => prev(),
   pinchInWebtoon: true,
@@ -123,93 +180,117 @@ const visibleIdx = computed(() => {
     : [a, b].filter((i) => i < total)
 })
 
-// ---- 轻量锐化 (canvas 带阈值 USM, 借鉴 warpsharp/MangaMeeya 的 UnsharpMask 思想) ----
-// 仅对"可见页"生成锐化结果并按索引缓存 blob URL; 切走/关闭/换参即回收, 内存有界。
-const sharpCache = reactive(new Map<number, string>())
-const sharpPending = new Map<number, number>()
-// 并发受限: 滚动进入多页时, 解码+锐化最多同时 2 个, 其余排队, 避免主线程瞬时 pile-up
-const SHARP_CONCURRENCY = 2
-const SHARP_BUDGET_BYTES = 128 * 1024 * 1024
-let sharpRunning = 0
-let sharpGeneration = 0
-const sharpQueue: { index: number; generation: number }[] = []
-function enforceSharpBudget(center: number) {
-  let bytes = [...sharpCache.keys()].reduce((sum, index) => sum + (decodedBytes[index] || UNKNOWN_PAGE_BYTES), 0)
-  const candidates = [...sharpCache.keys()]
-    .filter((index) => index !== center)
-    .sort((a, b) => Math.abs(b - center) - Math.abs(a - center))
-  while (bytes > SHARP_BUDGET_BYTES && candidates.length) {
-    const index = candidates.shift()!
-    bytes -= decodedBytes[index] || UNKNOWN_PAGE_BYTES
-    revokeSharp(index)
-  }
-}
-function pumpSharp() {
-  while (sharpRunning < SHARP_CONCURRENCY && sharpQueue.length) {
-    const job = sharpQueue.shift()!
-    const i = job.index
-    sharpRunning++
-    materialize(i).then((file) => sharpenFileToUrl(file, sharpenParams()))
-      .then((url) => {
-        if (job.generation === sharpGeneration && inActiveRange(i)) {
-          sharpCache.set(i, url)
-          enforceSharpBudget(currentIndex.value)
-        } else URL.revokeObjectURL(url)
-      })
-      .catch(() => {
-        /* 锐化失败 -> 保留原图 */
-      })
-      .finally(() => {
-        sharpRunning--
-        if (sharpPending.get(i) === job.generation) sharpPending.delete(i)
-        pumpSharp()
-      })
-  }
-}
-function sharpenParams() {
-  return {
-    radius: settings.sharpenRadius,
-    strength: settings.sharpenStrength,
-    threshold: settings.sharpenThreshold,
-  }
-}
-function revokeSharp(i: number) {
-  const u = sharpCache.get(i)
-  if (u) {
-    URL.revokeObjectURL(u)
-    sharpCache.delete(i)
-  }
-}
-function ensureSharpened(i: number) {
-  if (!settings.sharpen || i < 0 || i >= props.files.length) return
-  if (sharpCache.has(i) || sharpPending.has(i)) return
-  sharpPending.set(i, sharpGeneration)
-  sharpQueue.push({ index: i, generation: sharpGeneration })
-  pumpSharp()
-}
-function cancelSharpenWork() {
-  sharpGeneration++
-  sharpQueue.length = 0
-  sharpPending.clear()
-  sharpCache.forEach((_, index) => revokeSharp(index))
-}
-// 翻页模式: 只生成可见页, 回收其余缓存
-function syncPageSharpen() {
-  if (!settings.sharpen) {
-    sharpCache.forEach((_, k) => revokeSharp(k))
-    return
-  }
-  const vis = new Set(visibleIdx.value)
-  sharpCache.forEach((_, k) => {
-    if (!vis.has(k)) revokeSharp(k)
-  })
-  visibleIdx.value.forEach(ensureSharpened)
-}
+// ---- 轻量实时锐化 (WebGL2 单例 GPU 着色器 + Worker 兜底) ----
+// 直接基于当前可见页已解码的图像渲染到轻量 Canvas, 零 PNG/Blob 重编码与零额外 Blob 缓存。
+const rootEl = ref<HTMLElement | null>(null)
+function ensureSharpened(_i: number) {}
+function cancelSharpenWork() {}
+function syncPageSharpen() {}
 
 function clamp() {
   const max = total - (mode.value === 'double' ? Math.min(2, total) : 1)
   idx.value = Math.min(Math.max(0, idx.value), Math.max(0, max))
   if (mode.value === 'double' && total === 1) idx.value = 0
+}
+
+function syncPanelUiState() {
+  emit('ui-state', {
+    readMode: readMode.value,
+    pageMode: mode.value,
+    pageDir: dir.value,
+    fit: fit.value,
+    zoom: readMode.value === 'webtoon' ? webtoonScale.value : scale.value,
+    panelGuide: panelGuide.value,
+    panelProgress: panelGuide.value && currentPanels.value.length > 0
+      ? { current: Math.min(panelIndex.value + 1, currentPanels.value.length), total: currentPanels.value.length }
+      : null,
+  })
+}
+
+async function loadPanelsForCurrentPage(jumpToLast = false) {
+  panelAbort?.abort()
+  if (!panelGuide.value || readMode.value !== 'page' || mode.value !== 'single') {
+    currentPanels.value = []
+    panelIndex.value = 0
+    syncPanelUiState()
+    return
+  }
+  const page = idx.value
+  const cacheKey = `${page}:${dir.value}:${!!props.comic.autoCrop}`
+  const cached = panelCache.get(cacheKey)
+  if (cached) {
+    currentPanels.value = cached
+    panelIndex.value = jumpToLast && cached.length ? cached.length - 1 : 0
+    syncPanelUiState()
+    return
+  }
+  const control = new AbortController()
+  panelAbort = control
+  try {
+    const frame = await capturePage(page, control.signal)
+    if (control.signal.aborted || disposed || idx.value !== page || !panelGuide.value) return
+    const panels = await detectPagePanels(frame, translationSettings.ocrEndpoint, dir.value, control.signal)
+    if (control.signal.aborted || disposed || idx.value !== page || !panelGuide.value) return
+    panelCache.set(cacheKey, panels)
+    currentPanels.value = panels
+    panelIndex.value = jumpToLast && panels.length ? panels.length - 1 : 0
+    syncPanelUiState()
+  } catch {
+    if (!control.signal.aborted) {
+      currentPanels.value = []
+      panelIndex.value = 0
+      syncPanelUiState()
+    }
+  }
+}
+
+function togglePanelGuide() {
+  panelGuide.value = !panelGuide.value
+  if (panelGuide.value) {
+    if (readMode.value === 'webtoon') {
+      readMode.value = 'page'
+      lib.setReadMode(props.comic.id, 'page')
+    }
+    if (mode.value === 'double') {
+      mode.value = 'single'
+      lib.setPageMode(props.comic.id, 'single')
+    }
+    resetZoom()
+    void loadPanelsForCurrentPage(false)
+  } else {
+    panelAbort?.abort()
+    currentPanels.value = []
+    panelIndex.value = 0
+  }
+  syncPanelUiState()
+}
+
+const activePanelRect = computed<TranslationRect | null>(() => {
+  if (!panelGuide.value || readMode.value !== 'page' || mode.value !== 'single' || !currentPanels.value.length) return null
+  return currentPanels.value[Math.min(panelIndex.value, currentPanels.value.length - 1)] || null
+})
+
+function pageTransformStyle(pageIndex: number) {
+  if (panelGuide.value && activePanelRect.value && pageIndex === idx.value && scale.value === 1) {
+    const p = activePanelRect.value
+    const img = bufferImages[activeBuffer.value].get(pageIndex)
+    const box = rootEl.value
+    if (img && box && img.clientWidth > 0 && img.clientHeight > 0 && box.clientWidth > 0 && box.clientHeight > 0) {
+      const pw = img.clientWidth * p.width
+      const ph = img.clientHeight * p.height
+      const targetScale = Math.min(3.2, Math.max(1, Math.min((box.clientWidth * 0.88) / Math.max(1, pw), (box.clientHeight * 0.88) / Math.max(1, ph))))
+      const offsetX = (0.5 - (p.x + p.width / 2)) * img.clientWidth * targetScale
+      const offsetY = (0.5 - (p.y + p.height / 2)) * img.clientHeight * targetScale
+      return {
+        transform: `translate(${Math.round(offsetX)}px, ${Math.round(offsetY)}px) scale(${targetScale.toFixed(3)}) rotate(${rotation.value}deg)`,
+        transition: 'transform .32s cubic-bezier(.16,1,.3,1)',
+      }
+    }
+  }
+  return {
+    transform: `translate(${tx.value}px, ${ty.value}px) scale(${scale.value}) rotate(${rotation.value}deg)`,
+    transition: dragging.value ? 'none' : 'transform .25s cubic-bezier(.16,1,.3,1)',
+  }
 }
 
 // ---- 导航(两种模式统一出口) ----
@@ -218,6 +299,12 @@ function next() {
     scrollEl.value?.scrollBy({ top: scrollEl.value.clientHeight * 0.9, behavior: 'smooth' })
     return
   }
+  if (panelGuide.value && mode.value === 'single' && currentPanels.value.length > 0 && panelIndex.value < currentPanels.value.length - 1) {
+    panelIndex.value++
+    syncPanelUiState()
+    return
+  }
+  pendingPanelTail = false
   if (mode.value === 'double' && autoSpread.value) {
     idx.value = alignDouble(Math.min(idx.value + 2, total - 1))
   } else {
@@ -236,6 +323,12 @@ function prev() {
     scrollEl.value?.scrollBy({ top: -scrollEl.value.clientHeight * 0.9, behavior: 'smooth' })
     return
   }
+  if (panelGuide.value && mode.value === 'single' && currentPanels.value.length > 0 && panelIndex.value > 0) {
+    panelIndex.value--
+    syncPanelUiState()
+    return
+  }
+  pendingPanelTail = panelGuide.value && idx.value > 0
   if (mode.value === 'double' && autoSpread.value) {
     idx.value = alignDouble(Math.max(0, idx.value - 2))
   } else {
@@ -313,9 +406,15 @@ function onImgLoad(i: number, e?: Event) {
 }
 function recordImageSize(i: number, img: HTMLImageElement) {
   if (!img.naturalWidth || !img.naturalHeight) return
+  if (props.comic.autoCrop && !cropBoxes.has(i)) {
+    cropBoxes.set(i, detectAutoCropBoxFromImage(img))
+  }
+  const crop = activeCrop(i)
+  const baseW = crop ? crop.width : img.naturalWidth
+  const baseH = crop ? crop.height : img.naturalHeight
   const quarterTurn = rotation.value === 90 || rotation.value === 270
-  const dispW = quarterTurn ? img.naturalHeight : img.naturalWidth
-  const dispH = quarterTurn ? img.naturalWidth : img.naturalHeight
+  const dispW = quarterTurn ? baseH : baseW
+  const dispH = quarterTurn ? baseW : baseH
   decodedBytes[i] = Math.max(1, img.naturalWidth * img.naturalHeight * 4)
   // 跨页自动合并: 记录"横向宽页"(翻页/滚动模式都记, 切模式后立即可用)
   if (autoSpread.value) {
@@ -348,6 +447,7 @@ async function predecodePage(index: number) {
   let entry = preloadImages.get(index)
   if (!entry || entry.url !== url) {
     const image = new Image()
+    image.crossOrigin = 'anonymous'
     image.src = url
     const ready = image.decode().then(() => {
       if (preloadImages.get(index)?.image === image) recordImageSize(index, image)
@@ -589,7 +689,9 @@ function setWebtoonZoom(d: number) {
 }
 
 function setBufferImage(slot: number, page: number, el: unknown) {
-  if (el) bufferImages[slot].set(page, el as HTMLImageElement)
+  const next = (el as HTMLImageElement | null) || undefined
+  if (bufferImages[slot].get(page) === next) return
+  if (next) bufferImages[slot].set(page, next)
   else bufferImages[slot].delete(page)
 }
 async function preparePageSpread() {
@@ -669,6 +771,9 @@ onBeforeUnmount(() => {
   pageGeneration++
   clearTimeout(loadingHintTimer)
   pageBuffers.value = [[], []]
+  webtoonImages.clear()
+  cropBoxes.clear()
+  panelAbort?.abort()
   jumpGeneration++
   cancelAnimationFrame(scrollRaf)
   clearTimeout(settleTimer)
@@ -693,70 +798,43 @@ watch(() => props.comic.autoSpread, () => {
   }
 })
 watch(() => props.comic.autoCrop, () => {
-  pageSources.invalidate()
-  loadedPages.clear()
-  if (readMode.value === 'webtoon') updateWindow(currentIndex.value)
-  else ensurePageModeSources()
+  panelCache.clear()
+  // Pure coordinate cropping: re-measure already mounted images in-place without invalidating URLs or re-decoding.
+  if (readMode.value === 'webtoon') {
+    for (const [index, img] of webtoonImages) recordImageSize(index, img)
+  } else {
+    for (const [index, img] of bufferImages[activeBuffer.value]) recordImageSize(index, img)
+    if (panelGuide.value) void loadPanelsForCurrentPage(false)
+  }
 })
 watch([visibleIdx, readMode], () => {
   if (readMode.value === 'webtoon') {
     pageGeneration++
     clearTimeout(loadingHintTimer)
     pageBuffers.value = [[], []]
+    if (panelGuide.value) { panelGuide.value = false; currentPanels.value = []; syncPanelUiState() }
     nextTick(gcUrls)
-  } else ensurePageModeSources()
-})
-// 锐化开关 / 参数变化 / 翻页 -> 翻页模式同步可见页; 滚动模式按当前视口重算(参数变更需清旧缓存)
-// 锐化参数/开关变化: 翻页按可见页同步; 滚动按当前窗口重建(旧参数缓存失效)
-watch(
-  [() => settings.sharpen, () => settings.sharpenStrength, () => settings.sharpenRadius, () => settings.sharpenThreshold, idx, mode],
-  () => {
-    if (readMode.value === 'webtoon') {
-      sharpCache.forEach((_, k) => revokeSharp(k))
-      if (settings.sharpen) {
-        for (let i = Math.max(winLo.value, currentIndex.value - 1); i <= Math.min(winHi.value, currentIndex.value + 1); i++) ensureSharpened(i)
-      }
-    } else {
-      syncPageSharpen()
+  } else {
+    ensurePageModeSources()
+    if (panelGuide.value) {
+      const tail = pendingPanelTail
+      pendingPanelTail = false
+      void loadPanelsForCurrentPage(tail)
     }
-  },
-)
-// 滚动窗口滑动: 窗口内生成锐化, 窗口外回收, 内存有界
-watch([winLo, winHi], () => {
-  if (readMode.value !== 'webtoon') return
-  if (settings.sharpen) {
-    for (let i = Math.max(winLo.value, currentIndex.value - 1); i <= Math.min(winHi.value, currentIndex.value + 1); i++) ensureSharpened(i)
   }
-  sharpCache.forEach((_, k) => {
-    if (Math.abs(k - currentIndex.value) > 1) revokeSharp(k)
-  })
 })
-const loupe = ref<{ src: string; left: number; top: number; bgW: number; bgH: number; bgX: number; bgY: number } | null>(null)
-const LOUPE_SIZE = 220
-
-function updateLoupe(event: PointerEvent) {
-  if (!props.loupeActive) { loupe.value = null; return }
-  const target = document.elementFromPoint(event.clientX, event.clientY)
-  const img = target instanceof HTMLImageElement ? target : null
-  if (!img || !img.complete || !img.naturalWidth || !img.currentSrc) { loupe.value = null; return }
-  const rect = img.getBoundingClientRect()
-  if (!rect.width || !rect.height) { loupe.value = null; return }
-  const zoom = settings.loupeZoom || 2.2
-  const relX = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))
-  const relY = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height))
-  const bgW = rect.width * zoom
-  const bgH = rect.height * zoom
-  const bgX = LOUPE_SIZE / 2 - relX * bgW
-  const bgY = LOUPE_SIZE / 2 - relY * bgH
-  const vw = window.innerWidth || 1200
-  const vh = window.innerHeight || 800
-  const left = Math.min(vw - LOUPE_SIZE - 12, Math.max(12, event.clientX - LOUPE_SIZE / 2))
-  const top = Math.min(vh - LOUPE_SIZE - 12, Math.max(12, event.clientY - LOUPE_SIZE / 2))
-  loupe.value = { src: img.currentSrc, left, top, bgW, bgH, bgX, bgY }
-}
-
-function clearLoupe() { loupe.value = null }
-watch(() => props.loupeActive, (active) => { if (!active) loupe.value = null })
+watch([mode, dir], () => {
+  if (panelGuide.value && mode.value !== 'single') {
+    panelGuide.value = false
+    currentPanels.value = []
+    syncPanelUiState()
+  } else if (panelGuide.value) {
+    void loadPanelsForCurrentPage(false)
+  }
+})
+onBeforeUnmount(() => {
+  clearLoupe()
+})
 
 async function capturePage(pageIndex: number, signal: AbortSignal, region?: TranslationRect) {
   throwIfAborted(signal)
@@ -765,17 +843,103 @@ async function capturePage(pageIndex: number, signal: AbortSignal, region?: Tran
   if (!url) throw new Error('页面尚未就绪，请稍后重试。')
   const response = await fetch(url, { signal })
   if (!response.ok) throw new Error('无法读取此页图像，请重新打开漫画。')
-  return frameFromBlob(await response.blob(), signal, region)
+  const blob = await response.blob()
+  throwIfAborted(signal)
+  if (!props.comic.autoCrop) return frameFromBlob(blob, signal, region)
+  const bitmap = await createImageBitmap(blob)
+  try {
+    throwIfAborted(signal)
+    let box = cropBoxes.get(pageIndex)
+    if (!box) {
+      box = detectAutoCropBoxFromSource(bitmap, bitmap.width, bitmap.height)
+      cropBoxes.set(pageIndex, box)
+    }
+    if (!box.cropped) return encodeTranslationFrame(bitmap, bitmap.width, bitmap.height, region)
+    const sub = normalizeRect(region || { x: 0, y: 0, width: 1, height: 1 })
+    const mapped: TranslationRect = {
+      x: (box.x + sub.x * box.width) / box.naturalWidth,
+      y: (box.y + sub.y * box.height) / box.naturalHeight,
+      width: (sub.width * box.width) / box.naturalWidth,
+      height: (sub.height * box.height) / box.naturalHeight,
+    }
+    return encodeTranslationFrame(bitmap, bitmap.width, bitmap.height, mapped)
+  } finally {
+    bitmap.close()
+  }
 }
+const loupe = ref<{ src: string; left: number; top: number; bgW: number; bgH: number; bgX: number; bgY: number } | null>(null)
+const LOUPE_SIZE = 220
+let loupeRaf = 0
+let loupePoint = { x: 0, y: 0 }
+
+function findLoupeImage(clientX: number, clientY: number): HTMLImageElement | null {
+  const root = rootEl.value
+  if (!root) return null
+  const selector = readMode.value === 'webtoon'
+    ? '.webtoon-page img'
+    : '[data-page-buffer][data-active="true"] img'
+  const imgs = Array.from(root.querySelectorAll<HTMLImageElement>(selector))
+  for (let idx = imgs.length - 1; idx >= 0; idx--) {
+    const img = imgs[idx]!
+    if (!img.complete || !img.naturalWidth || !img.currentSrc) continue
+    const frameRect = (img.closest('[data-page-index]') || img).getBoundingClientRect()
+    if (clientX < frameRect.left || clientX > frameRect.right || clientY < frameRect.top || clientY > frameRect.bottom) {
+      continue
+    }
+    const rect = img.getBoundingClientRect()
+    if (!rect.width || !rect.height) continue
+    if (clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom) {
+      return img
+    }
+  }
+  return null
+}
+
+function flushLoupe() {
+  loupeRaf = 0
+  if (!props.loupeActive) { loupe.value = null; return }
+  const { x: clientX, y: clientY } = loupePoint
+  const img = findLoupeImage(clientX, clientY)
+  if (!img) { loupe.value = null; return }
+  const rect = img.getBoundingClientRect()
+  const zoom = settings.loupeZoom || 2.2
+  const relX = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+  const relY = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height))
+  const bgW = rect.width * zoom
+  const bgH = rect.height * zoom
+  const bgX = LOUPE_SIZE / 2 - relX * bgW
+  const bgY = LOUPE_SIZE / 2 - relY * bgH
+  const vw = window.innerWidth || 1200
+  const vh = window.innerHeight || 800
+  const left = Math.min(vw - LOUPE_SIZE - 12, Math.max(12, clientX - LOUPE_SIZE / 2))
+  const top = Math.min(vh - LOUPE_SIZE - 12, Math.max(12, clientY - LOUPE_SIZE / 2))
+  loupe.value = { src: img.currentSrc, left, top, bgW, bgH, bgX, bgY }
+}
+
+function updateLoupe(event: PointerEvent) {
+  if (!props.loupeActive) {
+    if (loupe.value) clearLoupe()
+    return
+  }
+  loupePoint = { x: event.clientX, y: event.clientY }
+  if (!loupeRaf) loupeRaf = requestAnimationFrame(flushLoupe)
+}
+
+function clearLoupe() {
+  if (loupeRaf) { cancelAnimationFrame(loupeRaf); loupeRaf = 0 }
+  loupe.value = null
+}
+watch(() => props.loupeActive, (active) => { if (!active) clearLoupe() })
 function visiblePages() {
   if (readMode.value !== 'webtoon') return [...visibleIdx.value]
   return [currentIndex.value]
 }
-defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit, capturePage, visiblePages })
+defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit, togglePanelGuide, capturePage, visiblePages })
 </script>
 
 <template>
   <div
+    ref="rootEl"
     class="relative h-full w-full overflow-hidden bg-[color:var(--stage)]"
     @pointermove="updateLoupe"
     @pointerleave="clearLoupe"
@@ -812,29 +976,50 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
           v-for="page in buffer"
           :key="`${page.index}:${page.url}`"
           :data-page-index="page.index"
-          class="relative border border-white/10 shadow-2xl"
-          :style="{ transform: `translate(${tx}px, ${ty}px) scale(${scale}) rotate(${rotation}deg)`, transition: dragging ? 'none' : 'transform .25s cubic-bezier(.16,1,.3,1)' }"
+          class="relative overflow-hidden border border-white/10 shadow-2xl"
+          :style="pageTransformStyle(page.index)"
         >
+          <svg
+            v-if="activeCrop(page.index)"
+            :width="activeCrop(page.index)!.width"
+            :height="activeCrop(page.index)!.height"
+            :viewBox="`0 0 ${activeCrop(page.index)!.width} ${activeCrop(page.index)!.height}`"
+            :class="`${fitClass} pointer-events-none block select-none opacity-0`"
+            aria-hidden="true"
+          />
           <img
             :ref="(el: any) => setBufferImage(slot, page.index, el)"
             :src="page.url"
+            crossorigin="anonymous"
             decoding="sync"
             @load="onImgLoad(page.index, $event)"
             @error="onImgError(page.index)"
-            :class="`${fitClass} block`"
+            :class="activeCrop(page.index) ? 'block select-none' : `${fitClass} block`"
+            :style="croppedImgStyle(page.index)"
             draggable="false"
             alt=""
           />
-          <img
-            v-if="settings.sharpen && sharpCache.has(page.index)"
-            :src="sharpCache.get(page.index)"
-            decoding="async"
-            class="absolute inset-0 block sharpen-fade"
-            :class="fitClass"
-            draggable="false"
-            alt=""
+          <SharpenCanvas
+            v-if="slot === activeBuffer && settings.sharpen && loadedPages.has(page.index)"
+            :image="getBufferImage(slot, page.index)"
+            :crop="activeCrop(page.index)"
+            :radius="settings.sharpenRadius"
+            :strength="settings.sharpenStrength"
+            :threshold="settings.sharpenThreshold"
+            class="pointer-events-none absolute inset-0 block h-full w-full sharpen-fade"
           />
-          <TranslationLayer v-if="slot === activeBuffer && !pageLoading && visibleIdx.includes(page.index)" :page-index="page.index" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" />
+          <TranslationLayer v-if="slot === activeBuffer && !pageLoading && visibleIdx.includes(page.index)" :page-index="page.index" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" @block-delete="emit('translation-block-delete', $event)" @block-edit-done="emit('translation-block-edit-done')" />
+          <div
+            v-if="slot === activeBuffer && activePanelRect && page.index === idx"
+            aria-hidden="true"
+            class="pointer-events-none absolute rounded-sm border-2 border-[color:var(--accent)]/75 shadow-[0_0_0_9999px_rgba(0,0,0,0.42)] transition-all duration-300"
+            :style="{
+              left: `${activePanelRect.x * 100}%`,
+              top: `${activePanelRect.y * 100}%`,
+              width: `${activePanelRect.width * 100}%`,
+              height: `${activePanelRect.height * 100}%`,
+            }"
+          />
         </div>
       </div>
       </div>
@@ -880,45 +1065,51 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
           >
             此页加载失败
           </div>
-          <div v-else class="relative h-full w-full" :style="{ transform: `rotate(${rotation}deg)` }">
+          <div v-else class="relative h-full w-full overflow-hidden border border-white/10 shadow-lg" :style="{ transform: `rotate(${rotation}deg)` }">
           <img
+            :ref="(el: any) => setWebtoonImage(i, el)"
             :src="urlFor(i)"
+            crossorigin="anonymous"
             decoding="async"
-            class="webtoon-img h-full w-full object-contain border border-white/10 shadow-lg"
+            :class="activeCrop(i) ? 'webtoon-img block select-none' : 'webtoon-img h-full w-full object-contain'"
+            :style="croppedImgStyle(i)"
             @load="onImgLoad(i, $event)"
             @error="onImgError(i)"
             draggable="false"
             alt=""
           />
-          <img
-            v-if="settings.sharpen && sharpCache.has(i)"
-            :src="sharpCache.get(i)"
-            decoding="async"
-            class="webtoon-img absolute inset-0 h-full w-full object-contain border border-white/10 shadow-lg sharpen-fade"
-            draggable="false"
-            alt=""
+          <SharpenCanvas
+            v-if="settings.sharpen && loadedPages.has(i) && Math.abs(i - currentIndex) <= 2"
+            :image="getWebtoonImage(i)"
+            :crop="activeCrop(i)"
+            :radius="settings.sharpenRadius"
+            :strength="settings.sharpenStrength"
+            :threshold="settings.sharpenThreshold"
+            class="webtoon-img pointer-events-none absolute inset-0 h-full w-full object-contain sharpen-fade"
           />
-          <TranslationLayer v-if="loadedPages.has(i)" :page-index="i" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" />
+          <TranslationLayer v-if="loadedPages.has(i)" :page-index="i" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" @block-delete="emit('translation-block-delete', $event)" @block-edit-done="emit('translation-block-edit-done')" />
           </div>
         </div>
         <div aria-hidden="true" class="shrink-0" :style="{ height: `${bottomSpacerHeight}px` }" />
       </div>
     </div>
 
-    <div
-      v-if="loupeActive && loupe"
-      aria-hidden="true"
-      class="reader-loupe pointer-events-none fixed z-30 rounded-full border-2 border-white/75 shadow-2xl"
-      :style="{
-        width: `${LOUPE_SIZE}px`,
-        height: `${LOUPE_SIZE}px`,
-        left: `${loupe.left}px`,
-        top: `${loupe.top}px`,
-        backgroundImage: `url(&quot;${loupe.src}&quot;)`,
-        backgroundRepeat: 'no-repeat',
-        backgroundSize: `${loupe.bgW}px ${loupe.bgH}px`,
-        backgroundPosition: `${loupe.bgX}px ${loupe.bgY}px`,
-      }"
-    />
+    <Teleport to="body">
+      <div
+        v-if="loupeActive && loupe"
+        aria-hidden="true"
+        class="reader-loupe pointer-events-none fixed z-50 rounded-full border-2 border-white/75 shadow-2xl"
+        :style="{
+          width: `${LOUPE_SIZE}px`,
+          height: `${LOUPE_SIZE}px`,
+          left: `${loupe.left}px`,
+          top: `${loupe.top}px`,
+          backgroundImage: `url(&quot;${loupe.src}&quot;)`,
+          backgroundRepeat: 'no-repeat',
+          backgroundSize: `${loupe.bgW}px ${loupe.bgH}px`,
+          backgroundPosition: `${loupe.bgX}px ${loupe.bgY}px`,
+        }"
+      />
+    </Teleport>
   </div>
 </template>

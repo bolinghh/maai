@@ -6,6 +6,7 @@ interface BookLanguages { comicId: string; sourceLanguage: string; targetLanguag
 export interface TranslationCacheLimits { translations: number; recognitions: number }
 interface Retention { comicId: string; keep: number }
 interface CachePreferences extends TranslationCacheLimits { id: string }
+export interface PatchBlobRecord { key: string; comicId: string; recordKey: string; blob: Blob }
 export const DEFAULT_TRANSLATION_CACHE_LIMITS: TranslationCacheLimits = { translations: 500, recognitions: 1000 }
 class TranslationDB extends Dexie {
   pages!: Table<TranslationRecord, string>
@@ -15,6 +16,7 @@ class TranslationDB extends Dexie {
   preferences!: Table<CachePreferences, string>
   typesetting!: Table<TypesettingEdit, string>
   glossaries!: Table<GlossaryRecord, string>
+  patches!: Table<PatchBlobRecord, string>
   constructor() {
     super('mangareader-translations')
     this.version(1).stores({ pages: 'key, comicId, updatedAt', languages: 'comicId' })
@@ -22,6 +24,7 @@ class TranslationDB extends Dexie {
     this.version(3).stores({ retention: 'comicId, keep', preferences: 'id' })
     this.version(4).stores({ typesetting: 'key, comicId, recordKey' })
     this.version(5).stores({ glossaries: 'scopeKey' })
+    this.version(6).stores({ patches: 'key, comicId, recordKey' })
   }
 }
 export const translationDB = new TranslationDB()
@@ -143,13 +146,14 @@ async function prune<T extends TranslationRecord | RecognitionRecord>(table: Tab
   const books = new Set(retained)
   const keys = await table.orderBy('updatedAt').filter(record => !books.has(record.comicId)).limit(extra).primaryKeys()
   await table.bulkDelete(keys)
+  if (keys.length) await translationDB.patches.where('recordKey').anyOf(keys).delete()
   if (table.name === 'pages') await translationDB.typesetting.where('recordKey').anyOf(keys).delete()
 }
 export async function setTranslationCacheLimits(value: TranslationCacheLimits) {
   if (![value.translations, value.recognitions].every(limit => Number.isInteger(limit) && limit >= 100 && limit <= 100000)) throw new Error('缓存容量需为 100–100,000 之间的整数。')
   knownSafePages = false
   knownSafeRecognitions = false
-  await translationDB.transaction('rw', translationDB.preferences, translationDB.retention, translationDB.pages, translationDB.recognitions, translationDB.typesetting, async () => {
+  await translationDB.transaction('rw', [translationDB.preferences, translationDB.retention, translationDB.pages, translationDB.recognitions, translationDB.typesetting, translationDB.patches], async () => {
     await translationDB.preferences.put({ id: 'limits', ...value })
     await prune(translationDB.pages, value.translations)
     await prune(translationDB.recognitions, value.recognitions)
@@ -159,7 +163,7 @@ export async function setTranslationCacheLimits(value: TranslationCacheLimits) {
 export async function setBookTranslationRetention(comicId: string, keep: boolean) {
   knownSafePages = false
   knownSafeRecognitions = false
-  await translationDB.transaction('rw', translationDB.preferences, translationDB.retention, translationDB.pages, translationDB.recognitions, translationDB.typesetting, async () => {
+  await translationDB.transaction('rw', [translationDB.preferences, translationDB.retention, translationDB.pages, translationDB.recognitions, translationDB.typesetting, translationDB.patches], async () => {
     if (keep) await translationDB.retention.put({ comicId, keep: 1 })
     else await translationDB.retention.delete(comicId)
     if (!keep) {
@@ -171,14 +175,16 @@ export async function setBookTranslationRetention(comicId: string, keep: boolean
   translationCacheEvents.dispatchEvent(new Event('retention'))
 }
 export async function exportBookTranslations(comicId: string, title: string) {
-  return translationDB.transaction('r', translationDB.pages, translationDB.recognitions, translationDB.typesetting, async () => {
-    const [pages, recognitions, typesetting] = await Promise.all([
+  return translationDB.transaction('r', [translationDB.pages, translationDB.recognitions, translationDB.typesetting, translationDB.patches], async () => {
+    const [rawPages, rawRecognitions, typesetting] = await Promise.all([
       translationDB.pages.where('comicId').equals(comicId).toArray(),
       translationDB.recognitions.where('comicId').equals(comicId).toArray(),
       translationDB.typesetting.where('comicId').equals(comicId).toArray(),
     ])
+    const pages = await Promise.all(rawPages.map(row => hydrateRecordPatches(row)))
+    const recognitions = await Promise.all(rawRecognitions.map(row => hydrateRecordPatches(row)))
     const order = (a: { pageIndex: number; updatedAt: number }, b: { pageIndex: number; updatedAt: number }) => a.pageIndex - b.pageIndex || a.updatedAt - b.updatedAt
-    return { schemaVersion: 1, app: 'Manga Reader', exportedAt: new Date().toISOString(), comicId, title, pages: pages.sort(order), recognitions: recognitions.sort(order), typesetting }
+    return { schemaVersion: 1, app: 'Koma', exportedAt: new Date().toISOString(), comicId, title, pages: pages.sort(order), recognitions: recognitions.sort(order), typesetting }
   })
 }
 
@@ -216,7 +222,7 @@ export async function importBookTranslations(
     recognitions?: unknown
     typesetting?: unknown
   }
-  if (!data || data.schemaVersion !== 1 || (data.app !== 'Manga Reader' && data.app !== 'MangaReader')) {
+  if (!data || data.schemaVersion !== 1 || (data.app !== 'Koma' && data.app !== 'Manga Reader' && data.app !== 'MangaReader')) {
     throw new Error('译文备份格式无效或版本不受支持。')
   }
   const rawPages = Array.isArray(data.pages) ? data.pages : []
@@ -296,6 +302,7 @@ export function recognitionCacheKey(comic: Comic, pageIndex: number, config: Tra
     config.sourceLanguage === 'auto' ? 'ja' : config.sourceLanguage,
     config.readingDirection,
     ...(config.ocrDetector && config.ocrDetector !== 'auto' ? [config.ocrDetector] : []),
+    ...(config.ocrRecognizer && config.ocrRecognizer !== 'auto' ? [`rec:${config.ocrRecognizer}`] : []),
     ...(config.ocrInpainter && config.ocrInpainter !== 'auto' ? [config.ocrInpainter] : []),
   ])
 }
@@ -304,14 +311,84 @@ let recognitionsWritesSinceCheck = 0
 let knownSafePages = false
 let knownSafeRecognitions = false
 
-export function getRecognitionCache(key: string) { return translationDB.recognitions.get(key) }
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  const comma = dataUrl.indexOf(',')
+  if (comma < 0 || !dataUrl.startsWith('data:')) return null
+  const header = dataUrl.slice(5, comma)
+  const mime = header.split(';')[0] || 'image/jpeg'
+  try {
+    const bin = atob(dataUrl.slice(comma + 1))
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    return new Blob([bytes], { type: mime })
+  } catch {
+    return null
+  }
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(blob)
+  })
+}
+
+function extractRecordPatches<T extends TranslationRecord | RecognitionRecord>(record: T): { stripped: T; patches: PatchBlobRecord[] } {
+  const patches: PatchBlobRecord[] = []
+  let changed = false
+  const blocks = record.blocks.map(block => {
+    const patch = block.typesetting?.inpaintPatch
+    if (patch && patch.startsWith('data:')) {
+      const blob = dataUrlToBlob(patch)
+      if (blob) {
+        const key = `patch:${record.key}:${block.id}`
+        patches.push({ key, comicId: record.comicId, recordKey: record.key, blob })
+        changed = true
+        const { inpaintPatch: _drop, ...rest } = block.typesetting!
+        return { ...block, typesetting: { ...rest, patchBlobKey: key } }
+      }
+    }
+    return block
+  })
+  return { stripped: changed ? { ...record, blocks } : record, patches }
+}
+
+async function hydrateRecordPatches<T extends TranslationRecord | RecognitionRecord>(record: T): Promise<T>
+async function hydrateRecordPatches<T extends TranslationRecord | RecognitionRecord>(record: T | undefined): Promise<T | undefined>
+async function hydrateRecordPatches<T extends TranslationRecord | RecognitionRecord>(record: T | undefined): Promise<T | undefined> {
+  if (!record) return undefined
+  const keys = record.blocks.map(b => b.typesetting?.patchBlobKey).filter((k): k is string => !!k)
+  if (!keys.length) return record
+  const rows = await translationDB.patches.bulkGet(keys)
+  const map = new Map<string, string>()
+  await Promise.all(rows.map(async (row) => {
+    if (row?.blob) {
+      map.set(row.key, await blobToDataUrl(row.blob))
+    }
+  }))
+  const blocks = record.blocks.map(block => {
+    const blobKey = block.typesetting?.patchBlobKey
+    if (!blobKey) return block
+    const dataUrl = map.get(blobKey)
+    if (!dataUrl) return block
+    return { ...block, typesetting: { ...block.typesetting!, inpaintPatch: dataUrl } }
+  })
+  return { ...record, blocks }
+}
+
+export async function getRecognitionCache(key: string) {
+  return hydrateRecordPatches(await translationDB.recognitions.get(key))
+}
 export async function saveRecognitionCache(record: RecognitionRecord) {
-  const plain = plainClone(record)
+  const { stripped, patches } = extractRecordPatches(plainClone(record))
   const limits = await getTranslationCacheLimits()
   if (!knownSafeRecognitions || ++recognitionsWritesSinceCheck >= 8) {
     recognitionsWritesSinceCheck = 0
-    await translationDB.transaction('rw', translationDB.recognitions, translationDB.retention, translationDB.preferences, async () => {
-      await translationDB.recognitions.put(plain)
+    await translationDB.transaction('rw', translationDB.recognitions, translationDB.retention, translationDB.preferences, translationDB.patches, async () => {
+      await translationDB.recognitions.put(stripped)
+      if (patches.length) await translationDB.patches.bulkPut(patches)
       const before = await translationDB.recognitions.count()
       if (before > limits.recognitions) {
         await prune(translationDB.recognitions, limits.recognitions)
@@ -321,7 +398,10 @@ export async function saveRecognitionCache(record: RecognitionRecord) {
       }
     })
   } else {
-    await translationDB.recognitions.put(plain)
+    await translationDB.transaction('rw', translationDB.recognitions, translationDB.patches, async () => {
+      await translationDB.recognitions.put(stripped)
+      if (patches.length) await translationDB.patches.bulkPut(patches)
+    })
   }
 }
 
@@ -329,18 +409,22 @@ export function translationCacheKey(comicId: string, pageIndex: number, imageHas
   // Credentials never enter cache keys, persisted records, or metadata backups.
   const ocrOptions = [
     ...(config.ocrDetector && config.ocrDetector !== 'auto' ? [`det:${config.ocrDetector}`] : []),
+    ...(config.ocrRecognizer && config.ocrRecognizer !== 'auto' ? [`rec:${config.ocrRecognizer}`] : []),
     ...(config.ocrInpainter && config.ocrInpainter !== 'auto' ? [`inp:${config.ocrInpainter}`] : []),
   ]
   return JSON.stringify(['v3-local-rapidocr-paragraphs', comicId, pageIndex, imageHash, config.provider, config.ocrEndpoint.trim().replace(/\/+$/, ''), config.endpoint.trim().replace(/\/+$/, ''), config.model.trim(), config.region || '', config.sourceLanguage, config.targetLanguage, config.readingDirection, ...ocrOptions, ...(glossaryHash ? [glossaryHash] : [])])
 }
-export function getTranslationCache(key: string) { return translationDB.pages.get(key) }
+export async function getTranslationCache(key: string) {
+  return hydrateRecordPatches(await translationDB.pages.get(key))
+}
 export async function saveTranslationCache(record: TranslationRecord) {
-  const plain = plainClone(record)
+  const { stripped, patches } = extractRecordPatches(plainClone(record))
   const limits = await getTranslationCacheLimits()
   if (!knownSafePages || ++pagesWritesSinceCheck >= 8) {
     pagesWritesSinceCheck = 0
-    await translationDB.transaction('rw', translationDB.pages, translationDB.retention, translationDB.preferences, translationDB.typesetting, async () => {
-      await translationDB.pages.put(plain)
+    await translationDB.transaction('rw', translationDB.pages, translationDB.retention, translationDB.preferences, translationDB.typesetting, translationDB.patches, async () => {
+      await translationDB.pages.put(stripped)
+      if (patches.length) await translationDB.patches.bulkPut(patches)
       const before = await translationDB.pages.count()
       if (before > limits.translations) {
         await prune(translationDB.pages, limits.translations)
@@ -350,20 +434,51 @@ export async function saveTranslationCache(record: TranslationRecord) {
       }
     })
   } else {
-    await translationDB.pages.put(plain)
+    await translationDB.transaction('rw', translationDB.pages, translationDB.patches, async () => {
+      await translationDB.pages.put(stripped)
+      if (patches.length) await translationDB.patches.bulkPut(patches)
+    })
   }
 }
 export function getBookLanguages(comicId: string) { return translationDB.languages.get(comicId) }
 export function saveBookLanguages(value: BookLanguages) { return translationDB.languages.put(value) }
+export async function collectComicDialogueSamples(comicId: string, limit = 120): Promise<{ source: string; translation?: string }[]> {
+  const [pages, recognitions] = await Promise.all([
+    translationDB.pages.where('comicId').equals(comicId).toArray(),
+    translationDB.recognitions.where('comicId').equals(comicId).toArray(),
+  ])
+  const map = new Map<string, { source: string; translation?: string }>()
+  for (const rec of pages) {
+    for (const block of rec.blocks) {
+      const src = block.source?.trim()
+      if (src) map.set(src, { source: src, ...(block.translation?.trim() ? { translation: block.translation.trim() } : {}) })
+      if (map.size >= limit) return [...map.values()]
+    }
+  }
+  for (const rec of recognitions) {
+    for (const block of rec.blocks) {
+      const src = block.source?.trim()
+      if (src && !map.has(src)) map.set(src, { source: src })
+      if (map.size >= limit) return [...map.values()]
+    }
+  }
+  return [...map.values()]
+}
 export async function clearBookTranslations(comicId: string, includeLanguages = false) {
-  translationCacheEvents.dispatchEvent(new CustomEvent('clear', { detail: comicId }))
-  await translationDB.transaction('rw', translationDB.pages, translationDB.recognitions, translationDB.typesetting, translationDB.languages, translationDB.retention, async () => {
-    await translationDB.pages.where('comicId').equals(comicId).delete()
-    await translationDB.recognitions.where('comicId').equals(comicId).delete()
-    await translationDB.typesetting.where('comicId').equals(comicId).delete()
+  return clearBooksTranslations([comicId], includeLanguages)
+}
+export async function clearBooksTranslations(comicIds: string[], includeLanguages = false) {
+  const ids = [...new Set(comicIds.filter(Boolean))]
+  if (!ids.length) return
+  for (const id of ids) translationCacheEvents.dispatchEvent(new CustomEvent('clear', { detail: id }))
+  await translationDB.transaction('rw', [translationDB.pages, translationDB.recognitions, translationDB.typesetting, translationDB.languages, translationDB.retention, translationDB.patches], async () => {
+    await translationDB.pages.where('comicId').anyOf(ids).delete()
+    await translationDB.recognitions.where('comicId').anyOf(ids).delete()
+    await translationDB.typesetting.where('comicId').anyOf(ids).delete()
+    await translationDB.patches.where('comicId').anyOf(ids).delete()
     if (includeLanguages) {
-      await translationDB.languages.delete(comicId)
-      await translationDB.retention.delete(comicId)
+      await translationDB.languages.bulkDelete(ids)
+      await translationDB.retention.bulkDelete(ids)
     }
   })
   if (includeLanguages) translationCacheEvents.dispatchEvent(new Event('retention'))
@@ -372,12 +487,13 @@ export async function clearAllTranslations() {
   knownSafePages = false
   knownSafeRecognitions = false
   translationCacheEvents.dispatchEvent(new CustomEvent('clear', { detail: null }))
-  await translationDB.transaction('rw', translationDB.pages, translationDB.languages, translationDB.recognitions, translationDB.retention, translationDB.typesetting, async () => {
+  await translationDB.transaction('rw', [translationDB.pages, translationDB.languages, translationDB.recognitions, translationDB.retention, translationDB.typesetting, translationDB.patches], async () => {
     await translationDB.pages.clear()
     await translationDB.languages.clear()
     await translationDB.recognitions.clear()
     await translationDB.retention.clear()
     await translationDB.typesetting.clear()
+    await translationDB.patches.clear()
   })
   translationCacheEvents.dispatchEvent(new Event('retention'))
 }

@@ -4,7 +4,7 @@ export interface TypesettingGeometry {
   safe: boolean; reason?: string; textPolygons?: TranslationPoint[][]; bubblePolygon?: TranslationPoint[]
   layoutRect?: TranslationRect; padding?: number
   bgColor?: string; fgColor?: string; strokeColor?: string; direction?: 'h' | 'v'; angle?: number
-  eraseMode?: 'fill' | 'inpaint'; inpaintPatch?: string; patchRect?: TranslationRect
+  eraseMode?: 'fill' | 'inpaint'; inpaintPatch?: string; patchBlobKey?: string; patchRect?: TranslationRect
 }
 export interface TypesettingEdit {
   key: string; comicId: string; recordKey: string; pageIndex: number; blockId: string; source: string
@@ -36,12 +36,13 @@ export interface TranslationBlock {
   source: string
   translation: string
   rect: TranslationRect
+  originalRect?: TranslationRect
   uncertain: boolean
   typesetting?: TypesettingGeometry
 }
 
 export interface OptionalPackStatus {
-  id: 'ctd' | 'lama'
+  id: 'ctd' | 'lama' | 'manga_ocr'
   name: string
   description: string
   bytes: number
@@ -56,6 +57,7 @@ export interface TranslationConfig {
   provider: 'mymemory' | 'tencent' | 'deepl' | 'libretranslate' | 'compatible' | 'indextranslate'
   ocrEndpoint: string
   ocrDetector?: 'auto' | 'rapidocr' | 'ctd'
+  ocrRecognizer?: 'auto' | 'rapidocr' | 'manga_ocr'
   ocrInpainter?: 'auto' | 'telea' | 'lama'
   ocrExecutionProvider?: 'auto' | 'gpu' | 'cpu'
   endpoint: string
@@ -94,6 +96,8 @@ export interface RecognitionRecord {
 export interface TranslationSelection { pageIndex: number; rect: TranslationRect }
 export interface TranslationActivation { pageIndex: number; block: TranslationBlock; anchor: HTMLElement }
 
+export type TypesetExportFormat = 'webp' | 'jpeg' | 'png'
+
 export interface TranslationLayerState {
   enabled: boolean
   selecting: boolean
@@ -104,5 +108,6 @@ export interface TranslationLayerState {
   targetLanguage?: string
   peekingOriginal?: boolean
   editingTypeset?: boolean
+  editingBlockId?: string | null
   defaultFontFamily?: string
 }

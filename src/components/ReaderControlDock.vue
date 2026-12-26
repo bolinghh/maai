@@ -2,7 +2,7 @@
 import type { ReaderUiState } from '../types'
 import Icon from './Icon.vue'
 
-defineProps<{ state: ReaderUiState; loupeActive?: boolean; supportsLoupe?: boolean }>()
+defineProps<{ state: ReaderUiState; loupeActive?: boolean; supportsLoupe?: boolean; supportsPanelGuide?: boolean }>()
 
 const emit = defineEmits<{
   (e: 'zoom', delta: number): void
@@ -11,6 +11,7 @@ const emit = defineEmits<{
   (e: 'set-dir', dir: 'ltr' | 'rtl'): void
   (e: 'cycle-fit'): void
   (e: 'toggle-loupe'): void
+  (e: 'toggle-panel-guide'): void
 }>()
 
 const fitLabel = (fit: ReaderUiState['fit']) =>
@@ -60,13 +61,23 @@ const fitLabel = (fit: ReaderUiState['fit']) =>
       </div>
 
       <button
-        v-if="state.pageMode === 'double'"
         class="dock-text-button"
-        :title="state.pageDir === 'rtl' ? '当前从右向左阅读' : '当前从左向右阅读'"
+        :title="state.pageDir === 'rtl' ? '当前从右向左阅读（日漫）' : '当前从左向右阅读'"
         @click="emit('set-dir', state.pageDir === 'rtl' ? 'ltr' : 'rtl')"
       >
         <Icon name="arrow-left-right" :size="17" />
         {{ state.pageDir === 'rtl' ? 'RTL' : 'LTR' }}
+      </button>
+      <button
+        v-if="supportsPanelGuide"
+        class="dock-text-button"
+        :class="state.panelGuide ? 'is-active' : ''"
+        title="分镜引导阅读（快捷键 G）"
+        :aria-pressed="!!state.panelGuide"
+        @click="emit('toggle-panel-guide')"
+      >
+        <Icon name="layout-grid" :size="16" />
+        {{ state.panelGuide && state.panelProgress ? `分镜 ${state.panelProgress.current}/${state.panelProgress.total}` : '分镜' }}
       </button>
     </template>
   </div>

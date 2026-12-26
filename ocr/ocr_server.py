@@ -1,32 +1,82 @@
 """Loopback-only RapidOCR service. Page images and OCR results stay in memory."""
 import argparse
 import base64
+import gc
 import io
 import json
 import os
 import threading
+import time
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 from tencent_bridge import BridgeError, forward_tencent
 from ocr_layout import result_blocks
-from ocr_models import manage_optional_pack, optional_packs_status
+from ocr_models import manage_optional_pack, optional_packs_status, unload_all_optional_packs
+from ocr_panels import detect_panels as detect_manga_panels, sort_panels as sort_manga_panels
 from ocr_preprocess import run_ocr_with_preprocessing
 import ocr_providers
 
 MODEL_DIR = Path(os.environ.get("MANGAREADER_OCR_MODELS", str(Path(__file__).resolve().parent / "models")))
 BUNDLED_MODELS = Path(os.environ.get("MANGAREADER_OCR_BUNDLED_MODELS", str(MODEL_DIR)))
 ENGINES = OrderedDict()
-ENGINE_LOCK = threading.Lock()
+ENGINE_CACHE_LOCK = threading.Lock()
+ENGINE_LOCK = ENGINE_CACHE_LOCK
+ENGINE_LOCKS = {}
 MODEL_STATUS = {}
 STATUS_LOCK = threading.Lock()
 LANGUAGES = {"ja": "japan", "en": "en", "ko": "korean", "zh-Hans": "ch", "zh-Hant": "chinese_cht", "fr": "latin", "es": "latin", "de": "latin"}
+IDLE_UNLOAD_SEC = max(30, int(os.environ.get("MANGAREADER_OCR_IDLE_UNLOAD_SEC", "300")))
+_LAST_ACTIVE_LOCK = threading.Lock()
+_LAST_ACTIVE_AT = time.monotonic()
+_PROVIDER_CAPS_CACHE = None
+
+
+def touch_inference_activity():
+    global _LAST_ACTIVE_AT
+    with _LAST_ACTIVE_LOCK:
+        _LAST_ACTIVE_AT = time.monotonic()
+
+
+def evict_idle_models(now=None):
+    current = time.monotonic() if now is None else now
+    with _LAST_ACTIVE_LOCK:
+        idle = current - _LAST_ACTIVE_AT
+    if idle < IDLE_UNLOAD_SEC:
+        return False
+    unload_all_optional_packs()
+    evicted_any = False
+    with ENGINE_CACHE_LOCK:
+        for key in list(ENGINES.keys()):
+            lock = ENGINE_LOCKS.get(key)
+            if lock is not None and lock.acquire(blocking=False):
+                try:
+                    ENGINES.pop(key, None)
+                    ENGINE_LOCKS.pop(key, None)
+                    evicted_any = True
+                finally:
+                    lock.release()
+    if evicted_any:
+        gc.collect()
+    return evicted_any
+
+
+def _start_idle_watchdog():
+    def loop():
+        while True:
+            time.sleep(60)
+            try:
+                evict_idle_models()
+            except Exception:
+                pass
+    threading.Thread(target=loop, daemon=True).start()
 
 
 def prepare_model(language):
     if language not in LANGUAGES:
         raise ValueError("Unsupported OCR language")
+    touch_inference_activity()
     name = LANGUAGES[language]
     with STATUS_LOCK:
         if MODEL_STATUS.get(name, {}).get("state") == "loading":
@@ -35,8 +85,7 @@ def prepare_model(language):
 
     def prepare():
         try:
-            with ENGINE_LOCK:
-                get_engine(language)
+            get_engine(language)
             with STATUS_LOCK:
                 MODEL_STATUS[name] = {"state": "ready", "stage": "模型已就绪"}
         except Exception:
@@ -46,7 +95,7 @@ def prepare_model(language):
     return {"state": "loading"}
 
 
-def get_engine(language, execution_provider="auto"):
+def _engine_entry(language, execution_provider="auto"):
     from rapidocr import RapidOCR, LangRec, OCRVersion, ModelType
     name = LANGUAGES.get(language)
     if not name:
@@ -54,9 +103,10 @@ def get_engine(language, execution_provider="auto"):
     mode = execution_provider if execution_provider in ("auto", "gpu", "cpu") else "auto"
     gpu = None if mode == "cpu" else ocr_providers.gpu_provider_name()
     cache_key = (name, gpu or "cpu")
-    if cache_key in ENGINES:
-        ENGINES.move_to_end(cache_key)
-        return ENGINES[cache_key]
+    with ENGINE_CACHE_LOCK:
+        if cache_key in ENGINES:
+            ENGINES.move_to_end(cache_key)
+            return ENGINES[cache_key], ENGINE_LOCKS[cache_key]
     model_root = BUNDLED_MODELS if language in ("ja", "en", "zh-Hans") else MODEL_DIR
     params = {
         "Global.model_root_dir": str(model_root),
@@ -85,9 +135,21 @@ def get_engine(language, execution_provider="auto"):
             engine = RapidOCR(params=params)
         else:
             raise
-    ENGINES[cache_key] = engine
-    while len(ENGINES) > 3:
-        ENGINES.popitem(last=False)
+    with ENGINE_CACHE_LOCK:
+        if cache_key in ENGINES:
+            ENGINES.move_to_end(cache_key)
+            return ENGINES[cache_key], ENGINE_LOCKS[cache_key]
+        lock = threading.Lock()
+        ENGINES[cache_key] = engine
+        ENGINE_LOCKS[cache_key] = lock
+        while len(ENGINES) > 3:
+            evicted_key, _ = ENGINES.popitem(last=False)
+            ENGINE_LOCKS.pop(evicted_key, None)
+        return engine, lock
+
+
+def get_engine(language, execution_provider="auto"):
+    engine, _ = _engine_entry(language, execution_provider=execution_provider)
     return engine
 
 
@@ -125,18 +187,42 @@ def decode_image(value):
 def recognize(body):
     if body.get("language") not in LANGUAGES or body.get("readingDirection") not in ("ltr", "rtl"):
         raise ValueError("Invalid language or reading direction")
+    touch_inference_activity()
     detector = body.get("detector", "auto")
+    recognizer = body.get("recognizer", "auto")
     inpainter = body.get("inpainter", "auto")
     execution_provider = body.get("executionProvider", "auto")
-    if detector not in ("auto", "rapidocr", "ctd") or inpainter not in ("auto", "telea", "lama") or execution_provider not in ("auto", "gpu", "cpu"):
-        raise ValueError("Invalid detector, inpainter, or executionProvider mode")
+    if detector not in ("auto", "rapidocr", "ctd") or recognizer not in ("auto", "rapidocr", "manga_ocr") or inpainter not in ("auto", "telea", "lama") or execution_provider not in ("auto", "gpu", "cpu"):
+        raise ValueError("Invalid detector, recognizer, inpainter, or executionProvider mode")
     image = decode_image(body.get("image"))
     rgb = image._rgb if isinstance(image, _RgbImage) else image
-    with ENGINE_LOCK:
-        result = run_ocr_with_preprocessing(get_engine(body["language"], execution_provider=execution_provider), rgb, detector=detector, execution_provider=execution_provider)
+    engine, engine_lock = _engine_entry(body["language"], execution_provider=execution_provider)
+    with engine_lock:
+        result = run_ocr_with_preprocessing(engine, rgb, detector=detector, execution_provider=execution_provider, language=body["language"], recognizer=recognizer)
     with STATUS_LOCK:
         MODEL_STATUS[LANGUAGES[body["language"]]] = {"state": "ready", "stage": "模型已就绪"}
     return {"blocks": result_blocks(result, rgb, body["readingDirection"], body["language"], raw_mask=getattr(result, "raw_mask", None), inpainter=inpainter, execution_provider=execution_provider)}
+
+
+def detect_panels_endpoint(body):
+    direction = body.get("readingDirection", "rtl")
+    if direction not in ("ltr", "rtl"):
+        raise ValueError("Invalid reading direction")
+    touch_inference_activity()
+    image = decode_image(body.get("image"))
+    rgb = image._rgb if isinstance(image, _RgbImage) else image
+    h, w = rgb.shape[:2]
+    if h < 1 or w < 1:
+        return {"panels": []}
+    panels = sort_manga_panels(detect_manga_panels(rgb), direction)
+    normalized = []
+    for x1, y1, x2, y2 in panels:
+        nx = max(0.0, min(1.0, float(x1) / w))
+        ny = max(0.0, min(1.0, float(y1) / h))
+        nw = max(0.01, min(1.0 - nx, float(x2 - x1) / w))
+        nh = max(0.01, min(1.0 - ny, float(y2 - y1) / h))
+        normalized.append({"x": round(nx, 4), "y": round(ny, 4), "width": round(nw, 4), "height": round(nh, 4)})
+    return {"panels": normalized}
 
 
 def allowed_origin(origin):
@@ -180,11 +266,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/health":
             return self.write_json(404, {"error": "Unknown endpoint"})
         try:
-            import rapidocr, onnxruntime, PIL  # noqa: F401
+            global _PROVIDER_CAPS_CACHE
+            if _PROVIDER_CAPS_CACHE is None:
+                import rapidocr, onnxruntime, PIL  # noqa: F401
+                available = ocr_providers.available_execution_providers()
+                gpu = ocr_providers.gpu_provider_name(available)
+                _PROVIDER_CAPS_CACHE = (available, gpu)
+            else:
+                available, gpu = _PROVIDER_CAPS_CACHE
             with STATUS_LOCK:
                 models = dict(MODEL_STATUS)
-            available = ocr_providers.available_execution_providers()
-            gpu = ocr_providers.gpu_provider_name(available)
             self.write_json(200, {
                 "ok": True, "protocolVersion": 2, "typesettingGeometry": True,
                 "panelSorting": True, "colorBubbles": True, "verticalTypesetting": True,
@@ -200,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(20)
         if not allowed_origin(self.headers.get("Origin")):
             return self.write_json(403, {"error": "Origin not allowed"})
-        if self.path not in ("/ocr", "/translate/tencent", "/models/prepare"):
+        if self.path not in ("/ocr", "/panels", "/translate/tencent", "/models/prepare"):
             return self.write_json(404, {"error": "Unknown endpoint"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -215,6 +306,7 @@ class Handler(BaseHTTPRequestHandler):
             response_data = (
                 forward_tencent(body) if self.path == "/translate/tencent"
                 else (manage_optional_pack(body.get("pack"), body.get("action", "download")) if "pack" in body else prepare_model(body.get("language"))) if self.path == "/models/prepare"
+                else detect_panels_endpoint(body) if self.path == "/panels"
                 else recognize(body)
             )
             self.write_json(200, response_data)
@@ -234,10 +326,10 @@ def main():
     if args.setup:
         for language in args.setup.split(","):
             print(f"Preparing local OCR: {language}", flush=True)
-            with ENGINE_LOCK:
-                get_engine(language)
+            get_engine(language)
         print("Local OCR models ready.", flush=True)
         return
+    _start_idle_watchdog()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.daemon_threads = True
     print(f"Local OCR: http://127.0.0.1:{args.port} (CPU, images stay on this computer)", flush=True)

@@ -1,13 +1,11 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import type { Comic, ReaderController, ReaderFile, ReaderUiState } from '../types'
-import { useLibrary } from '../stores/library'
+import { useLibrary, seriesOf, chapterNum } from '../stores/library'
 import { useReadingSettings } from '../stores/settings'
 import ReaderTopBar from './ReaderTopBar.vue'
 import ReaderControlDock from './ReaderControlDock.vue'
-import SettingsPanel from './SettingsPanel.vue'
 import Icon from './Icon.vue'
-import VirtualThumbnailGrid from './VirtualThumbnailGrid.vue'
 import { useOverlayFocus } from '../composables/useOverlayFocus'
 import { bookmarkPageOf, isSameBookmarkPage } from '../utils/readerState'
 import { createThumbnailProvider } from '../services/thumbnailProvider'
@@ -17,12 +15,14 @@ import { useTypesettingExport } from '../composables/useTypesettingExport'
 import type { TranslationBlock } from '../types/translation'
 import TranslationPanel from './TranslationPanel.vue'
 import TranslationCard from './TranslationCard.vue'
-import TranslationSettingsDialog from './TranslationSettingsDialog.vue'
-import GlossaryDialog from './GlossaryDialog.vue'
 
-// Lazy-load readers so pdfjs isn't in the initial bundle (faster first paint)
+// Lazy-load readers and secondary dialogs so initial reader chunk stays lean.
 const ImageReader = defineAsyncComponent(() => import('./readers/ImageReader.vue'))
 const PdfReader = defineAsyncComponent(() => import('./readers/PdfReader.vue'))
+const SettingsPanel = defineAsyncComponent(() => import('./SettingsPanel.vue').then(m => m.default))
+const VirtualThumbnailGrid = defineAsyncComponent(() => import('./VirtualThumbnailGrid.vue').then(m => m.default))
+const TranslationSettingsDialog = defineAsyncComponent(() => import('./TranslationSettingsDialog.vue').then(m => m.default))
+const GlossaryDialog = defineAsyncComponent(() => import('./GlossaryDialog.vue').then(m => m.default))
 
 const props = defineProps<{ comic: Comic; files: ReaderFile[]; initialPage?: number | null }>()
 const emit = defineEmits<{ (e: 'back'): void; (e: 'open', comic: Comic): void }>()
@@ -31,8 +31,15 @@ const lib = useLibrary()
 const settings = useReadingSettings()
 const loupePinned = ref(false)
 const loupeHeld = ref(false)
-const loupeActive = computed(() => props.comic.format === 'images' && (loupePinned.value || loupeHeld.value))
-const stageFilter = computed(() => `brightness(${settings.brightness}) contrast(${settings.contrast}) sepia(${settings.warmth})${settings.invert ? ' invert(1) hue-rotate(180deg)' : ''}`)
+const loupeActive = computed(() => isSupported.value && (loupePinned.value || loupeHeld.value))
+const stageFilter = computed(() => {
+  const parts: string[] = []
+  if (settings.brightness !== 1) parts.push(`brightness(${settings.brightness})`)
+  if (settings.contrast !== 1) parts.push(`contrast(${settings.contrast})`)
+  if (settings.warmth !== 0) parts.push(`sepia(${settings.warmth})`)
+  if (settings.invert) parts.push('invert(1) hue-rotate(180deg)')
+  return parts.length ? parts.join(' ') : undefined
+})
 const readerRef = ref<ReaderController | null>(null)
 const settingsOpen = ref(false)
 const ReaderComp = computed(() => {
@@ -73,6 +80,19 @@ async function locateTranslation(pageIndex: number, block: TranslationBlock) {
   }
   const anchor = readerStage.value?.querySelector<HTMLElement>(`[data-translation-page="${pageIndex}"] [data-block-id="${block.id}"]`)
   if (anchor) { anchor.scrollIntoView({ block: 'nearest', inline: 'nearest' }); translation.select({ pageIndex, block, anchor }) }
+}
+async function toggleEditBlockPosition(pageIndex: number, blockId: string) {
+  const already = translation.editingBlockId === `${pageIndex}:${blockId}`
+  if (!already && !readerRef.value?.visiblePages().includes(pageIndex)) {
+    readerRef.value?.goTo(pageIndex + 1)
+    await nextTick()
+  }
+  translation.toggleEditBlock(pageIndex, blockId)
+  if (!already) {
+    await nextTick()
+    const target = readerStage.value?.querySelector<HTMLElement>(`[data-translation-page="${pageIndex}"] [data-block-id="${blockId}"]`)
+    target?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
 }
 const introHint = ref(false)
 // webtoon(竖向滚动)模式下点击翻页区与滚轮翻页应让位于原生滚动
@@ -247,10 +267,10 @@ async function toggleFullscreen() {
   else await document.documentElement.requestFullscreen()
 }
 
-const seriesName = (comic: Comic) => comic.series || comic.title.replace(/[\s\-_#·]*(?:第\s*|No\.?\s*|no\.?\s*)?\d+[\s]*[话卷期集回章节册]?$/i, '').trim()
+const seriesName = (comic: Comic) => comic.series || seriesOf(comic.title)
 const siblingChapters = computed(() => lib.comics
   .filter((comic) => seriesName(comic) === seriesName(props.comic))
-  .sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true })))
+  .sort((a, b) => chapterNum(a.title) - chapterNum(b.title) || a.title.localeCompare(b.title, undefined, { numeric: true })))
 const currentChapterIndex = computed(() => siblingChapters.value.findIndex((comic) => comic.id === props.comic.id))
 const previousChapter = computed(() => siblingChapters.value[currentChapterIndex.value - 1])
 const nextChapter = computed(() => siblingChapters.value[currentChapterIndex.value + 1])
@@ -323,7 +343,7 @@ function onKey(e: KeyboardEvent) {
   if (k === 'Alt' && translation.enabled && translation.displayMode === 'typeset') {
     e.preventDefault(); translation.setPeekingOriginal(true); return
   }
-  if ((k === 'z' || k === 'Z') && !e.ctrlKey && !e.metaKey && !e.altKey && props.comic.format === 'images') {
+  if ((k === 'z' || k === 'Z') && !e.ctrlKey && !e.metaKey && !e.altKey && isSupported.value) {
     loupeHeld.value = true; return
   }
   if ((k === 't' || k === 'T') && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -357,6 +377,8 @@ function onKey(e: KeyboardEvent) {
     toggleFullscreen()
   } else if (k === 'f' || k === 'F') {
     if (isPagedFormat()) readerRef.value?.cycleFit()
+  } else if (k === 'g' || k === 'G') {
+    if (props.comic.format === 'images') readerRef.value?.togglePanelGuide?.()
   } else if (k === '?') {
     if (helpOpen.value) helpOverlay.close()
     else helpOverlay.open()
@@ -434,7 +456,7 @@ onBeforeUnmount(() => {
       ref="readerStage"
       class="reader-stage absolute inset-0 z-0"
       :class="{ 'has-translation-panel': translation.enabled && translation.sidebarOpen }"
-      :style="{ filter: stageFilter }"
+      :style="stageFilter ? { filter: stageFilter } : undefined"
     >
       <component
         v-if="isSupported"
@@ -450,7 +472,9 @@ onBeforeUnmount(() => {
         @ui-state="onUiState"
         @translation-select="translation.select"
         @translation-region="translation.translateRegion"
-        @translation-typeset-move="translation.updateTypesetting($event.pageIndex, $event.blockId, { layoutRect: $event.layoutRect })"
+        @translation-typeset-move="translation.moveBlock($event.pageIndex, $event.blockId, $event.layoutRect)"
+        @translation-block-delete="translation.deleteBlock($event.pageIndex, $event.blockId)"
+        @translation-block-edit-done="translation.stopEditBlock()"
       />
       <div v-else class="grid h-full place-items-center px-6 text-center">
         <div>
@@ -466,15 +490,15 @@ onBeforeUnmount(() => {
         type="button"
         tabindex="-1"
         class="pointer-events-auto absolute inset-y-24 left-0 w-[12%] cursor-w-resize bg-transparent"
-        aria-label="上一页"
-        @click="zone('prev')"
+        :aria-label="readerUi.pageDir === 'rtl' ? '下一页' : '上一页'"
+        @click="zone(readerUi.pageDir === 'rtl' ? 'next' : 'prev')"
       />
       <button
         type="button"
         tabindex="-1"
         class="pointer-events-auto absolute inset-y-24 right-0 w-[12%] cursor-e-resize bg-transparent"
-        aria-label="下一页"
-        @click="zone('next')"
+        :aria-label="readerUi.pageDir === 'rtl' ? '上一页' : '下一页'"
+        @click="zone(readerUi.pageDir === 'rtl' ? 'prev' : 'next')"
       />
     </div>
 
@@ -530,13 +554,15 @@ onBeforeUnmount(() => {
         <ReaderControlDock
           :state="readerUi"
           :loupe-active="loupeActive"
-          :supports-loupe="comic.format === 'images'"
+          :supports-loupe="isSupported"
+          :supports-panel-guide="comic.format === 'images'"
           @zoom="zoom"
           @toggle-read-mode="toggleReadMode"
           @set-mode="setMode"
           @set-dir="setDir"
           @cycle-fit="cycleFit"
           @toggle-loupe="loupePinned = !loupePinned"
+          @toggle-panel-guide="readerRef?.togglePanelGuide?.()"
         />
       </div>
     </Transition>
@@ -551,24 +577,27 @@ onBeforeUnmount(() => {
 
     <!-- settings panel -->
     <SettingsPanel v-model="settingsOpen" :comic="comic" />
-    <TranslationPanel v-if="translation.enabled && translation.sidebarOpen" :page-index="translation.currentPage" :records="translation.visibleRecords"
+    <TranslationPanel v-if="translation.enabled && translation.sidebarOpen" :class="{ 'is-topbar-hidden': !show }" :page-index="translation.currentPage" :records="translation.visibleRecords"
       :busy="translation.busy" :busy-page="translation.busyPage" :phase="translation.phase" :error="translation.error" :notice="translation.notice" :ready="translation.settings.ready"
       :active-id="translation.layer.activeId" v-model:source-language="translation.sourceLanguage" v-model:target-language="translation.targetLanguage"
-      :display-mode="translation.displayMode" :edits="translation.edits" :exporting="typesettingExport.exporting" :export-status="typesettingExport.exportStatus" :prefetching="translation.prefetching" :prefetch-page="translation.prefetchPage" :editing-typeset="translation.editingTypeset" :glossary-count="translation.glossaryCount"
+      :display-mode="translation.displayMode" :edits="translation.edits" :exporting="typesettingExport.exporting" :export-status="typesettingExport.exportStatus" :prefetching="translation.prefetching" :prefetch-page="translation.prefetchPage" :editing-typeset="translation.editingTypeset" :editing-block-id="translation.editingBlockId" :glossary-count="translation.glossaryCount" :can-undo-delete="translation.canUndoDelete"
       @display-mode="translation.setDisplayMode" @geometry="translation.prepareTypesetting(true)" @edit-typesetting="translation.updateTypesetting" @peek-original="translation.setPeekingOriginal" @toggle-edit-typeset="translation.toggleEditingTypeset" @glossary="translation.glossaryOpen = true"
+      @toggle-edit-block="toggleEditBlockPosition" @move-block="translation.moveBlock" @reset-block-position="translation.resetBlockPosition" @delete-block="translation.deleteBlock" @undo-delete="translation.undoDeleteBlock"
       @export-page="typesettingExport.start('png')" @export-book="typesettingExport.start('cbz')" @cancel-export="typesettingExport.cancel"
       @close="translation.sidebarOpen = false" @settings="translation.configOpen = true" @translate="translation.translatePage" @region="translation.startSelection"
       @cancel="translation.cancel" @retry="translation.retry" @clear="translation.clearCache" @locate="locateTranslation" @correct="translation.correctSource" @batch="batchTranslation" />
-    <div v-if="translation.enabled && !translation.sidebarOpen && !translation.selecting" class="translation-mini-dock" @wheel.stop>
+    <div v-if="translation.enabled && !translation.sidebarOpen && !translation.selecting" class="translation-mini-dock" :class="{ 'is-topbar-hidden': !show }" @wheel.stop>
       <button type="button" class="comic-btn" @click="translation.sidebarOpen = true"><Icon name="languages" :size="16" />显示译文</button>
       <button v-if="translation.displayMode === 'typeset'" type="button" class="comic-btn" title="按住对比原图（Alt）" @pointerdown="translation.setPeekingOriginal(true)" @pointerup="translation.setPeekingOriginal(false)" @pointerleave="translation.setPeekingOriginal(false)" @pointercancel="translation.setPeekingOriginal(false)"><Icon name="eye" :size="16" />原图</button>
       <button type="button" class="comic-btn" :disabled="translation.busy" @click="translation.startSelection"><Icon name="scan-line" :size="16" />框选</button>
     </div>
     <div v-if="translation.selecting" class="translation-selection-hint" role="status" @wheel.stop>拖拽框选需要翻译的文字 <button type="button" class="translation-link" @click="translation.selecting = false; translation.sidebarOpen = true">取消 · Esc</button></div>
     <TranslationCard v-if="translation.active" :key="`${translation.active.pageIndex}:${translation.active.block.id}`" :active="translation.active" :busy="translation.busy"
-      @close="translation.closeCard" @correct="translation.correctSource(translation.active!.pageIndex, translation.active!.block.id, $event)" />
+      @close="translation.closeCard" @correct="translation.correctSource(translation.active!.pageIndex, translation.active!.block.id, $event)"
+      @edit-position="toggleEditBlockPosition(translation.active!.pageIndex, translation.active!.block.id)"
+      @delete="translation.deleteBlock(translation.active!.pageIndex, translation.active!.block.id)" />
     <TranslationSettingsDialog v-model="translation.configOpen" :source-language="translation.sourceLanguage" />
-    <GlossaryDialog v-model="translation.glossaryOpen" :comic="comic" @updated="translation.refreshGlossaryState" />
+    <GlossaryDialog v-model="translation.glossaryOpen" :comic="comic" :translation-config="translation.config" @updated="translation.refreshGlossaryState" />
 
     <!-- 快捷键速查 (? 唤出) -->
     <Transition name="view">
@@ -590,7 +619,8 @@ onBeforeUnmount(() => {
             <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">单页 / 双页</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">1</kbd><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">2</kbd></li>
             <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">方向 左→右 / 右→左</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">L</kbd><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">R</kbd></li>
             <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">适应 宽/高/原大</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">F</kbd></li>
-            <li v-if="comic.format === 'images'" class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">局部放大镜（按住）</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">Z</kbd></li>
+            <li v-if="isSupported" class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">局部放大镜（按住）</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">Z</kbd></li>
+            <li v-if="comic.format === 'images'" class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">分镜引导阅读</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">G</kbd></li>
             <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">切换全屏</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">Ctrl ⇧ F</kbd></li>
             <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">显示/隐藏菜单</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">H</kbd></li>
             <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">添加书签</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">B</kbd></li>

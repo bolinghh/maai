@@ -1,7 +1,7 @@
 import type { TranslationBlock, TranslationConfig, TranslationContext } from '../types/translation'
 import { throwIfAborted } from '../utils/translationImage'
 
-export type ServiceKind = 'ocr' | 'ocr-model' | 'mymemory' | 'tencent' | 'deepl' | 'libretranslate'
+export type ServiceKind = 'ocr' | 'panels' | 'ocr-model' | 'mymemory' | 'tencent' | 'deepl' | 'libretranslate'
 export type ServiceRequest = (kind: ServiceKind, endpoint: string, body: Record<string, unknown>, config: TranslationConfig, signal: AbortSignal, extra?: Record<string, string>) => Promise<unknown>
 const encoder = new TextEncoder()
 const loopback = ['localhost', '127.0.0.1', '[::1]']
@@ -12,10 +12,10 @@ export function serviceURL(value: string, invalidMsg = '请填写有效的服务
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback.includes(url.hostname))) throw new Error('云端服务请使用 HTTPS；本机服务可以使用 HTTP。')
   return url
 }
-export function localOCREndpoint(value: string, path: 'ocr' | 'health' = 'ocr') {
+export function localOCREndpoint(value: string, path: 'ocr' | 'health' | 'panels' = 'ocr') {
   const url = serviceURL(value)
   if (!loopback.includes(url.hostname)) throw new Error('OCR 必须使用本机地址，漫画图片仅在本机识别。')
-  url.pathname = url.pathname.replace(/\/+$/, '').replace(/\/(ocr|health)$/, '') + '/' + path
+  url.pathname = url.pathname.replace(/\/+$/, '').replace(/\/(ocr|health|panels)$/, '') + '/' + path
   return url.toString()
 }
 export function libreEndpoint(value: string) {

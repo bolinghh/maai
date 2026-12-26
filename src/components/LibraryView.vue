@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useLibrary, tagLabel, seriesOf, chapterNum } from '../stores/library'
 import type { Comic, Bookmark, ImportResult } from '../types'
 import ComicCard from './ComicCard.vue'
@@ -11,13 +11,44 @@ import Icon from './Icon.vue'
 import { focusFirst, trapFocus, navigateMenu } from '../utils/focus'
 import { alertDialog, confirmDialog } from '../composables/useDialog'
 import { nativeAvailable, type NativeBookCandidate } from '../services/nativeFiles'
-import { clearNativeReaderCache, getNativeCacheStats, listenNativeSourceChanges, unwatchNativeLibraryRoot, watchNativeLibraryRoot, type NativeCacheStats } from '../services/nativeReader'
+import { clearNativeReaderCache, getNativeCacheStats, listenNativeSourceChanges, unwatchNativeLibraryRoot, watchNativeLibraryRoot, writeNativeComicInfo, type NativeCacheStats } from '../services/nativeReader'
+import { fetchMetadataCover, searchMangaMetadata, type MetadataCandidate, type MetadataSource } from '../services/metadata'
+const SeriesDetailDialog = defineAsyncComponent(() => import('./SeriesDetailDialog.vue').then(m => m.default))
+defineOptions({ name: 'LibraryView' })
 import { pickNativeDirectory } from '../services/nativeFiles'
 import { sourceIssueLabel } from '../utils/library'
 
 const lib = useLibrary()
-const hasFilters = computed(() => !!lib.query || lib.activeTag !== null || lib.shelfFilter !== 'all')
+const libraryScroller = ref<HTMLElement>()
+let savedScrollTop = 0
+onDeactivated(() => {
+  savedScrollTop = libraryScroller.value?.scrollTop || 0
+  lib.trimCoverPrefetch()
+})
+onActivated(() => {
+  if (libraryScroller.value && savedScrollTop > 0) libraryScroller.value.scrollTop = savedScrollTop
+})
+const searchInput = ref(lib.query)
+let searchDebounceTimer: number | undefined
+watch(() => lib.query, (val) => {
+  if (val !== searchInput.value) searchInput.value = val
+})
+function onSearchInput(event: Event) {
+  const val = (event.target as HTMLInputElement).value
+  searchInput.value = val
+  window.clearTimeout(searchDebounceTimer)
+  if (lib.comics.length <= 200) {
+    lib.query = val
+    return
+  }
+  searchDebounceTimer = window.setTimeout(() => {
+    lib.query = val
+  }, 150)
+}
+const hasFilters = computed(() => !!lib.query || !!searchInput.value || lib.activeTag !== null || lib.shelfFilter !== 'all')
 function clearFilters() {
+  window.clearTimeout(searchDebounceTimer)
+  searchInput.value = ''
   lib.query = ''
   lib.activeTag = null
   lib.shelfFilter = 'all'
@@ -124,6 +155,7 @@ onMounted(async () => {
   })
 })
 onBeforeUnmount(() => {
+  window.clearTimeout(searchDebounceTimer)
   stopSourceListener?.()
   clearTimeout(sourceChangeTimer)
 })
@@ -133,10 +165,41 @@ const emit = defineEmits<{ (e: 'open', c: Comic, page?: number): void }>()
 // ---- selection / batch delete / clear shelf ----
 const selecting = ref(false)
 const selected = ref<Set<string>>(new Set())
+const lastSelectedId = ref<string | null>(null)
+const multiChapterSeries = computed(() => seriesGroups.value.filter((g) => g.count > 1))
 
-function toggleSelect(id: string) {
+function toggleSeriesSelection(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const name = select.value
+  select.value = ''
+  if (!name) return
+  const group = multiChapterSeries.value.find((g) => g.series === name)
+  if (!group) return
   const s = new Set(selected.value)
+  const allSelected = group.comics.every((c) => s.has(c.id))
+  for (const c of group.comics) {
+    if (allSelected) s.delete(c.id)
+    else s.add(c.id)
+  }
+  selected.value = s
+}
+
+function toggleSelect(id: string, shiftKey = false) {
+  const s = new Set(selected.value)
+  if (shiftKey && lastSelectedId.value && lastSelectedId.value !== id) {
+    const ids = lib.filtered.map((c) => c.id)
+    const from = ids.indexOf(lastSelectedId.value)
+    const to = ids.indexOf(id)
+    if (from >= 0 && to >= 0) {
+      const [lo, hi] = from < to ? [from, to] : [to, from]
+      for (let i = lo; i <= hi; i++) s.add(ids[i]!)
+      selected.value = s
+      lastSelectedId.value = id
+      return
+    }
+  }
   s.has(id) ? s.delete(id) : s.add(id)
+  lastSelectedId.value = id
   selected.value = s
 }
 function selectAll() {
@@ -166,6 +229,59 @@ async function clearShelf() {
 async function confirmRemove(id: string) {
   if (!(await confirmDialog({ title: '删除漫画', message: '确定删除这本漫画？阅读进度会一并删除，且不可撤销。', confirmText: '删除', danger: true }))) return
   await lib.removeComic(id)
+}
+async function confirmRemoveSeries(series: string, comics: Comic[]) {
+  if (!comics.length) return
+  const scope = hasFilters.value ? `当前筛选下“${series}”中的 ${comics.length} 话` : `“${series}”合集的全部 ${comics.length} 话`
+  if (!(await confirmDialog({
+    title: '删除合集',
+    message: `确定将${scope}移出书架？所有章节的阅读进度与翻译缓存都会一并删除，且不可撤销。`,
+    confirmText: '删除合集',
+    danger: true,
+  }))) return
+  await lib.removeComics(comics.map((c) => c.id))
+  if (expanded.value.has(series)) {
+    const next = new Set(expanded.value)
+    next.delete(series)
+    expanded.value = next
+  }
+  if (seriesDetailOpen.value && seriesDetailName.value === series) seriesDetailOpen.value = false
+}
+async function deleteSeriesSources(series: string, comics: Comic[]) {
+  const nativeComics = comics.filter((c) => c.source.type === 'native-dir' || c.source.type === 'native-file')
+  if (!nativeComics.length) return
+  const partialNote = nativeComics.length < comics.length ? `（其余 ${comics.length - nativeComics.length} 话非本机来源，将保留在书架）` : ''
+  if (!(await confirmDialog({
+    title: '永久删除合集源文件',
+    message: `这会永久删除“${series}”中 ${nativeComics.length} 话的原文件${partialNote}，且无法从书架恢复。\n\n确定继续？`,
+    confirmText: '继续',
+    danger: true,
+  }))) return
+  if (!(await confirmDialog({
+    title: '最后确认',
+    message: `永久删除“${series}”的 ${nativeComics.length} 话源文件并移出书架？此操作不可撤销。`,
+    confirmText: '永久删除',
+    danger: true,
+  }))) return
+  const failed: string[] = []
+  for (const comic of nativeComics) {
+    try {
+      await lib.deleteSourceFiles(comic.id)
+    } catch {
+      failed.push(comic.title)
+    }
+  }
+  if (failed.length) {
+    importError.value = `有 ${failed.length} 话源文件删除失败，已保留在书架中。`
+  }
+  if (!seriesGroups.value.some((g) => g.series === series)) {
+    if (expanded.value.has(series)) {
+      const next = new Set(expanded.value)
+      next.delete(series)
+      expanded.value = next
+    }
+    if (seriesDetailOpen.value && seriesDetailName.value === series) seriesDetailOpen.value = false
+  }
 }
 async function confirmReset(id: string) {
   if (!(await confirmDialog({ title: '重置进度', message: '将这本漫画的阅读进度重置为未读？书签会保留。', confirmText: '重置' }))) return
@@ -238,6 +354,65 @@ const editAuthor = ref('')
 const editSummary = ref('')
 const editTags = ref('')
 const editCover = ref<string | undefined>()
+const editMetaSource = ref<MetadataSource>('bangumi')
+const editMetaSearching = ref(false)
+const editMetaResults = ref<MetadataCandidate[]>([])
+const editMetaMsg = ref('')
+const seriesDetailOpen = ref(false)
+const seriesDetailName = ref('')
+const activeSeriesComics = computed(() => seriesGroups.value.find(g => g.series === seriesDetailName.value)?.comics || [])
+function openSeriesDetail(series: string) {
+  seriesDetailName.value = series
+  seriesDetailOpen.value = true
+}
+async function searchEditMetadata() {
+  const q = (editSeries.value || editTitle.value).trim()
+  if (!q || editMetaSearching.value) return
+  editMetaSearching.value = true
+  editMetaMsg.value = ''
+  try {
+    editMetaResults.value = await searchMangaMetadata(q, editMetaSource.value)
+    if (!editMetaResults.value.length) editMetaMsg.value = '未找到匹配元数据。'
+  } catch (err: any) {
+    editMetaMsg.value = err?.message || '搜索元数据失败。'
+  } finally {
+    editMetaSearching.value = false
+  }
+}
+async function applyEditMetadata(cand: MetadataCandidate) {
+  editSeries.value = cand.series || cand.title
+  if (cand.author) editAuthor.value = cand.author
+  if (cand.summary) editSummary.value = cand.summary
+  if (cand.tags.length) {
+    const merged = new Set([...editTags.value.split(/[,，]/).map(s => s.trim()).filter(Boolean), ...cand.tags])
+    editTags.value = [...merged].join(', ')
+  }
+  if (cand.coverUrl) {
+    const cover = await fetchMetadataCover(cand.coverUrl).catch(() => undefined)
+    if (cover) editCover.value = cover
+  }
+  editMetaResults.value = []
+  editMetaMsg.value = '已填充刮削内容，请点击“保存”。'
+}
+async function saveComicInfoXml() {
+  if (!editComic.value) return
+  const target = editComic.value.source.rootPath || editComic.value.source.path
+  if (!target) { editMetaMsg.value = '只有本机文件或目录支持写入 ComicInfo.xml。'; return }
+  try {
+    const out = await writeNativeComicInfo(target, {
+      title: editTitle.value.trim() || editComic.value.title,
+      series: editSeries.value.trim() || undefined,
+      writer: editAuthor.value.trim() || undefined,
+      summary: editSummary.value.trim() || undefined,
+      tags: editTags.value.split(/[,，]/).map(s => s.trim()).filter(Boolean).join(', ') || undefined,
+      manga: editComic.value.pageDir === 'rtl' ? 'YesAndRightToLeft' : 'No',
+      pageCount: editComic.value.totalPages,
+    })
+    editMetaMsg.value = `已写入：${out}`
+  } catch (err: any) {
+    editMetaMsg.value = err?.message || '写入 ComicInfo.xml 失败。'
+  }
+}
 async function openEdit(comic: Comic) {
   editComic.value = comic
   editTitle.value = comic.title
@@ -246,6 +421,8 @@ async function openEdit(comic: Comic) {
   editSummary.value = comic.summary || ''
   editTags.value = comic.tags.join(', ')
   editCover.value = await lib.coverDataUrl(comic)
+  editMetaResults.value = []
+  editMetaMsg.value = ''
   editOpen.value = true
 }
 async function saveEdit() {
@@ -332,7 +509,28 @@ watch([() => lib.query, () => lib.activeTag, () => lib.shelfFilter, () => lib.so
 watch(catalogPages, (pages) => {
   if (catalogPage.value > pages) catalogPage.value = pages
 })
-watch(selecting, () => { catalogPage.value = 1 })
+watch(selecting, () => { catalogPage.value = 1; lastSelectedId.value = null })
+watch(
+  [pagedSeriesGroups, pagedSelection, () => lib.recent, selecting, expanded, seriesPages],
+  () => {
+    const ids: string[] = []
+    if (!selecting.value && !hasFilters.value) {
+      for (const c of lib.recent) ids.push(c.id)
+    }
+    if (selecting.value) {
+      for (const c of pagedSelection.value) ids.push(c.id)
+    } else {
+      for (const g of pagedSeriesGroups.value) {
+        if (g.comics[0]) ids.push(g.comics[0].id)
+        if (g.count > 1 && expanded.value.has(g.series)) {
+          for (const c of visibleSeriesComics(g.series, g.comics)) ids.push(c.id)
+        }
+      }
+    }
+    if (ids.length) void lib.prefetchCovers(ids)
+  },
+  { immediate: true },
+)
 
 // ---- import handlers ----
 function acceptImportResult(result: ImportResult, openFirst = false) {
@@ -583,7 +781,8 @@ const shelfNames = { all: '全部漫画', unread: '未开始', reading: '阅读�
 const shelfTitle = computed(() => shelfNames[lib.shelfFilter])
 const seriesPanelId = (series: string) => `series-${encodeURIComponent(series)}`
 function collapseSeries(series: string) {
-  const trigger = document.getElementById(seriesPanelId(series))?.previousElementSibling as HTMLElement | null
+  const prev = document.getElementById(seriesPanelId(series))?.previousElementSibling as HTMLElement | null
+  const trigger = prev?.matches('button') ? prev : prev?.querySelector<HTMLElement>('.series-card')
   toggleExpand(series)
   nextTick(() => trigger?.focus())
 }
@@ -596,7 +795,7 @@ const healthDialog = ref<HTMLElement>()
 const editDialog = ref<HTMLElement>()
 const statsDialog = ref<HTMLElement>()
 const batchEditDialog = ref<HTMLElement>()
-const libraryModalOpen = computed(() => bookmarksOpen.value || healthOpen.value || editOpen.value || statsOpen.value || batchEditOpen.value || translationJobs.open)
+const libraryModalOpen = computed(() => bookmarksOpen.value || healthOpen.value || editOpen.value || statsOpen.value || batchEditOpen.value || seriesDetailOpen.value || translationJobs.open)
 for (const [visible, root] of [[bookmarksOpen, bookmarkDialog], [healthOpen, healthDialog], [editOpen, editDialog], [statsOpen, statsDialog], [batchEditOpen, batchEditDialog]] as const) {
   let opener: HTMLElement | null = null
   watch(visible, async (open) => {
@@ -633,7 +832,7 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
     <header class="library-toolbar">
       <button class="icon-button sidebar-toggle" aria-label="打开侧栏" :aria-expanded="sidebarOpen" @click="sidebarOpen = true"><Icon name="columns-2" :size="20" /></button>
       <h1>{{ shelfTitle }}</h1>
-      <label class="search-field library-search" for="library-search"><Icon name="search" :size="17" /><input id="library-search" v-model="lib.query" type="search" aria-label="搜索漫画" placeholder="搜索书名…" /></label>
+      <label class="search-field library-search" for="library-search"><Icon name="search" :size="17" /><input id="library-search" :value="searchInput" type="search" aria-label="搜索漫画" placeholder="搜索书名…" @input="onSearchInput" /></label>
       <nav class="library-actions" aria-label="书库操作">
         <div class="relative">
           <button type="button" class="comic-btn comic-btn--accent" aria-haspopup="menu" :aria-expanded="importOpen" @click="importOpen = !importOpen; manageOpen = false"><Icon name="plus" :size="17" />导入<Icon name="chevron-down" :size="14" /></button>
@@ -693,7 +892,11 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
     </header>
       <div v-if="selecting" class="selection-bar">
         <div class="selection-bar__inner">
-          <strong class="mr-auto text-sm text-[color:var(--text)]">已选 {{ selected.size }} 本</strong>
+          <strong class="mr-auto text-sm text-[color:var(--text)]">已选 {{ selected.size }} 本 <span class="ml-1.5 text-xs font-normal text-[color:var(--text-dim)]">支持 Shift 连选</span></strong>
+          <select v-if="multiChapterSeries.length" aria-label="按合集勾选或取消" class="translation-input !w-auto !max-w-[180px] !min-h-9 !py-1 text-xs" @change="toggleSeriesSelection">
+            <option value="">按合集勾选…</option>
+            <option v-for="g in multiChapterSeries" :key="g.series" :value="g.series">{{ g.comics.every(c => selected.has(c.id)) ? '✓ ' : '' }}{{ g.series }}（{{ g.count }} 话）</option>
+          </select>
           <button class="comic-btn comic-btn--ghost" @click="selectAll">全选当前结果</button>
           <button class="comic-btn comic-btn--ghost" :disabled="!selected.size" @click="batchEditOpen = true">
             <Icon name="tag" :size="18" /> 批量标签
@@ -707,14 +910,15 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
     <div v-if="importOpen || manageOpen" class="fixed inset-0 z-40" @click="importOpen = false; manageOpen = false" />
 
     <input ref="folderInput" type="file" webkitdirectory hidden @change="onFolder" />
-    <input ref="fileInput" type="file" multiple accept=".pdf,image/*,.cbz,.cbr,.zip,.rar,.cb7,.7z" hidden @change="onFiles" />
+    <input ref="fileInput" type="file" multiple accept=".pdf,image/*,.cbz,.cbr,.zip,.rar,.cb7,.7z,.epub" hidden @change="onFiles" />
     <input ref="relinkFolderInput" type="file" webkitdirectory hidden @change="onRelinkSelection" />
-    <input ref="relinkFileInput" type="file" multiple accept=".pdf,image/*,.cbz,.cbr,.zip,.rar,.cb7,.7z" hidden @change="onRelinkSelection" />
+    <input ref="relinkFileInput" type="file" multiple accept=".pdf,image/*,.cbz,.cbr,.zip,.rar,.cb7,.7z,.epub" hidden @change="onRelinkSelection" />
     <input ref="archiveInput" type="file" accept=".cbz,.cbr,.zip,.rar" hidden @change="onArchive" />
     <input ref="batchInput" type="file" webkitdirectory hidden @change="onBatch" />
     <input ref="restoreInput" type="file" accept="application/json,.json" hidden @change="restoreBackup" />
 
     <main
+      ref="libraryScroller"
       class="library-content relative flex-1 overflow-y-auto"
       tabindex="-1"
       @dragenter.prevent="dragActive = true"
@@ -789,11 +993,11 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
               <template v-for="(g, groupIndex) in pagedSeriesGroups" :key="g.series">
                 <ComicCard v-if="g.count === 1" :comic="g.comics[0]" :index="(catalogPage - 1) * PAGE_SIZE + groupIndex + 1" @open="emit('open', $event)" @edit="openEdit" @reset="confirmReset" @favorite="lib.toggleFavorite" @rescan="rescanComic" @relink="relinkComic" @delete-source="deleteSource" @remove="confirmRemove" />
                 <template v-else>
-                  <SeriesCard :series="g.series" :comic="g.comics[0]" :count="g.count" :expanded="expanded.has(g.series)" :panel-id="seriesPanelId(g.series)" @toggle="toggleExpand(g.series)" />
+                  <SeriesCard :series="g.series" :comic="g.comics[0]" :count="g.count" :expanded="expanded.has(g.series)" :panel-id="seriesPanelId(g.series)" :has-native-source="g.comics.some(c => c.source.type === 'native-dir' || c.source.type === 'native-file')" :native-count="g.comics.filter(c => c.source.type === 'native-dir' || c.source.type === 'native-file').length" @toggle="toggleExpand(g.series)" @detail="openSeriesDetail(g.series)" @remove-series="confirmRemoveSeries(g.series, g.comics)" @delete-series-source="deleteSeriesSources(g.series, g.comics)" />
                   <Transition name="series-unfold"><div v-if="expanded.has(g.series)" :id="seriesPanelId(g.series)" class="series-unfold">
                   <div class="series-detail">
                     <div class="series-detail__inner">
-                    <div class="series-detail-heading"><h3>{{ g.series }}<span>{{ g.count }} 话</span></h3><button class="comic-btn comic-btn--ghost" :aria-label="`收起 ${g.series}`" @click="collapseSeries(g.series)">收起<Icon name="chevron-up" :size="15" /></button></div>
+                    <div class="series-detail-heading"><h3>{{ g.series }}<span>{{ g.count }} 话</span></h3><div class="flex flex-wrap items-center gap-2"><button type="button" class="comic-btn comic-btn--ghost" @click="openSeriesDetail(g.series)"><Icon name="globe" :size="14" />系列详情与刮削</button><button type="button" class="comic-btn comic-btn--ghost text-[color:var(--danger)]" :aria-label="`删除 ${g.series} 合集`" @click="confirmRemoveSeries(g.series, g.comics)"><Icon name="trash-2" :size="14" />删除合集</button><button class="comic-btn comic-btn--ghost" :aria-label="`收起 ${g.series}`" @click="collapseSeries(g.series)">收起<Icon name="chevron-up" :size="15" /></button></div></div>
                     <div class="library-grid series-grid">
                     <ComicCard v-for="(c, issueIndex) in visibleSeriesComics(g.series, g.comics)" :key="c.id" :comic="c" :index="((seriesPages[g.series] || 1) - 1) * PAGE_SIZE + issueIndex + 1" @open="emit('open', $event)" @edit="openEdit" @reset="confirmReset" @favorite="lib.toggleFavorite" @rescan="rescanComic" @relink="relinkComic" @delete-source="deleteSource" @remove="confirmRemove" />
                     <nav v-if="g.count > PAGE_SIZE" class="col-span-full flex items-center justify-center gap-3 py-3" :aria-label="`${g.series} 分页`">
@@ -875,6 +1079,23 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
           <label class="block text-sm font-medium text-[color:var(--text)]">标签<input v-model="editTags" class="mt-1.5 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--surface)] px-3 py-2.5" placeholder="用逗号分隔" /></label>
           <label class="block text-sm font-medium text-[color:var(--text)]">简介<textarea v-model="editSummary" rows="2" class="mt-1.5 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--surface)] px-3 py-2 text-sm" placeholder="可选（支持从 ComicInfo.xml 自动读取）" /></label>
           <label class="block text-sm font-medium text-[color:var(--text)]">自定义封面<input type="file" accept="image/*" class="mt-1.5 block w-full text-sm text-[color:var(--text-dim)]" @change="onCoverFile" /></label>
+          <div v-if="nativeSupported" class="rounded-lg border border-[color:var(--line)] bg-[color:var(--surface-2)] p-3 space-y-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <select v-model="editMetaSource" class="translation-input !w-24 !min-h-8 text-xs">
+                <option value="bangumi">Bangumi</option>
+                <option value="anilist">AniList</option>
+              </select>
+              <button type="button" class="comic-btn !py-1 text-xs" :disabled="editMetaSearching" @click="searchEditMetadata">{{ editMetaSearching ? '搜索中…' : '在线刮削元数据' }}</button>
+              <button type="button" class="comic-btn !py-1 text-xs" @click="saveComicInfoXml">写入 ComicInfo.xml</button>
+            </div>
+            <p v-if="editMetaMsg" class="text-xs text-[color:var(--accent)]">{{ editMetaMsg }}</p>
+            <ul v-if="editMetaResults.length" class="max-h-32 space-y-1.5 overflow-y-auto text-xs">
+              <li v-for="cand in editMetaResults" :key="`${cand.source}:${cand.id}`" class="flex items-center justify-between gap-2 rounded border border-[color:var(--line)] bg-[color:var(--surface)] px-2 py-1.5">
+                <span class="truncate">{{ cand.title }}<span v-if="cand.year" class="text-[color:var(--text-dim)]"> ({{ cand.year }})</span></span>
+                <button type="button" class="comic-btn !py-0.5 !px-2 text-xs shrink-0" @click="applyEditMetadata(cand)">填充</button>
+              </li>
+            </ul>
+          </div>
           <div class="flex justify-end gap-3 pt-2"><button type="button" class="comic-btn comic-btn--ghost" @click="editOpen = false">取消</button><button class="comic-btn comic-btn--accent">保存</button></div>
         </form>
       </div>
@@ -970,6 +1191,7 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
       </div>
     </Transition>
 
+    <SeriesDetailDialog v-model="seriesDetailOpen" :series="seriesDetailName" :comics="activeSeriesComics" @open="emit('open', $event)" @remove-series="confirmRemoveSeries(seriesDetailName, activeSeriesComics)" />
     <!-- 批量标签 / 系列 -->
     <Transition name="view">
       <div v-if="batchEditOpen" class="library-dialog-scrim" @keydown="trapFocus($event, batchEditDialog)" @click.self="batchEditOpen = false" @keydown.esc.stop.prevent="batchEditOpen = false">

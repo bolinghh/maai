@@ -46,7 +46,7 @@ watch(
       @keydown.esc.stop.prevent="close"
       @keydown="trapFocus($event, panel)"
     >
-      <div class="absolute inset-0 bg-black/40 backdrop-blur-sm" aria-hidden="true" />
+      <div class="pointer-events-none absolute inset-0 bg-black/40 backdrop-blur-sm" aria-hidden="true" />
 
       <aside
         ref="panel"

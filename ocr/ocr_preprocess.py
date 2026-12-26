@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import cv2
 import numpy as np
 import ocr_ctd
+import ocr_manga_ocr
 
 
 def _has_detections(result):
@@ -77,11 +78,34 @@ def _compute_tiles(length, tile_size, overlap):
     return tiles
 
 
-def _call_engine(engine, rgb):
+def _call_engine(engine, rgb, manga_ocr_runtime=None):
     arr = np.ascontiguousarray(rgb)
     if hasattr(engine, "load_img"):
         arr = np.ascontiguousarray(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
-    return engine(arr)
+    res = engine(arr)
+    if manga_ocr_runtime is None or not _has_detections(res):
+        return res
+    try:
+        kept_boxes, kept_txts, kept_scores = [], [], []
+        for pts, orig_txt, orig_score in zip(res.boxes, res.txts, res.scores):
+            box_arr = np.asarray(pts, dtype=np.float32)
+            crop = ocr_manga_ocr.crop_axis_aligned(rgb, box_arr)
+            if crop is None:
+                continue
+            txt = manga_ocr_runtime.recognize_crop(crop)
+            if txt:
+                kept_boxes.append(box_arr)
+                kept_txts.append(txt)
+                kept_scores.append(max(0.95, float(orig_score)))
+            elif str(orig_txt).strip():
+                kept_boxes.append(box_arr)
+                kept_txts.append(str(orig_txt).strip())
+                kept_scores.append(float(orig_score))
+        if kept_boxes:
+            return SimpleNamespace(boxes=np.asarray(kept_boxes, dtype=np.float32), txts=kept_txts, scores=kept_scores)
+    except Exception:
+        pass
+    return res
 
 
 def _strip_ranges(h, w):
@@ -134,7 +158,7 @@ def _collect_tile_detections(res, start, end, vertical, h, w, detections):
         detections.append((arr, str(txt), float(score), edge_margin))
 
 
-def _slice_and_recognize_impl(engine, rgb, ctd_session=None):
+def _slice_and_recognize_impl(engine, rgb, ctd_session=None, manga_ocr_runtime=None):
     h, w = rgb.shape[:2]
     if h < 1 or w < 1:
         res = _to_result([])
@@ -149,14 +173,14 @@ def _slice_and_recognize_impl(engine, rgb, ctd_session=None):
     for start, end in ranges:
         tile = np.ascontiguousarray(rgb[start:end, :] if vertical else rgb[:, start:end])
         if ctd_session is not None:
-            res, tile_mask = ocr_ctd.recognize_with_ctd(engine, tile, session=ctd_session)
+            res, tile_mask = ocr_ctd.recognize_with_ctd(engine, tile, session=ctd_session, manga_ocr_runtime=manga_ocr_runtime)
             if tile_mask is not None:
                 if vertical:
                     full_mask[start:end, :] = np.maximum(full_mask[start:end, :], tile_mask)
                 else:
                     full_mask[:, start:end] = np.maximum(full_mask[:, start:end], tile_mask)
         else:
-            res = _call_engine(engine, tile)
+            res = _call_engine(engine, tile, manga_ocr_runtime=manga_ocr_runtime)
         _collect_tile_detections(res, start, end, vertical, h, w, detections)
 
     result = _to_result(dedupe_detections(detections))
@@ -166,13 +190,13 @@ def _slice_and_recognize_impl(engine, rgb, ctd_session=None):
     return result
 
 
-def slice_and_recognize(engine, rgb):
+def slice_and_recognize(engine, rgb, manga_ocr_runtime=None):
     """Slice extreme-aspect-ratio webtoon/horizontal strips into overlapping tiles and merge detections."""
-    return _slice_and_recognize_impl(engine, rgb, ctd_session=None)
+    return _slice_and_recognize_impl(engine, rgb, ctd_session=None, manga_ocr_runtime=manga_ocr_runtime)
 
 
-def _slice_and_recognize_ctd(engine, rgb, session):
-    return _slice_and_recognize_impl(engine, rgb, ctd_session=session)
+def _slice_and_recognize_ctd(engine, rgb, session, manga_ocr_runtime=None):
+    return _slice_and_recognize_impl(engine, rgb, ctd_session=session, manga_ocr_runtime=manga_ocr_runtime)
 
 
 def pad_small_image(rgb, min_side=400):
@@ -225,48 +249,51 @@ def gamma_correct(rgb):
     return np.ascontiguousarray(cv2.LUT(rgb, lut))
 
 
-def _recognize_array(engine, rgb):
+def _recognize_array(engine, rgb, manga_ocr_runtime=None):
     h, w = rgb.shape[:2]
     aspect = max(w, h) / max(1, min(w, h))
     if aspect >= 2.8 and max(w, h) > 1600:
-        return slice_and_recognize(engine, rgb)
+        return slice_and_recognize(engine, rgb, manga_ocr_runtime=manga_ocr_runtime)
     if min(w, h) < 400:
         padded, pad_x, pad_y = pad_small_image(rgb, 400)
-        return unpad_result(_call_engine(engine, padded), pad_x, pad_y, w, h)
-    return _call_engine(engine, rgb)
+        return unpad_result(_call_engine(engine, padded, manga_ocr_runtime=manga_ocr_runtime), pad_x, pad_y, w, h)
+    return _call_engine(engine, rgb, manga_ocr_runtime=manga_ocr_runtime)
 
 
-def _recognize_ctd_array(engine, rgb, session):
+def _recognize_ctd_array(engine, rgb, session, manga_ocr_runtime=None):
     h, w = rgb.shape[:2]
     aspect = max(w, h) / max(1, min(w, h))
     if aspect >= 2.8 and max(w, h) > 1600:
-        return _slice_and_recognize_ctd(engine, rgb, session)
+        return _slice_and_recognize_ctd(engine, rgb, session, manga_ocr_runtime=manga_ocr_runtime)
     if min(w, h) < 400:
         padded, pad_x, pad_y = pad_small_image(rgb, 400)
-        res, padded_mask = ocr_ctd.recognize_with_ctd(engine, padded, session=session)
+        res, padded_mask = ocr_ctd.recognize_with_ctd(engine, padded, session=session, manga_ocr_runtime=manga_ocr_runtime)
         unpadded = unpad_result(res, pad_x, pad_y, w, h)
         unpadded.raw_mask = np.ascontiguousarray(padded_mask[pad_y:pad_y + h, pad_x:pad_x + w])
         unpadded.detector = "ctd"
         return unpadded
-    res, raw_mask = ocr_ctd.recognize_with_ctd(engine, np.ascontiguousarray(rgb), session=session)
+    res, raw_mask = ocr_ctd.recognize_with_ctd(engine, np.ascontiguousarray(rgb), session=session, manga_ocr_runtime=manga_ocr_runtime)
     res.raw_mask = raw_mask
     res.detector = "ctd"
     return res
 
 
-def run_ocr_with_preprocessing(engine, image, detector="auto", execution_provider="auto"):
-    """Run OCR with optional CTD ONNX detection, strip slicing, padding, and dark-invert/gamma retries."""
+def run_ocr_with_preprocessing(engine, image, detector="auto", execution_provider="auto", language="ja", recognizer="auto"):
+    """Run OCR with optional CTD ONNX detection, MangaOCR recognition, strip slicing, padding, and dark-invert/gamma retries."""
     rgb = np.asarray(image)
+    manga_ocr_runtime = None
+    if language == "ja" and recognizer in ("auto", "manga_ocr"):
+        manga_ocr_runtime = ocr_manga_ocr.get_manga_ocr_session(execution_provider=execution_provider)
     ctd_raw_mask = None
     if detector in ("auto", "ctd") and hasattr(engine, "crop_text_regions") and hasattr(engine, "recognize_txt"):
         session = ocr_ctd.get_ctd_session(execution_provider=execution_provider)
         if session is not None:
-            ctd_res = _recognize_ctd_array(engine, rgb, session)
+            ctd_res = _recognize_ctd_array(engine, rgb, session, manga_ocr_runtime=manga_ocr_runtime)
             ctd_raw_mask = getattr(ctd_res, "raw_mask", None)
             if _has_detections(ctd_res):
                 return ctd_res
 
-    result = _recognize_array(engine, rgb)
+    result = _recognize_array(engine, rgb, manga_ocr_runtime=manga_ocr_runtime)
     if _has_detections(result):
         if ctd_raw_mask is not None:
             result.raw_mask = ctd_raw_mask
@@ -274,7 +301,7 @@ def run_ocr_with_preprocessing(engine, image, detector="auto", execution_provide
     gray_mean = float(np.mean(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)))
     if gray_mean < 110.0:
         inverted = 255 - rgb
-        retry = _recognize_array(engine, inverted)
+        retry = _recognize_array(engine, inverted, manga_ocr_runtime=manga_ocr_runtime)
         if _has_detections(retry):
             if ctd_raw_mask is not None:
                 retry.raw_mask = ctd_raw_mask
@@ -282,7 +309,7 @@ def run_ocr_with_preprocessing(engine, image, detector="auto", execution_provide
     else:
         corrected = gamma_correct(rgb)
         if corrected is not None:
-            retry = _recognize_array(engine, corrected)
+            retry = _recognize_array(engine, corrected, manga_ocr_runtime=manga_ocr_runtime)
             if _has_detections(retry):
                 if ctd_raw_mask is not None:
                     retry.raw_mask = ctd_raw_mask

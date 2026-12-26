@@ -56,7 +56,7 @@ export function parseTypesettingGeometry(raw: unknown, rawArea: TranslationRect)
       const [pl, pt, pr, pb] = value.patchBox || []
       if (
         typeof value.inpaintPatch !== 'string' ||
-        value.inpaintPatch.length > 40_000 ||
+        value.inpaintPatch.length > 80_000 ||
         !PATCH_URL.test(value.inpaintPatch) ||
         ![pl, pt, pr, pb].every(n => Number.isFinite(n) && n >= 0 && n <= 1000) ||
         pr <= pl || pb <= pt

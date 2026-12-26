@@ -26,9 +26,9 @@ export const translationLanguages = [
 ]
 export const useTranslationSettings = defineStore('translationSettings', () => {
   let saved: {
-    provider?: TranslationConfig['provider']; ocrEndpoint?: string; ocrDetector?: TranslationConfig['ocrDetector']; ocrInpainter?: TranslationConfig['ocrInpainter']
+    provider?: TranslationConfig['provider']; ocrEndpoint?: string; ocrDetector?: TranslationConfig['ocrDetector']; ocrRecognizer?: TranslationConfig['ocrRecognizer']; ocrInpainter?: TranslationConfig['ocrInpainter']
     ocrExecutionProvider?: TranslationConfig['ocrExecutionProvider']; endpoint?: string; model?: string; indexEndpoint?: string; indexModel?: string
-    jsonMode?: boolean; secretId?: string; region?: string; rememberCredentials?: boolean; autoTranslate?: boolean; prefetchNext?: boolean; defaultTypesetFont?: string
+    jsonMode?: boolean; secretId?: string; region?: string; rememberCredentials?: boolean; autoTranslate?: boolean; prefetchNext?: boolean; defaultTypesetFont?: string; exportFormat?: 'webp' | 'jpeg' | 'png'
   } = {}
   try { saved = JSON.parse(localStorage.getItem('mangareader.translationSettings') || '{}') || {} } catch { /* defaults */ }
   const endpoint = ref(typeof saved.endpoint === 'string' ? saved.endpoint : '')
@@ -39,6 +39,7 @@ export const useTranslationSettings = defineStore('translationSettings', () => {
   const provider = ref<TranslationConfig['provider']>(translationProviders.some((item) => item.value === saved.provider) ? saved.provider! : saved.endpoint && saved.model ? 'compatible' : 'mymemory')
   const ocrEndpoint = ref(typeof saved.ocrEndpoint === 'string' ? saved.ocrEndpoint : 'http://127.0.0.1:8876')
   const ocrDetector = ref<'auto' | 'rapidocr' | 'ctd'>(saved.ocrDetector === 'rapidocr' || saved.ocrDetector === 'ctd' ? saved.ocrDetector : 'auto')
+  const ocrRecognizer = ref<'auto' | 'rapidocr' | 'manga_ocr'>(saved.ocrRecognizer === 'rapidocr' || saved.ocrRecognizer === 'manga_ocr' ? saved.ocrRecognizer : 'auto')
   const ocrInpainter = ref<'auto' | 'telea' | 'lama'>(saved.ocrInpainter === 'telea' || saved.ocrInpainter === 'lama' ? saved.ocrInpainter : 'auto')
   const ocrExecutionProvider = ref<'auto' | 'gpu' | 'cpu'>(saved.ocrExecutionProvider === 'gpu' || saved.ocrExecutionProvider === 'cpu' ? saved.ocrExecutionProvider : 'auto')
   const secretId = ref(typeof saved.secretId === 'string' ? saved.secretId : '')
@@ -47,21 +48,29 @@ export const useTranslationSettings = defineStore('translationSettings', () => {
   const autoTranslate = ref(saved.autoTranslate === true)
   const prefetchNext = ref(saved.prefetchNext === true)
   const defaultTypesetFont = ref(typeof saved.defaultTypesetFont === 'string' && saved.defaultTypesetFont ? saved.defaultTypesetFont : 'default')
+  const exportFormat = ref<'webp' | 'jpeg' | 'png'>(saved.exportFormat === 'png' || saved.exportFormat === 'jpeg' || saved.exportFormat === 'webp' ? saved.exportFormat : 'webp')
   const email = ref('')
   const apiKey = ref('') // Deliberately kept out of localStorage/IndexedDB; optionally stored in OS keyring.
   const indexApiKey = ref('')
   const ready = computed(() => !!ocrEndpoint.value.trim() && (provider.value === 'compatible' ? !!endpoint.value.trim() && !!model.value.trim() : provider.value === 'indextranslate' ? !!indexEndpoint.value.trim() && !!indexModel.value.trim() : provider.value === 'libretranslate' ? !!endpoint.value.trim() : true))
 
+  let credentialsPromise: Promise<void> | null = null
   async function loadStoredCredentials() {
     if (!isTauri() || !rememberCredentials.value) return
-    const [storedProviderKey, storedIndexKey, storedEmail] = await Promise.all([
-      provider.value !== 'mymemory' && provider.value !== 'indextranslate' ? getStoredCredential(providerCredentialKey(provider.value)) : Promise.resolve(''),
-      getStoredCredential('indextranslate'),
-      getStoredCredential('mymemory-email'),
-    ])
-    if (storedProviderKey && !apiKey.value) apiKey.value = storedProviderKey
-    if (storedIndexKey && !indexApiKey.value) indexApiKey.value = storedIndexKey
-    if (storedEmail && !email.value) email.value = storedEmail
+    if (credentialsPromise) return credentialsPromise
+    credentialsPromise = (async () => {
+      const [storedProviderKey, storedIndexKey, storedEmail] = await Promise.all([
+        provider.value !== 'mymemory' && provider.value !== 'indextranslate' ? getStoredCredential(providerCredentialKey(provider.value)) : Promise.resolve(''),
+        getStoredCredential('indextranslate'),
+        getStoredCredential('mymemory-email'),
+      ])
+      if (storedProviderKey && !apiKey.value) apiKey.value = storedProviderKey
+      if (storedIndexKey && !indexApiKey.value) indexApiKey.value = storedIndexKey
+      if (storedEmail && !email.value) email.value = storedEmail
+    })().catch(() => {
+      credentialsPromise = null
+    })
+    return credentialsPromise
   }
 
   async function persistCredentials() {
@@ -79,19 +88,19 @@ export const useTranslationSettings = defineStore('translationSettings', () => {
     }
   }
 
-  watch([provider, ocrEndpoint, ocrDetector, ocrInpainter, ocrExecutionProvider, endpoint, model, indexEndpoint, indexModel, jsonMode, secretId, region, rememberCredentials, autoTranslate, prefetchNext, defaultTypesetFont], () => {
+  watch([provider, ocrEndpoint, ocrDetector, ocrRecognizer, ocrInpainter, ocrExecutionProvider, endpoint, model, indexEndpoint, indexModel, jsonMode, secretId, region, rememberCredentials, autoTranslate, prefetchNext, defaultTypesetFont, exportFormat], () => {
     try {
       localStorage.setItem('mangareader.translationSettings', JSON.stringify({
-        provider: provider.value, ocrEndpoint: ocrEndpoint.value, ocrDetector: ocrDetector.value, ocrInpainter: ocrInpainter.value, ocrExecutionProvider: ocrExecutionProvider.value,
+        provider: provider.value, ocrEndpoint: ocrEndpoint.value, ocrDetector: ocrDetector.value, ocrRecognizer: ocrRecognizer.value, ocrInpainter: ocrInpainter.value, ocrExecutionProvider: ocrExecutionProvider.value,
         endpoint: endpoint.value, model: model.value, indexEndpoint: indexEndpoint.value, indexModel: indexModel.value, jsonMode: jsonMode.value,
         secretId: secretId.value, region: region.value, rememberCredentials: rememberCredentials.value, autoTranslate: autoTranslate.value,
-        prefetchNext: prefetchNext.value, defaultTypesetFont: defaultTypesetFont.value,
+        prefetchNext: prefetchNext.value, defaultTypesetFont: defaultTypesetFont.value, exportFormat: exportFormat.value,
       }))
     } catch { /* still usable for this session */ }
   })
   return {
-    provider, ocrEndpoint, ocrDetector, ocrInpainter, ocrExecutionProvider, endpoint, model, indexEndpoint, indexModel, jsonMode,
-    apiKey, indexApiKey, secretId, region, email, rememberCredentials, autoTranslate, prefetchNext, defaultTypesetFont, ready,
+    provider, ocrEndpoint, ocrDetector, ocrRecognizer, ocrInpainter, ocrExecutionProvider, endpoint, model, indexEndpoint, indexModel, jsonMode,
+    apiKey, indexApiKey, secretId, region, email, rememberCredentials, autoTranslate, prefetchNext, defaultTypesetFont, exportFormat, ready,
     loadStoredCredentials, persistCredentials,
   }
 })

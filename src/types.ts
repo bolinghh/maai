@@ -29,6 +29,8 @@ export interface Comic {
   title: string
   format: ComicFormat
   cover?: string // dataURL
+  /** Revision stamp for disk-backed cover served via manga-resource://cover/<id> on desktop. */
+  coverRev?: number
   addedAt: number
   lastReadAt: number
   lastPosition: number // page index for images/pdf
@@ -144,6 +146,8 @@ export interface ReaderUiState {
   pageDir: 'ltr' | 'rtl'
   fit: 'width' | 'height' | 'actual'
   zoom: number
+  panelGuide?: boolean
+  panelProgress?: { current: number; total: number } | null
 }
 
 export interface ReaderController {
@@ -155,6 +159,7 @@ export interface ReaderController {
   setMode: (mode: 'single' | 'double') => void
   setDir: (dir: 'ltr' | 'rtl') => void
   cycleFit: () => void
+  togglePanelGuide?: () => void
   capturePage: (pageIndex: number, signal: AbortSignal, region?: import('./types/translation').TranslationRect) => Promise<import('./types/translation').TranslationFrame>
   visiblePages: () => number[]
 }

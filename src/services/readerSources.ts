@@ -1,8 +1,8 @@
 import type { Comic, ReaderFile } from '../types'
 import { byName, isImage, mimeForImage, naturalCompare } from '../utils/library'
 import { db, safePut, sessionGet, sessionSet } from './libraryPersistence'
-import { nativeFileInfo } from './nativeFiles'
-import { openNativeReaderSource } from './nativeReader'
+import { isNativeDirectory, nativeFileInfo } from './nativeFiles'
+import { openNativeReaderSource, openNativeSourceWithPassword } from './nativeReader'
 import { openBrowserArchiveReader } from './archiveReader'
 
 function fileReaderSources(files: File[]): ReaderFile[] {
@@ -30,13 +30,19 @@ async function markReadable(comic: Comic) {
 export async function resolveFiles(comic: Comic): Promise<ReaderFile[]> {
   const s = comic.source
   if (s.type === 'native-dir') {
-    if (!s.rootPath || !s.pagePaths?.length) throw new Error('目录来源信息不完整，请重新关联。')
-    try { await nativeFileInfo(s.pagePaths[0]) } catch {
+    if (!s.rootPath) throw new Error('目录来源信息不完整，请重新关联。')
+    if (s.pagePaths?.length) {
+      try { await nativeFileInfo(s.pagePaths[0]) } catch {
+        s.status = 'missing'
+        await safePut(comic)
+        throw new Error('原图片目录已移动或文件缺失，请在书目管理中重新关联。')
+      }
+    } else if (!(await isNativeDirectory(s.rootPath))) {
       s.status = 'missing'
       await safePut(comic)
       throw new Error('原图片目录已移动或文件缺失，请在书目管理中重新关联。')
     }
-    const files = await openNativeReaderSource(s.rootPath, s.pagePaths)
+    const files = await openNativeReaderSource(s.rootPath, s.pagePaths?.length ? s.pagePaths : undefined)
     await markReadable(comic)
     return files
   }
@@ -47,7 +53,7 @@ export async function resolveFiles(comic: Comic): Promise<ReaderFile[]> {
       await safePut(comic)
       throw new Error('原文件已移动或缺失，请在书目管理中重新关联。')
     }
-    const files = await openNativeReaderSource(s.path)
+    const files = await openNativeSourceWithPassword(s.path)
     await markReadable(comic)
     return files
   }

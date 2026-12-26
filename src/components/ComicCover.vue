@@ -9,10 +9,11 @@ const library = useLibrary()
 const url = ref('')
 let generation = 0
 
-watch(() => props.comic.id, async (id, previous) => {
+watch([() => props.comic.id, () => props.comic.cover, () => props.comic.coverRev] as const, async ([id, cover, coverRev], previous) => {
   const current = ++generation
-  if (previous) library.releaseCoverUrl(previous)
-  const resolved = await library.acquireCoverUrl(id, props.comic.cover)
+  const prevId = previous?.[0]
+  if (prevId) library.releaseCoverUrl(prevId)
+  const resolved = await library.acquireCoverUrl(id, cover, coverRev)
   if (current === generation) url.value = resolved
   else library.releaseCoverUrl(id)
 }, { immediate: true })
@@ -24,6 +25,6 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <img v-if="url" :src="url" class="h-full w-full object-cover" :alt="alt || `${comic.title} 封面`" />
+  <img v-if="url" :src="url" loading="lazy" decoding="async" class="h-full w-full object-cover" :alt="alt || `${comic.title} 封面`" />
   <div v-else class="grid h-full w-full place-items-center text-[color:var(--text-dim)]"><Icon name="book-open" :size="22" /></div>
 </template>

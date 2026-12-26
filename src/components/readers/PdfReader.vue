@@ -6,7 +6,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import type { Comic, ReaderFile, ReaderUiState } from '../../types'
 import { useReaderCore } from '../../composables/useReaderCore'
 import { useReadingSettings } from '../../stores/settings'
-import { sharpenImageData } from '../../utils/sharpen'
+import { sharpenCanvasInPlace } from '../../utils/sharpen'
 import { FenwickTree } from '../../utils/readerState'
 import Icon from '../Icon.vue'
 import TranslationLayer from '../TranslationLayer.vue'
@@ -15,13 +15,15 @@ import { encodeTranslationFrame, throwIfAborted } from '../../utils/translationI
 
 const settings = useReadingSettings()
 
-const props = defineProps<{ comic: Comic; files: ReaderFile[]; initialPage?: number | null; translation?: TranslationLayerState }>()
+const props = defineProps<{ comic: Comic; files: ReaderFile[]; initialPage?: number | null; translation?: TranslationLayerState; loupeActive?: boolean }>()
 const emit = defineEmits<{
   (e: 'progress', p: { position: number; total: number }): void
   (e: 'ui-state', state: ReaderUiState): void
   (e: 'translation-select', value: TranslationActivation): void
   (e: 'translation-region', value: TranslationSelection): void
   (e: 'translation-typeset-move', value: { pageIndex: number; blockId: string; layoutRect: TranslationRect }): void
+  (e: 'translation-block-delete', value: { pageIndex: number; blockId: string }): void
+  (e: 'translation-block-edit-done'): void
 }>()
 const {
   lib, idx, currentIndex, readMode, mode, dir, fit, rotation, spreadOffset,
@@ -338,17 +340,14 @@ function schedulePrefetch() {
     }
   })()
 }
-/** pdf.js 直接渲染到 canvas: 锐化只需对位图做 USM, 零额外解码开销(走 Worker, 不卡主线程) */
+/** pdf.js 直接渲染到 canvas: 优先走共享单例 WebGL2 GPU 着色器原地 USM (<1ms), 无 WebGL2 时回退至 Worker */
 async function applySharpenIfNeeded(cv: HTMLCanvasElement) {
   if (!settings.sharpen || cv.width === 0 || cv.height === 0) return
-  const ctx = cv.getContext('2d')!
-  const img = ctx.getImageData(0, 0, cv.width, cv.height)
-  const out = await sharpenImageData(img, {
+  await sharpenCanvasInPlace(cv, {
     radius: settings.sharpenRadius,
     strength: settings.sharpenStrength,
     threshold: settings.sharpenThreshold,
   })
-  ctx.putImageData(out, 0, 0)
 }
 
 // ---- webtoon 模式: 渲染指定页到对应 canvas (懒渲染) ----
@@ -360,7 +359,7 @@ async function renderPage(n: number) {
   try {
     const page = await doc.getPage(n + 1)
     const base = page.getViewport({ scale: 1 })
-    const avail = (webtoonEl.value?.clientWidth || 800) - 16
+    const avail = Math.min((webtoonEl.value?.clientWidth || 800) - 16, 1000)
     const fit = Math.max(0.1, (avail * scale.value) / base.width)
     const cssViewport = page.getViewport({ scale: fit })
     const dpr = Math.min(window.devicePixelRatio || 1, Math.sqrt(12_000_000 / Math.max(1, cssViewport.width * cssViewport.height)))
@@ -660,20 +659,27 @@ watch(() => props.comic.spreadOffset, () => {
     void renderSpreadFade()
   }
 })
-// 锐化开关/参数变化时实时重渲染当前视图
-watch(
-  () => [settings.sharpen, settings.sharpenStrength, settings.sharpenRadius, settings.sharpenThreshold],
-  () => {
-    if (!doc) return
-    if (readMode.value === 'webtoon') {
-      rendered.clear()
-      rerenderVisible()
-    } else {
-      clearPageCache() // 锐化参数变化 -> 缓存位图未含新锐化, 失效重渲
-      renderSpread()
-    }
-  },
-)
+let sharpenDebounceTimer: number | undefined
+function rerenderForSharpen() {
+  if (!doc) return
+  if (readMode.value === 'webtoon') {
+    rendered.clear()
+    rerenderVisible()
+  } else {
+    clearPageCache()
+    renderSpread()
+  }
+}
+// 锐化开关立即生效; 拖动参数滑块去抖 180ms 避免频繁全页重绘
+watch(() => settings.sharpen, () => {
+  window.clearTimeout(sharpenDebounceTimer)
+  rerenderForSharpen()
+})
+watch(() => [settings.sharpenStrength, settings.sharpenRadius, settings.sharpenThreshold], () => {
+  if (!settings.sharpen) return
+  window.clearTimeout(sharpenDebounceTimer)
+  sharpenDebounceTimer = window.setTimeout(rerenderForSharpen, 180)
+})
 // ---- 文本搜索 (pdfjs 文本层) ----
 // Ctrl/Cmd+F 打开; 逐页抽取文本匹配, 记录命中页+摘要, 可上一个/下一个跳转。
 const findOpen = ref(false)
@@ -760,6 +766,92 @@ async function capturePage(pageIndex: number, signal: AbortSignal, region?: Tran
   } catch (cause) { throwIfAborted(signal); throw cause }
   finally { signal.removeEventListener('abort', abort); canvas.width = 0; canvas.height = 0 }
 }
+const loupePos = ref<{ left: number; top: number } | null>(null)
+const loupeCanvas = ref<HTMLCanvasElement | null>(null)
+const LOUPE_SIZE = 220
+
+function findPdfLoupeCanvas(clientX: number, clientY: number): HTMLCanvasElement | null {
+  const container = root.value
+  if (!container) return null
+  const list = readMode.value === 'webtoon'
+    ? Array.from(container.querySelectorAll<HTMLCanvasElement>('.webtoon-page canvas'))
+    : [canvasL.value, canvasR.value].filter((c): c is HTMLCanvasElement => !!c)
+  for (const cv of list) {
+    if (!cv.width || !cv.height) continue
+    const rect = cv.getBoundingClientRect()
+    if (!rect.width || !rect.height) continue
+    if (clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom) {
+      return cv
+    }
+  }
+  return null
+}
+
+let loupeRaf = 0
+let loupePoint = { x: 0, y: 0 }
+
+function drawPdfLoupe(srcCanvas: HTMLCanvasElement, rect: DOMRect, clientX: number, clientY: number) {
+  const dst = loupeCanvas.value
+  if (!dst || !loupePos.value) return
+  const zoom = settings.loupeZoom || 2.2
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const pixelSize = Math.round(LOUPE_SIZE * dpr)
+  if (dst.width !== pixelSize || dst.height !== pixelSize) {
+    dst.width = pixelSize
+    dst.height = pixelSize
+  }
+  const ctx = dst.getContext('2d')
+  if (!ctx) return
+  ctx.clearRect(0, 0, pixelSize, pixelSize)
+  const relX = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+  const relY = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height))
+  const sw = (LOUPE_SIZE / (rect.width * zoom)) * srcCanvas.width
+  const sh = (LOUPE_SIZE / (rect.height * zoom)) * srcCanvas.height
+  const sx = relX * srcCanvas.width - sw / 2
+  const sy = relY * srcCanvas.height - sh / 2
+  ctx.imageSmoothingEnabled = true
+  ctx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, pixelSize, pixelSize)
+}
+
+function flushLoupe() {
+  loupeRaf = 0
+  if (!props.loupeActive) { loupePos.value = null; return }
+  const { x: clientX, y: clientY } = loupePoint
+  const srcCanvas = findPdfLoupeCanvas(clientX, clientY)
+  if (!srcCanvas) { loupePos.value = null; return }
+  const rect = srcCanvas.getBoundingClientRect()
+  const vw = window.innerWidth || 1200
+  const vh = window.innerHeight || 800
+  const left = Math.min(vw - LOUPE_SIZE - 12, Math.max(12, clientX - LOUPE_SIZE / 2))
+  const top = Math.min(vh - LOUPE_SIZE - 12, Math.max(12, clientY - LOUPE_SIZE / 2))
+  const wasMounted = !!loupePos.value
+  loupePos.value = { left, top }
+  if (wasMounted && loupeCanvas.value) {
+    drawPdfLoupe(srcCanvas, rect, clientX, clientY)
+  } else {
+    void nextTick(() => drawPdfLoupe(srcCanvas, rect, clientX, clientY))
+  }
+}
+
+function updateLoupe(event: PointerEvent) {
+  if (!props.loupeActive) {
+    if (loupePos.value) clearLoupe()
+    return
+  }
+  loupePoint = { x: event.clientX, y: event.clientY }
+  if (!loupeRaf) loupeRaf = requestAnimationFrame(flushLoupe)
+}
+
+function clearLoupe() {
+  if (loupeRaf) { cancelAnimationFrame(loupeRaf); loupeRaf = 0 }
+  loupePos.value = null
+}
+watch(() => props.loupeActive, (active) => { if (!active) clearLoupe() })
+onBeforeUnmount(() => {
+  window.clearTimeout(sharpenDebounceTimer)
+  clearLoupe()
+})
+
 defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit, capturePage, visiblePages })
 </script>
 
@@ -767,6 +859,8 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
   <div
     ref="root"
     class="reader-root relative h-full w-full overflow-hidden bg-[color:var(--stage)]"
+    @pointermove="updateLoupe"
+    @pointerleave="clearLoupe"
     @touchstart.passive="onTouchStart"
     @touchmove="onTouchMove"
     @touchend.passive="onTouchEnd"
@@ -795,21 +889,21 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
           ref="canvasL"
           class="block border border-white/10 shadow-2xl"
         />
-        <TranslationLayer v-if="displayedPages.get(0) === idx && !loading" :page-index="idx" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" />
+        <TranslationLayer v-if="displayedPages.get(0) === idx && !loading" :page-index="idx" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" @block-delete="emit('translation-block-delete', $event)" @block-edit-done="emit('translation-block-edit-done')" />
         </div>
         <div v-if="mode === 'double' && !(spreadOffset === 1 && idx === 0) && idx + 1 < total" class="relative shrink-0" :style="{ transform: `translate(${tx}px, ${ty}px) scale(${scale}) rotate(${rotation}deg)`, transition: dragging ? 'none' : 'transform .25s cubic-bezier(.16,1,.3,1)' }">
         <canvas
           ref="canvasR"
           class="block border border-white/10 shadow-2xl"
         />
-        <TranslationLayer v-if="displayedPages.get(1) === idx + 1" :page-index="idx + 1" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" />
+        <TranslationLayer v-if="displayedPages.get(1) === idx + 1" :page-index="idx + 1" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" @block-delete="emit('translation-block-delete', $event)" @block-edit-done="emit('translation-block-edit-done')" />
         </div>
       </div>
     </div>
 
     <!-- Webtoon 竖向滚动模式 (#3: 仅窗口内挂载 canvas, 其余占位维持滚动) -->
     <div v-else ref="webtoonEl" class="webtoon-scroll h-full w-full" @scroll="onScroll">
-      <div class="mx-auto flex max-w-[1000px] flex-col items-center gap-1 px-2 py-2">
+      <div class="mx-auto flex flex-col items-center gap-1 px-2 py-2" :style="{ maxWidth: `${Math.round(1000 * scale)}px` }">
         <div aria-hidden="true" class="w-full shrink-0" :style="{ height: `${topSpacerHeight}px` }" />
         <div
           v-for="pageIndex in renderIndices"
@@ -824,7 +918,7 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
             class="webtoon-img block border border-white/10 shadow-lg"
             draggable="false"
           />
-          <TranslationLayer v-if="rendered.has(pageIndex)" :page-index="pageIndex" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" />
+          <TranslationLayer v-if="rendered.has(pageIndex)" :page-index="pageIndex" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" @block-delete="emit('translation-block-delete', $event)" @block-edit-done="emit('translation-block-edit-done')" />
           </div>
           <div v-if="loadingPage.has(pageIndex)" class="absolute inset-0 grid place-items-center text-xs text-[color:var(--text-dim)]">渲染中…</div>
         </div>
@@ -874,5 +968,19 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
       </div>
     </Transition>
 
+    <Teleport to="body">
+      <canvas
+        v-if="loupeActive && loupePos"
+        ref="loupeCanvas"
+        aria-hidden="true"
+        class="reader-loupe pointer-events-none fixed z-50 rounded-full border-2 border-white/75 bg-[color:var(--stage)] shadow-2xl"
+        :style="{
+          width: `${LOUPE_SIZE}px`,
+          height: `${LOUPE_SIZE}px`,
+          left: `${loupePos.left}px`,
+          top: `${loupePos.top}px`,
+        }"
+      />
+    </Teleport>
   </div>
 </template>

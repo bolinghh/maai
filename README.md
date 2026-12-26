@@ -1,6 +1,6 @@
-# Manga Reader
+# Koma（格间）
 
-Manga Reader 是一个桌面优先的本地漫画阅读器，使用 Vue 3、TypeScript、Vite 与 Tauri 2 构建。漫画文件保留在用户选择的位置；应用只保存书目、阅读进度、书签和设置。
+Koma（格间）是一个桌面优先的本地漫画阅读器，使用 Vue 3、TypeScript、Vite 与 Tauri 2 构建。漫画文件保留在用户选择的位置；应用只保存书目、阅读进度、书签和设置。
 
 ## 支持格式
 
@@ -30,7 +30,7 @@ Manga Reader 是一个桌面优先的本地漫画阅读器，使用 Vue 3、Type
 
 图片通过本地 RapidOCR 识别，翻译服务只接收文字，无需图片模型。Windows x64 安装版已包含独立 OCR 程序和日语、英语、简体中文模型，不需要安装 Python、运行脚本或联网下载这三种语言的模型。
 
-1. 安装并打开 Manga Reader，打开漫画后点击顶部“翻译”或按 `T`。
+1. 安装并打开 Koma（格间），打开漫画后点击顶部“翻译”或按 `T`。
 2. 在“翻译服务设置”中选择文字翻译服务、填写所需凭据，检测 OCR 和文字翻译后保存。首次识别或准备模型时自动后台启动 OCR；状态显示启动、就绪或失败，失败后可重试。内置 OCR 不免除文字翻译服务的额度或收费。
 3. 选择原文与译文语言，翻译当前页；点读查看对照，切换“嵌字”替换安全的白底气泡。关闭应用会结束由应用启动的 OCR，手动运行的独立服务不受影响。默认地址 `http://127.0.0.1:8876`，端口被其他程序占用时请改用其他本机端口。
 
@@ -88,7 +88,7 @@ npm run tauri build  # 校验内置 OCR 后生成 Windows NSIS 安装包
 
 OCR 发布构建使用 PyInstaller 目录模式，完整运行目录作为 Tauri 资源分发。构建工具读取 `ocr/requirements-build.lock` 验证依赖版本，用 `ocr/models-manifest.json` 校验模型并生成运行目录校验清单与第三方许可；缺少组件、校验不符或 OCR 源码改变后未重新打包时，发布构建直接失败。构建产物位于 `dist-desktop/ocr-runtime`，约 294MB（安装程序压缩前）；该目录不提交版本控制。可在新环境中先用 `ocr/.venv/Scripts/python.exe -m pip install -r ocr/requirements-build.lock` 安装锁定依赖，再运行 `npm run build:ocr`。
 
-应用名称、窗口、安装包和品牌图形统一为 Manga Reader / 漫画阅读器，图标母版为 `public_root/favicon.svg`。应用标识 `com.mangareader.reader`、数据库名称和用户数据目录保持兼容；译文数据库 v5 在 v4 基础上增加术语表存储，保留原有识别、译文与嵌字调整记录。
+应用名称、窗口、安装包和品牌图形统一为 Koma / 格间，图标母版为 `public_root/favicon.svg`。应用标识 `com.mangareader.reader`、数据库名称和用户数据目录保持兼容；译文数据库 v5 在 v4 基础上增加术语表存储，保留原有识别、译文与嵌字调整记录。
 
 可用 `ocr/.venv/Scripts/python.exe scripts/smoke-packaged-ocr.py` 验证构建产物，也可把解出的安装包 `ocr-runtime` 路径作为参数。验证先校验全部运行文件，再以不含 Python 的 PATH、空模型缓存和禁止外网下载的代理启动独立程序，实际识别三种语言并检查气泡边界。它不替代全新 Windows 虚拟机的安装、退出、端口冲突和原版本升级验收。
 

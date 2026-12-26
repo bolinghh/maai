@@ -19,22 +19,26 @@ mod ocr;
 mod typesetting_export;
 mod credentials;
 mod comic_info;
+mod epub;
+mod metadata;
+mod library_db;
+mod batch_import;
 
 const CACHE_LIMIT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-const MEMORY_PAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MEMORY_PAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PAGE_BYTES: u64 = 128 * 1024 * 1024;
 const SESSION_TTL_MS: u128 = 30 * 60 * 1000;
 
 #[derive(Default)]
 struct MemoryPageCache {
-    entries: HashMap<(String, usize), Vec<u8>>,
+    entries: HashMap<(String, usize), Arc<[u8]>>,
     order: VecDeque<(String, usize)>,
     total_bytes: usize,
 }
 
 impl MemoryPageCache {
-    fn get(&mut self, key: &(String, usize)) -> Option<Vec<u8>> {
-        let data = self.entries.get(key)?.clone();
+    fn get(&mut self, key: &(String, usize)) -> Option<Arc<[u8]>> {
+        let data = Arc::clone(self.entries.get(key)?);
         if let Some(pos) = self.order.iter().position(|item| item == key) {
             self.order.remove(pos);
             self.order.push_back(key.clone());
@@ -42,7 +46,7 @@ impl MemoryPageCache {
         Some(data)
     }
 
-    fn insert(&mut self, key: (String, usize), data: Vec<u8>) {
+    fn insert(&mut self, key: (String, usize), data: Arc<[u8]>) {
         if data.len() > MEMORY_PAGE_CACHE_BYTES / 2 {
             return;
         }
@@ -103,6 +107,7 @@ struct ReaderSession {
     kind: SessionKind,
     pages: Arc<Vec<PageSource>>,
     zip_archive: Option<Arc<Mutex<zip::ZipArchive<File>>>>,
+    password: Option<String>,
     read_lock: Arc<Mutex<()>>,
     last_access: u128,
 }
@@ -207,7 +212,7 @@ fn active_session(state: &NativeState, token: &str) -> Result<ReaderSession, Str
     Ok(session.clone())
 }
 
-fn is_image_name(name: &str) -> bool {
+pub(crate) fn is_image_name(name: &str) -> bool {
     matches!(
         Path::new(name)
             .extension()
@@ -258,7 +263,7 @@ fn sort_page_metadata(pages: &mut Vec<(String, u64, PageSource)>) {
     pages.sort_by(|a, b| natord::compare(&a.0, &b.0));
 }
 
-fn safe_archive_path(raw: &str) -> Result<String, String> {
+pub(crate) fn safe_archive_path(raw: &str) -> Result<String, String> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./");
     if trimmed.is_empty()
@@ -271,13 +276,32 @@ fn safe_archive_path(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn list_7z(path: &Path) -> Result<Vec<(String, u64, PageSource)>, String> {
-    let reader = sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty())
-        .map_err(|error| error.to_string())?;
+pub(crate) fn is_password_error_text(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("password") || lower.contains("encrypted") || lower.contains("decrypt") || lower.contains("bad password") || lower.contains("wrong password")
+}
+
+fn list_7z(path: &Path, password: Option<&str>) -> Result<Vec<(String, u64, PageSource)>, String> {
+    let pw = password
+        .filter(|s| !s.is_empty())
+        .map(sevenz_rust::Password::from)
+        .unwrap_or_else(sevenz_rust::Password::empty);
+    let mut reader = sevenz_rust::SevenZReader::open(path, pw).map_err(|error| {
+        let msg = error.to_string();
+        if is_password_error_text(&msg) {
+            format!("PASSWORD_REQUIRED:{msg}")
+        } else {
+            msg
+        }
+    })?;
     let mut pages = Vec::new();
+    let mut encrypted_found = false;
     for entry in &reader.archive().files {
         if entry.is_directory() {
             continue;
+        }
+        if entry.has_stream && entry.is_directory == false {
+            // 7z header may hide encryption until first read or flag entry
         }
         let name = safe_archive_path(entry.name())?;
         if !is_image_name(&name) {
@@ -291,18 +315,49 @@ fn list_7z(path: &Path) -> Result<Vec<(String, u64, PageSource)>, String> {
             },
         ));
     }
+    if !pages.is_empty() {
+        let first_name = match &pages[0].2 {
+            PageSource::SevenZ { name } => name.clone(),
+            _ => String::new(),
+        };
+        let mut probed = Ok(());
+        let _ = reader.for_each_entries(|entry, r| {
+            if !entry.is_directory() && entry.name() == first_name {
+                let mut probe = [0u8; 16];
+                if let Err(err) = r.read(&mut probe) {
+                    probed = Err(err.to_string());
+                }
+                return Ok(false);
+            }
+            Ok(true)
+        });
+        if let Err(msg) = probed {
+            if password.is_none() || is_password_error_text(&msg) {
+                return Err(format!("PASSWORD_REQUIRED:{msg}"));
+            }
+            return Err(msg);
+        }
+    }
+    let _ = &mut encrypted_found;
     sort_page_metadata(&mut pages);
     Ok(pages)
 }
 
-fn list_zip_with_archive(path: &Path) -> Result<(Vec<(String, u64, PageSource)>, zip::ZipArchive<File>), String> {
+fn list_zip_with_archive(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<(Vec<(String, u64, PageSource)>, zip::ZipArchive<File>), String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
     let mut pages = Vec::new();
+    let mut first_encrypted_idx: Option<usize> = None;
     for index in 0..archive.len() {
         let entry = archive.by_index(index).map_err(|error| error.to_string())?;
         if !entry.is_file() || !is_image_name(entry.name()) {
             continue;
+        }
+        if entry.encrypted() && first_encrypted_idx.is_none() {
+            first_encrypted_idx = Some(index);
         }
         let enclosed = entry
             .enclosed_name()
@@ -310,24 +365,61 @@ fn list_zip_with_archive(path: &Path) -> Result<(Vec<(String, u64, PageSource)>,
         let name = enclosed.to_string_lossy().replace('\\', "/");
         pages.push((name.clone(), entry.size(), PageSource::Zip { entry_index: index, name }));
     }
+    if let Some(enc_idx) = first_encrypted_idx {
+        let Some(pw) = password.filter(|s| !s.is_empty()) else {
+            return Err("PASSWORD_REQUIRED:此压缩包已加密，请输入解压密码。".into());
+        };
+        let mut entry = archive.by_index_decrypt(enc_idx, pw.as_bytes()).map_err(|error| {
+            let msg = error.to_string();
+            if matches!(error, zip::result::ZipError::InvalidPassword) || is_password_error_text(&msg) {
+                "PASSWORD_REQUIRED:解压密码错误，请重试。".to_string()
+            } else {
+                msg
+            }
+        })?;
+        let mut probe = [0u8; 64];
+        if let Err(err) = entry.read(&mut probe) {
+            return Err(format!("PASSWORD_REQUIRED:解压密码错误或文件已损坏（{err}）"));
+        }
+    }
     sort_page_metadata(&mut pages);
     Ok((pages, archive))
 }
 
 #[cfg(test)]
 fn list_zip(path: &Path) -> Result<Vec<(String, u64, PageSource)>, String> {
-    list_zip_with_archive(path).map(|(pages, _)| pages)
+    list_zip_with_archive(path, None).map(|(pages, _)| pages)
 }
 
-fn list_rar(path: &Path) -> Result<Vec<(String, u64, PageSource)>, String> {
-    let archive = unrar::Archive::new(path)
-        .open_for_listing()
-        .map_err(|error| error.to_string())?;
+fn list_rar(path: &Path, password: Option<&str>) -> Result<Vec<(String, u64, PageSource)>, String> {
+    let archive = match password.filter(|s| !s.is_empty()) {
+        Some(pw) => unrar::Archive::with_password(path, pw).open_for_listing(),
+        None => unrar::Archive::new(path).open_for_listing(),
+    }
+    .map_err(|error| {
+        let msg = error.to_string();
+        if is_password_error_text(&msg) {
+            format!("PASSWORD_REQUIRED:{msg}")
+        } else {
+            msg
+        }
+    })?;
     let mut pages = Vec::new();
+    let mut has_encrypted = false;
     for entry in archive {
-        let entry = entry.map_err(|error| error.to_string())?;
+        let entry = entry.map_err(|error| {
+            let msg = error.to_string();
+            if is_password_error_text(&msg) {
+                format!("PASSWORD_REQUIRED:{msg}")
+            } else {
+                msg
+            }
+        })?;
         if !entry.is_file() {
             continue;
+        }
+        if entry.is_encrypted() {
+            has_encrypted = true;
         }
         let raw_name = entry.filename.to_string_lossy().to_string();
         let name = safe_archive_path(&raw_name)?;
@@ -342,6 +434,25 @@ fn list_rar(path: &Path) -> Result<Vec<(String, u64, PageSource)>, String> {
             },
         ));
     }
+    if has_encrypted && !pages.is_empty() {
+        let Some(pw) = password.filter(|s| !s.is_empty()) else {
+            return Err("PASSWORD_REQUIRED:此 RAR 压缩包已加密，请输入解压密码。".into());
+        };
+        let target_name = match &pages[0].2 {
+            PageSource::Rar { name } => name.clone(),
+            _ => unreachable!(),
+        };
+        let mut proc_arch = unrar::Archive::with_password(path, pw)
+            .open_for_processing()
+            .map_err(|e| format!("PASSWORD_REQUIRED:{e}"))?;
+        while let Some(header) = proc_arch.read_header().map_err(|e| format!("PASSWORD_REQUIRED:{e}"))? {
+            if header.entry().filename == target_name {
+                header.read().map_err(|e| format!("PASSWORD_REQUIRED:解压密码错误（{e}）"))?;
+                break;
+            }
+            proc_arch = header.skip().map_err(|e| e.to_string())?;
+        }
+    }
     sort_page_metadata(&mut pages);
     Ok(pages)
 }
@@ -351,6 +462,7 @@ fn open_reader_source(
     state: tauri::State<'_, NativeState>,
     path: String,
     page_paths: Option<Vec<String>>,
+    password: Option<String>,
 ) -> Result<ReaderSourceSession, String> {
     let source_path = PathBuf::from(&path);
     let meta = fs::metadata(&source_path).map_err(|error| error.to_string())?;
@@ -361,6 +473,7 @@ fn open_reader_source(
         .to_ascii_lowercase();
     let mut listed: Vec<(String, u64, PageSource)> = Vec::new();
     let mut zip_archive: Option<Arc<Mutex<zip::ZipArchive<File>>>> = None;
+    let pw_ref = password.as_deref().filter(|s| !s.is_empty());
     let kind = if extension == "pdf" {
         SessionKind::Pdf
     } else if meta.is_dir() || page_paths.as_ref().is_some_and(|pages| !pages.is_empty()) {
@@ -368,32 +481,73 @@ fn open_reader_source(
         if !canonical_root.is_dir() {
             return Err("native image source root is not a directory".to_string());
         }
-        for page in page_paths.unwrap_or_default() {
-            let page_path = PathBuf::from(&page);
-            let canonical_page = page_path.canonicalize().map_err(|error| error.to_string())?;
-            if !canonical_page.starts_with(&canonical_root) || !is_image_name(&canonical_page.to_string_lossy()) {
-                return Err("image page is outside the selected source root".to_string());
+        let mut direct_files: HashMap<String, (String, u64, PathBuf)> = HashMap::new();
+        if let Ok(entries) = fs::read_dir(&canonical_root) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else { continue };
+                if !ft.is_file() {
+                    continue;
+                }
+                let file_name = entry.file_name().to_string_lossy().to_string();
+                if !is_image_name(&file_name) {
+                    continue;
+                }
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let full_path = canonical_root.join(&file_name);
+                direct_files.insert(file_name.to_lowercase(), (file_name, size, full_path));
             }
-            let page_meta = fs::metadata(&canonical_page).map_err(|error| error.to_string())?;
-            let name = page_path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or(&page)
-                .to_string();
-            listed.push((name, page_meta.len(), PageSource::Direct(canonical_page)));
+        }
+        let requested_pages = page_paths.unwrap_or_default();
+        if requested_pages.is_empty() {
+            for (_, (name, size, full_path)) in direct_files {
+                listed.push((name, size, PageSource::Direct(full_path)));
+            }
+        } else {
+            for page in requested_pages {
+                let page_path = PathBuf::from(&page);
+                let fast_match = page_path
+                    .parent()
+                    .filter(|p| *p == source_path.as_path() || *p == canonical_root.as_path())
+                    .and_then(|_| page_path.file_name())
+                    .and_then(|n| n.to_str())
+                    .and_then(|name| direct_files.get(&name.to_lowercase()));
+                if let Some((name, size, full_path)) = fast_match {
+                    listed.push((name.clone(), *size, PageSource::Direct(full_path.clone())));
+                } else {
+                    let canonical_page = page_path.canonicalize().map_err(|error| error.to_string())?;
+                    if !canonical_page.starts_with(&canonical_root) || !is_image_name(&canonical_page.to_string_lossy()) {
+                        return Err("image page is outside the selected source root".to_string());
+                    }
+                    let page_meta = fs::metadata(&canonical_page).map_err(|error| error.to_string())?;
+                    let name = page_path
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or(&page)
+                        .to_string();
+                    listed.push((name, page_meta.len(), PageSource::Direct(canonical_page)));
+                }
+            }
         }
         sort_page_metadata(&mut listed);
         SessionKind::Images
     } else if matches!(extension.as_str(), "cbz" | "zip") {
-        let (pages, archive) = list_zip_with_archive(&source_path)?;
+        let (pages, archive) = list_zip_with_archive(&source_path, pw_ref)?;
         listed = pages;
         zip_archive = Some(Arc::new(Mutex::new(archive)));
         SessionKind::Archive
+    } else if extension == "epub" {
+        let (pages, archive, _) = epub::list_epub_with_archive(&source_path)?;
+        listed = pages
+            .into_iter()
+            .map(|(name, size, entry_index)| (name.clone(), size, PageSource::Zip { entry_index, name }))
+            .collect();
+        zip_archive = Some(Arc::new(Mutex::new(archive)));
+        SessionKind::Archive
     } else if matches!(extension.as_str(), "cbr" | "rar") {
-        listed = list_rar(&source_path)?;
+        listed = list_rar(&source_path, pw_ref)?;
         SessionKind::Archive
     } else if matches!(extension.as_str(), "cb7" | "7z") {
-        listed = list_7z(&source_path)?;
+        listed = list_7z(&source_path, pw_ref)?;
         SessionKind::Archive
     } else {
         return Err("unsupported native reader source".to_string());
@@ -425,6 +579,7 @@ fn open_reader_source(
                 kind,
                 pages,
                 zip_archive,
+                password: pw_ref.map(str::to_string),
                 read_lock,
                 last_access: now_millis(),
             },
@@ -447,7 +602,7 @@ fn close_reader_source(state: tauri::State<'_, NativeState>, token: String) {
     }
 }
 
-fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -485,31 +640,34 @@ fn read_page(session: &ReaderSession, page: usize) -> Result<Vec<u8>, String> {
     let bytes = match source {
         PageSource::Direct(path) => fs::read(path).map_err(|error| error.to_string())?,
         PageSource::Zip { entry_index, .. } => {
-            if let Some(archive_handle) = &session.zip_archive {
-                let mut archive = archive_handle.lock().map_err(|_| "archive handle unavailable".to_string())?;
-                let mut entry = archive.by_index(*entry_index).map_err(|error| error.to_string())?;
+            let read_zip = |archive: &mut zip::ZipArchive<File>| -> Result<Vec<u8>, String> {
+                let mut entry = if let Some(pw) = session.password.as_deref() {
+                    archive.by_index_decrypt(*entry_index, pw.as_bytes()).map_err(|e| e.to_string())?
+                } else {
+                    archive.by_index(*entry_index).map_err(|e| e.to_string())?
+                };
                 if entry.size() > MAX_PAGE_BYTES {
                     return Err("archive page exceeds the 128 MB safety limit".to_string());
                 }
                 let mut data = Vec::with_capacity(entry.size() as usize);
                 entry.read_to_end(&mut data).map_err(|error| error.to_string())?;
-                data
+                Ok(data)
+            };
+            if let Some(archive_handle) = &session.zip_archive {
+                let mut archive = archive_handle.lock().map_err(|_| "archive handle unavailable".to_string())?;
+                read_zip(&mut archive)?
             } else {
                 let file = File::open(&session.path).map_err(|error| error.to_string())?;
                 let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
-                let mut entry = archive.by_index(*entry_index).map_err(|error| error.to_string())?;
-                if entry.size() > MAX_PAGE_BYTES {
-                    return Err("archive page exceeds the 128 MB safety limit".to_string());
-                }
-                let mut data = Vec::with_capacity(entry.size() as usize);
-                entry.read_to_end(&mut data).map_err(|error| error.to_string())?;
-                data
+                read_zip(&mut archive)?
             }
         }
         PageSource::Rar { name } => {
-            let mut archive = unrar::Archive::new(&session.path)
-                .open_for_processing()
-                .map_err(|error| error.to_string())?;
+            let mut archive = match session.password.as_deref() {
+                Some(pw) => unrar::Archive::with_password(&session.path, pw).open_for_processing(),
+                None => unrar::Archive::new(&session.path).open_for_processing(),
+            }
+            .map_err(|error| error.to_string())?;
             loop {
                 let Some(header) = archive.read_header().map_err(|error| error.to_string())? else {
                     return Err("RAR page entry was not found".to_string());
@@ -525,7 +683,12 @@ fn read_page(session: &ReaderSession, page: usize) -> Result<Vec<u8>, String> {
             }
         }
         PageSource::SevenZ { name } => {
-            let mut archive = sevenz_rust::SevenZReader::open(&session.path, sevenz_rust::Password::empty())
+            let pw = session
+                .password
+                .as_deref()
+                .map(sevenz_rust::Password::from)
+                .unwrap_or_else(sevenz_rust::Password::empty);
+            let mut archive = sevenz_rust::SevenZReader::open(&session.path, pw)
                 .map_err(|error| error.to_string())?;
             let mut found: Option<Vec<u8>> = None;
             archive
@@ -562,9 +725,11 @@ fn read_rar_through(state: &NativeState, session: &ReaderSession, target: usize)
         Some(PageSource::Rar { name }) => name.clone(),
         _ => return Err("RAR page index is out of range".to_string()),
     };
-    let mut archive = unrar::Archive::new(&session.path)
-        .open_for_processing()
-        .map_err(|error| error.to_string())?;
+    let mut archive = match session.password.as_deref() {
+        Some(pw) => unrar::Archive::with_password(&session.path, pw).open_for_processing(),
+        None => unrar::Archive::new(&session.path).open_for_processing(),
+    }
+    .map_err(|error| error.to_string())?;
     loop {
         let Some(header) = archive.read_header().map_err(|error| error.to_string())? else {
             return Err("RAR page entry was not found".to_string());
@@ -610,7 +775,12 @@ fn read_7z_through(state: &NativeState, session: &ReaderSession, target: usize) 
         Some(PageSource::SevenZ { name }) => name.clone(),
         _ => return Err("7z page index is out of range".to_string()),
     };
-    let mut reader = sevenz_rust::SevenZReader::open(&session.path, sevenz_rust::Password::empty())
+    let pw = session
+        .password
+        .as_deref()
+        .map(sevenz_rust::Password::from)
+        .unwrap_or_else(sevenz_rust::Password::empty);
+    let mut reader = sevenz_rust::SevenZReader::open(&session.path, pw)
         .map_err(|error| error.to_string())?;
     let mut found: Option<Vec<u8>> = None;
     reader
@@ -648,13 +818,13 @@ fn read_7z_through(state: &NativeState, session: &ReaderSession, target: usize) 
     found.ok_or_else(|| "7z page entry was not found".to_string())
 }
 
-fn read_cached_page(state: &NativeState, session: &ReaderSession, page: usize) -> Result<Vec<u8>, String> {
+fn read_cached_page(state: &NativeState, session: &ReaderSession, page: usize) -> Result<Arc<[u8]>, String> {
     if let Some(PageSource::Direct(path)) = session.pages.get(page) {
         let bytes = fs::read(path).map_err(|error| error.to_string())?;
         if bytes.len() as u64 > MAX_PAGE_BYTES {
             return Err("page exceeds the 128 MB safety limit".to_string());
         }
-        return Ok(bytes);
+        return Ok(Arc::from(bytes));
     }
     let mem_key = (session.cache_key.clone(), page);
     if let Ok(mut cache) = state.inner.page_cache.lock() {
@@ -674,10 +844,11 @@ fn read_cached_page(state: &NativeState, session: &ReaderSession, page: usize) -
             if let Ok(file) = File::open(&path) {
                 let _ = file.set_modified(SystemTime::now());
             }
+            let shared: Arc<[u8]> = Arc::from(data);
             if let Ok(mut cache) = state.inner.page_cache.lock() {
-                cache.insert(mem_key, data.clone());
+                cache.insert(mem_key, Arc::clone(&shared));
             }
-            return Ok(data);
+            return Ok(shared);
         }
     }
     let data = if matches!(session.pages.get(page), Some(PageSource::Rar { .. })) {
@@ -687,10 +858,11 @@ fn read_cached_page(state: &NativeState, session: &ReaderSession, page: usize) -
     } else {
         read_page(session, page)?
     };
+    let shared: Arc<[u8]> = Arc::from(data);
     if let Ok(mut cache) = state.inner.page_cache.lock() {
-        cache.insert(mem_key, data.clone());
+        cache.insert(mem_key, Arc::clone(&shared));
     }
-    Ok(data)
+    Ok(shared)
 }
 
 fn thumbnail_bytes(state: &NativeState, session: &ReaderSession, page: usize) -> Result<Vec<u8>, String> {
@@ -706,7 +878,7 @@ fn thumbnail_bytes(state: &NativeState, session: &ReaderSession, page: usize) ->
         return Ok(data);
     }
     let original = read_cached_page(state, session, page)?;
-    let mut reader = ImageReader::new(Cursor::new(&original));
+    let mut reader = ImageReader::new(Cursor::new(original.as_ref()));
     reader = reader.with_guessed_format().map_err(|error| error.to_string())?;
     let mut limits = ImageLimits::default();
     limits.max_image_width = Some(50_000);
@@ -948,11 +1120,102 @@ fn range_response(path: &Path, range: Option<&str>) -> Result<tauri::http::Respo
     builder.body(bytes).map_err(|error| error.to_string())
 }
 
+enum ProtocolDispatch {
+    Immediate(tauri::http::Response<Vec<u8>>),
+    Fast,
+    Heavy,
+}
+
+fn build_binary_response(bytes: Vec<u8>, content_type: &str) -> Result<tauri::http::Response<Vec<u8>>, String> {
+    tauri::http::Response::builder()
+        .status(200)
+        .header("Content-Type", content_type)
+        .header("Content-Length", bytes.len().to_string())
+        .header("Cache-Control", "private, max-age=3600")
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Cross-Origin-Resource-Policy", "cross-origin")
+        .body(bytes)
+        .map_err(|error| error.to_string())
+}
+
+fn classify_protocol_request(state: &NativeState, uri_path: &str) -> ProtocolDispatch {
+    let parts: Vec<_> = uri_path.trim_start_matches('/').split('/').collect();
+    if parts.len() < 2 {
+        return ProtocolDispatch::Fast;
+    }
+    if parts[0] == "cover" {
+        return ProtocolDispatch::Fast;
+    }
+    let Ok(session) = active_session(state, parts[0]) else {
+        return ProtocolDispatch::Fast;
+    };
+    if parts[1] == "document" {
+        return ProtocolDispatch::Fast;
+    }
+    let Some(Ok(page)) = parts.get(2).map(|v| v.parse::<usize>()) else {
+        return ProtocolDispatch::Fast;
+    };
+    if parts[1] == "page" {
+        let mem_key = (session.cache_key.clone(), page);
+        if let Ok(mut cache) = state.inner.page_cache.lock() {
+            if let Some(hit) = cache.get(&mem_key) {
+                let name = match session.pages.get(page) {
+                    Some(PageSource::Direct(path)) => path.to_string_lossy().to_string(),
+                    Some(PageSource::Zip { name, .. }) => name.clone(),
+                    Some(PageSource::Rar { name }) => name.to_string_lossy().to_string(),
+                    Some(PageSource::SevenZ { name }) => name.clone(),
+                    None => String::new(),
+                };
+                if let Ok(resp) = build_binary_response(hit.as_ref().to_vec(), &mime_for(&name)) {
+                    return ProtocolDispatch::Immediate(resp);
+                }
+            }
+        }
+        return match session.pages.get(page) {
+            Some(PageSource::Rar { .. } | PageSource::SevenZ { .. }) => {
+                if cache_path(state, &session, &format!("page-{page}.bin")).is_file() {
+                    ProtocolDispatch::Fast
+                } else {
+                    ProtocolDispatch::Heavy
+                }
+            }
+            _ => ProtocolDispatch::Fast,
+        };
+    }
+    if parts[1] == "thumb" {
+        let filename = match session.pages.get(page) {
+            Some(PageSource::Direct(path)) => format!("thumb-{page}-{}.jpg", source_cache_key(path)),
+            _ => format!("thumb-{page}.jpg"),
+        };
+        return if cache_path(state, &session, &filename).is_file() {
+            ProtocolDispatch::Fast
+        } else {
+            ProtocolDispatch::Heavy
+        };
+    }
+    ProtocolDispatch::Fast
+}
+
 fn protocol_response(state: &NativeState, request: tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
     let parts: Vec<_> = request.uri().path().trim_start_matches('/').split('/').collect();
     let result = (|| -> Result<tauri::http::Response<Vec<u8>>, String> {
         if parts.len() < 2 {
             return Err("invalid resource URL".to_string());
+        }
+        if parts[0] == "cover" {
+            let path = library_db::cover_file_path_fast(parts[1])
+                .ok_or_else(|| "cover store unavailable".to_string())?;
+            let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+            let mime = library_db::sniff_image_mime(&bytes);
+            return tauri::http::Response::builder()
+                .status(200)
+                .header("Content-Type", mime)
+                .header("Content-Length", bytes.len().to_string())
+                .header("Cache-Control", "private, max-age=31536000, immutable")
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Cross-Origin-Resource-Policy", "cross-origin")
+                .body(bytes)
+                .map_err(|error| error.to_string());
         }
         let session = active_session(state, parts[0])?;
         if parts[1] == "document" && matches!(session.kind, SessionKind::Pdf) {
@@ -977,19 +1240,12 @@ fn protocol_response(state: &NativeState, request: tauri::http::Request<Vec<u8>>
                 Some(PageSource::SevenZ { name }) => name.clone(),
                 None => return Err("page index is out of range".to_string()),
             };
-            (read_cached_page(state, &session, page)?, mime_for(&name))
+            let shared = read_cached_page(state, &session, page)?;
+            (shared.as_ref().to_vec(), mime_for(&name))
         } else {
             return Err("unknown resource variant".to_string());
         };
-        tauri::http::Response::builder()
-            .status(200)
-            .header("Content-Type", content_type)
-            .header("Content-Length", bytes.len().to_string())
-            .header("Cache-Control", "private, max-age=3600")
-            .header("Access-Control-Allow-Origin", "*")
-            .header("Cross-Origin-Resource-Policy", "cross-origin")
-            .body(bytes)
-            .map_err(|error| error.to_string())
+        build_binary_response(bytes, &content_type)
     })();
     result.unwrap_or_else(|message| {
         tauri::http::Response::builder()
@@ -1002,16 +1258,16 @@ fn protocol_response(state: &NativeState, request: tauri::http::Request<Vec<u8>>
     })
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct NativeBookCandidate {
-    root_path: String,
-    source_path: String,
-    title: String,
-    kind: &'static str,
-    paths: Vec<String>,
-    size: u64,
-    modified: u128,
+pub struct NativeBookCandidate {
+    pub root_path: String,
+    pub source_path: String,
+    pub title: String,
+    pub kind: String,
+    pub paths: Vec<String>,
+    pub size: u64,
+    pub modified: u128,
 }
 
 fn is_archive_name(name: &str) -> bool {
@@ -1022,7 +1278,7 @@ fn is_archive_name(name: &str) -> bool {
             .unwrap_or_default()
             .to_ascii_lowercase()
             .as_str(),
-        "cbz" | "cbr" | "cb7" | "zip" | "rar" | "7z"
+        "cbz" | "cbr" | "cb7" | "zip" | "rar" | "7z" | "epub"
     )
 }
 
@@ -1079,7 +1335,7 @@ fn scan_directory_impl(root_path: &str) -> Result<Vec<NativeBookCandidate>, Stri
                     root_path: root_path.to_string(),
                     source_path: path_str.clone(),
                     title,
-                    kind: if is_pdf { "pdf" } else { "archive" },
+                    kind: if is_pdf { "pdf".into() } else { "archive".into() },
                     paths: vec![path_str],
                     size,
                     modified: mtime,
@@ -1101,7 +1357,7 @@ fn scan_directory_impl(root_path: &str) -> Result<Vec<NativeBookCandidate>, Stri
             root_path: root_path.to_string(),
             source_path: parent.to_string_lossy().to_string(),
             title,
-            kind: "images",
+            kind: "images".into(),
             paths,
             size,
             modified,
@@ -1120,15 +1376,30 @@ fn scan_library_directory(root_path: String) -> Result<Vec<NativeBookCandidate>,
 pub fn run() {
     let state = NativeState::new();
     let protocol_state = state.clone();
-    let resource_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let fast_slots = Arc::new(tokio::sync::Semaphore::new(24));
+    let heavy_slots = Arc::new(tokio::sync::Semaphore::new(4));
     tauri::Builder::default()
         .manage(state)
+        .manage(library_db::LibraryDb::default())
+        .setup(|app| {
+            let _ = library_db::ensure_covers_dir(app.handle());
+            Ok(())
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .register_asynchronous_uri_scheme_protocol("manga-resource", move |_ctx, request, responder| {
             let state = protocol_state.clone();
-            let slots = resource_slots.clone();
+            let fast = fast_slots.clone();
+            let heavy = heavy_slots.clone();
             tauri::async_runtime::spawn(async move {
+                let slots = match classify_protocol_request(&state, request.uri().path()) {
+                    ProtocolDispatch::Immediate(response) => {
+                        responder.respond(response);
+                        return;
+                    }
+                    ProtocolDispatch::Fast => fast,
+                    ProtocolDispatch::Heavy => heavy,
+                };
                 if let Ok(permit) = slots.acquire_owned().await {
                     let _ = tauri::async_runtime::spawn_blocking(move || {
                         let _permit = permit;
@@ -1151,6 +1422,9 @@ pub fn run() {
             translation::translation_service_request,
             translation::local_ocr_health,
             ocr::start_local_ocr,
+            ocr::get_ocr_runtime_status,
+            ocr::install_ocr_runtime_pack,
+            ocr::remove_ocr_runtime_pack,
             typesetting_export::start_typesetting_export,
             typesetting_export::write_typesetting_export,
             typesetting_export::finish_typesetting_export,
@@ -1159,9 +1433,26 @@ pub fn run() {
             credentials::set_stored_credential,
             credentials::delete_stored_credential,
             comic_info::read_comic_info,
+            comic_info::write_comic_info,
+            metadata::search_manga_metadata,
+            metadata::fetch_metadata_cover,
+            library_db::library_load_snapshot,
+            library_db::library_mark_migrated,
+            library_db::library_upsert_comics,
+            library_db::library_delete_comics,
+            library_db::library_clear_all,
+            library_db::library_get_page_paths,
+            library_db::library_get_cover_data_url,
+            library_db::library_put_bookmark,
+            library_db::library_put_bookmarks_bulk,
+            library_db::library_delete_bookmark,
+            library_db::library_put_session,
+            library_db::library_put_sessions_bulk,
+            library_db::library_get_sessions,
+            batch_import::prepare_native_imports,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Manga Reader application")
+        .expect("error while building Koma application")
         .run(|_app, event| { if matches!(event, tauri::RunEvent::Exit) { ocr::stop_owned_ocr(); typesetting_export::cleanup(); } });
 }
 
@@ -1171,7 +1462,7 @@ fn startup_files() -> Vec<String> {
         .skip(1)
         .filter(|arg| {
             let lower = arg.to_lowercase();
-            [".pdf", ".cbz", ".zip", ".cbr", ".rar", ".cb7", ".7z"]
+            [".pdf", ".cbz", ".zip", ".cbr", ".rar", ".cb7", ".7z", ".epub"]
                 .iter()
                 .any(|extension| lower.ends_with(extension))
         })
@@ -1269,7 +1560,7 @@ mod tests {
         }
 
         let state = NativeState::new();
-        let (listed, archive) = list_zip_with_archive(&cbz_path).unwrap();
+        let (listed, archive) = list_zip_with_archive(&cbz_path, None).unwrap();
         let cache_key = format!("bench-{}", now_millis());
         let pages: Arc<Vec<PageSource>> = Arc::new(listed.iter().map(|(_, _, s)| s.clone()).collect());
         let session = ReaderSession {
@@ -1278,6 +1569,7 @@ mod tests {
             kind: SessionKind::Archive,
             pages,
             zip_archive: Some(Arc::new(Mutex::new(archive))),
+            password: None,
             read_lock: Arc::new(Mutex::new(())),
             last_access: now_millis(),
         };

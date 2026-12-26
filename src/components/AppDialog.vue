@@ -45,8 +45,22 @@ watch(
           <button class="icon-button" aria-label="关闭" title="关闭" @click="resolveDialog(false)"><Icon name="x" :size="19" /></button>
         </div>
         <p id="app-dialog-message" class="app-dialog-body whitespace-pre-line text-sm leading-6 text-[color:var(--text)]">{{ state.message }}</p>
+        <div v-if="state.kind === 'prompt'" class="flex flex-col gap-2">
+          <input
+            v-model="state.inputValue"
+            :type="state.inputType"
+            :placeholder="state.placeholder"
+            autocomplete="off"
+            class="h-10 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--bg-elev)] px-3 text-sm text-[color:var(--text)] outline-none focus:border-[color:var(--accent)]"
+            @keyup.enter="resolveDialog(true)"
+          />
+          <label v-if="state.checkboxLabel" class="flex items-center gap-2 text-xs text-[color:var(--text-dim)] cursor-pointer">
+            <input v-model="state.checked" type="checkbox" />
+            <span>{{ state.checkboxLabel }}</span>
+          </label>
+        </div>
         <div class="app-dialog-actions flex justify-end gap-2">
-          <button v-if="state.kind === 'confirm'" class="btn btn--ghost" @click="resolveDialog(false)">{{ state.cancelText }}</button>
+          <button v-if="state.kind === 'confirm' || state.kind === 'prompt'" class="btn btn--ghost" @click="resolveDialog(false)">{{ state.cancelText }}</button>
           <button
             class="btn"
             :class="state.danger ? 'btn--danger' : 'btn--primary'"

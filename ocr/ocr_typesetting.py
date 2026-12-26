@@ -251,7 +251,7 @@ def _encode_inpaint_patch(repaired_rgb, patch_budget=None, high_detail=False):
         buf = io.BytesIO()
         Image.fromarray(img).save(buf, format="JPEG", quality=quality)
         data_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-        if len(data_url) <= 28_000 and (patch_budget is None or patch_budget["remaining"] >= len(data_url)):
+        if len(data_url) <= 64_000 and (patch_budget is None or patch_budget["remaining"] >= len(data_url)):
             if patch_budget is not None:
                 patch_budget["remaining"] -= len(data_url)
             return data_url
