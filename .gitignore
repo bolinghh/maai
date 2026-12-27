@@ -11,6 +11,8 @@ node_modules
 ocr/.venv/
 ocr/models/
 ocr/__pycache__/
+**/__pycache__/
+*.pyc
 .firecrawl/
 dist
 dist-ssr
