@@ -1452,7 +1452,7 @@ pub fn run() {
             batch_import::prepare_native_imports,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Koma application")
+        .expect("error while building Maai application")
         .run(|_app, event| { if matches!(event, tauri::RunEvent::Exit) { ocr::stop_owned_ocr(); typesetting_export::cleanup(); } });
 }
 

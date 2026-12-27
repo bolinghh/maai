@@ -184,7 +184,7 @@ export async function exportBookTranslations(comicId: string, title: string) {
     const pages = await Promise.all(rawPages.map(row => hydrateRecordPatches(row)))
     const recognitions = await Promise.all(rawRecognitions.map(row => hydrateRecordPatches(row)))
     const order = (a: { pageIndex: number; updatedAt: number }, b: { pageIndex: number; updatedAt: number }) => a.pageIndex - b.pageIndex || a.updatedAt - b.updatedAt
-    return { schemaVersion: 1, app: 'Koma', exportedAt: new Date().toISOString(), comicId, title, pages: pages.sort(order), recognitions: recognitions.sort(order), typesetting }
+    return { schemaVersion: 1, app: 'Maai', exportedAt: new Date().toISOString(), comicId, title, pages: pages.sort(order), recognitions: recognitions.sort(order), typesetting }
   })
 }
 
@@ -222,7 +222,7 @@ export async function importBookTranslations(
     recognitions?: unknown
     typesetting?: unknown
   }
-  if (!data || data.schemaVersion !== 1 || (data.app !== 'Koma' && data.app !== 'Manga Reader' && data.app !== 'MangaReader')) {
+  if (!data || data.schemaVersion !== 1 || (data.app !== 'Maai' && data.app !== 'Koma' && data.app !== 'Manga Reader' && data.app !== 'MangaReader')) {
     throw new Error('译文备份格式无效或版本不受支持。')
   }
   const rawPages = Array.isArray(data.pages) ? data.pages : []

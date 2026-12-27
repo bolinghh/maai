@@ -41,8 +41,8 @@ const counts = computed(() => {
   <div class="sidebar-brand">
     <BrandMark />
     <div class="sidebar-brand-text">
-      <strong>Koma</strong>
-      <span class="sidebar-brand-sub">格间</span>
+      <strong>Maai</strong>
+      <span class="sidebar-brand-sub">间合</span>
     </div>
     <button v-if="drawerOpen" class="icon-button sidebar-close" aria-label="关闭侧栏" @click="emit('close')"><Icon name="x" /></button>
   </div>

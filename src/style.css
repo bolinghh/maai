@@ -114,7 +114,7 @@
 @media (max-width: 1000px) { :root { --translation-panel-width: 300px; } }
 @media (prefers-reduced-motion: reduce) { .translation-spinner { animation: none; } .translation-region { transition: none; } }
 
-/* Koma · graphite and matte champagne */
+/* Maai · graphite and matte champagne */
 :root {
   --canvas: #eeede9;
   --surface-1: #f7f6f2;

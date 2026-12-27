@@ -1194,7 +1194,7 @@ export const useLibrary = defineStore('library', () => {
       // Delete only the explicit page files belonging to this book; never recurse into the directory.
       for (const path of pagePaths) await removeNativeFile(path)
     } else {
-      throw new Error('此来源不能由 Koma 删除。')
+      throw new Error('此来源不能由 Maai 删除。')
     }
     await removeComic(id)
   }
@@ -1228,7 +1228,7 @@ export const useLibrary = defineStore('library', () => {
     return {
       schemaVersion: 2,
       exportedAt: new Date().toISOString(),
-      app: 'Koma',
+      app: 'Maai',
       comics: exportedComics,
       bookmarks: bookmarks.value.map((bookmark) => ({ ...bookmark })),
     }

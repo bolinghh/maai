@@ -32,6 +32,7 @@ const targets = [
   'src-tauri/target/release-fast/incremental',
   'src-tauri/target/release/bundle/nsis/MangaReader_0.1.0_x64-setup.exe',
   'src-tauri/target/release/bundle/nsis/Koma_0.1.0_x64-setup.exe',
+  'src-tauri/target/release/bundle/nsis/Maai_0.1.0_x64-setup.exe',
   'dist-desktop/mangareader-ocr',
   'dist-desktop/ocr-build',
   'dist',
