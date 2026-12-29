@@ -147,12 +147,21 @@ def detect_ctd(rgb, session=None, input_size=1024, thresh=0.3, box_thresh=0.6, u
 
 
 def _recognize_crops_with_manga_ocr(rgb, boxes, manga_ocr_runtime):
-    kept_boxes, kept_txts, kept_scores = [], [], []
+    valid_boxes, crops = [], []
     for box in boxes:
         crop = ocr_manga_ocr.crop_axis_aligned(rgb, box)
         if crop is None:
             continue
-        text = manga_ocr_runtime.recognize_crop(crop)
+        valid_boxes.append(box)
+        crops.append(crop)
+    if not crops:
+        return [], [], []
+    if hasattr(manga_ocr_runtime, "recognize_crops"):
+        texts = manga_ocr_runtime.recognize_crops(crops)
+    else:
+        texts = [manga_ocr_runtime.recognize_crop(c) for c in crops]
+    kept_boxes, kept_txts, kept_scores = [], [], []
+    for box, text in zip(valid_boxes, texts):
         if text:
             kept_boxes.append(box)
             kept_txts.append(text)
@@ -316,7 +325,9 @@ def _refine_ctd_roi(rgb_roi, pred_raw_roi, polys_roi, clip_roi=None):
         keep_ids = np.flatnonzero((areas >= 3) & (2.0 * fg_hits > total_unset))
         keep_ids = keep_ids[keep_ids > 0]
         if len(keep_ids):
-            mask_merged[np.isin(labels, keep_ids)] = 255
+            lut = np.zeros(num_labels, dtype=bool)
+            lut[keep_ids] = True
+            mask_merged[lut[labels]] = 255
 
     inv_num, inv_labels, inv_stats, _ = cv2.connectedComponentsWithStats(255 - mask_merged, 8)
     if inv_num > 1:
@@ -331,7 +342,9 @@ def _refine_ctd_roi(rgb_roi, pred_raw_roi, polys_roi, clip_roi=None):
         areas = inv_stats[:, cv2.CC_STAT_AREA]
         keep_ids = np.flatnonzero((areas < area_thresh) & (2.0 * fg_hits > total_unset))
         if len(keep_ids):
-            mask_merged[np.isin(inv_labels, keep_ids)] = 255
+            inv_lut = np.zeros(inv_num, dtype=bool)
+            inv_lut[keep_ids] = True
+            mask_merged[inv_lut[inv_labels]] = 255
 
     return ((mask_merged > 127) & (poly_support > 0)).astype(np.uint8)
 

@@ -135,6 +135,7 @@ export function toPersistable(c: Comic): Comic {
     title: c.title,
     format: c.format,
     cover: c.cover,
+    coverId: c.coverId,
     coverRev: c.coverRev,
     addedAt: c.addedAt,
     lastReadAt: c.lastReadAt,

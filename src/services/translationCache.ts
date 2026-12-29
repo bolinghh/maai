@@ -40,6 +40,16 @@ function plainClone<T>(value: T): T {
 }
 
 export function getTypesettingEdits(recordKey: string) { return translationDB.typesetting.where('recordKey').equals(recordKey).toArray() }
+export function getBookTranslationPages(comicId: string) { return translationDB.pages.where('comicId').equals(comicId).toArray() }
+export function getBookTypesettingEdits(comicId: string) { return translationDB.typesetting.where('comicId').equals(comicId).toArray() }
+export async function getTranslatedComicIds(): Promise<Set<string>> {
+  try {
+    const keys = await translationDB.pages.orderBy('comicId').uniqueKeys()
+    return new Set(keys.map(String))
+  } catch {
+    return new Set()
+  }
+}
 export function saveTypesettingEdit(edit: TypesettingEdit) { return translationDB.typesetting.put(plainClone(edit)) }
 export function resetTypesettingEdit(key: string) { return translationDB.typesetting.delete(key) }
 

@@ -9,11 +9,14 @@ import { focusFirst, navigateMenu } from '../utils/focus'
 const props = defineProps<{
   series: string
   comic: Comic
+  comics?: Comic[]
   count: number
   expanded: boolean
   panelId: string
   hasNativeSource?: boolean
   nativeCount?: number
+  progressPct?: number
+  unreadCount?: number
 }>()
 const emit = defineEmits<{
   (e: 'toggle'): void
@@ -124,12 +127,18 @@ onBeforeUnmount(() => {
       @click="emit('toggle')"
     >
       <div class="series-card__stack">
-        <div class="series-card__cover"><ComicCover :comic="comic" :alt="`${series} 系列封面`" /></div>
+        <div class="series-card__cover">
+          <ComicCover :comic="comic" :alt="`${series} 系列封面`" :is-series-rep="true" :series-comics="comics" />
+          <div v-if="progressPct && progressPct > 0" class="comic-card__cover-progress" aria-hidden="true"><span :style="{ width: progressPct + '%' }" /></div>
+        </div>
         <span class="series-card__badge"><Icon name="layers" :size="13" />{{ count }} 话</span>
       </div>
       <div class="series-card__info">
         <h3 :title="series">{{ series }}</h3>
-        <p>{{ expanded ? '收起章节' : '查看系列' }}<Icon :name="expanded ? 'chevron-up' : 'chevron-down'" :size="14" /></p>
+        <p class="tabular-nums">
+          <span>{{ expanded ? '收起章节' : (progressPct && progressPct > 0 ? `已读 ${progressPct}%` : '查看系列') }}</span>
+          <Icon :name="expanded ? 'chevron-up' : 'chevron-down'" :size="14" />
+        </p>
       </div>
     </button>
     <button

@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-const MAX_COMIC_INFO_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_COMIC_INFO_BYTES: u64 = 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,10 +25,28 @@ pub struct ComicInfoMeta {
     pub page_count: Option<u32>,
 }
 
-fn is_comic_info_name(name: &str) -> bool {
+pub(crate) fn is_comic_info_name(name: &str) -> bool {
     let normalized = name.replace('\\', "/");
     let base = normalized.rsplit('/').next().unwrap_or(&normalized);
     base.eq_ignore_ascii_case("comicinfo.xml")
+}
+
+pub(crate) fn parse_comic_info_bytes(bytes: &[u8]) -> Option<ComicInfoMeta> {
+    let text = String::from_utf8_lossy(bytes);
+    parse_comic_info_xml(text.trim_start_matches('\u{feff}'))
+}
+
+pub(crate) fn read_sidecar_comic_info(path: &Path) -> Option<ComicInfoMeta> {
+    let sidecar = sidecar_comic_info_path(path)?;
+    if !sidecar.is_file() {
+        return None;
+    }
+    let size = fs::metadata(&sidecar).map(|m| m.len()).unwrap_or(0);
+    if size == 0 || size > MAX_COMIC_INFO_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&sidecar).ok()?;
+    parse_comic_info_bytes(&bytes)
 }
 
 pub fn parse_comic_info_xml(xml: &str) -> Option<ComicInfoMeta> {
@@ -133,24 +151,42 @@ fn read_comic_info_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
         "cbz" | "zip" => {
             let file = File::open(path).map_err(|e| e.to_string())?;
             let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-            for index in 0..archive.len() {
+            // Scan central directory names in RAM before seeking any local file header.
+            let target_idx = archive
+                .file_names()
+                .enumerate()
+                .find(|(_, name)| is_comic_info_name(name))
+                .map(|(idx, _)| idx);
+            if let Some(index) = target_idx {
                 let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
-                if !entry.is_file() || !is_comic_info_name(entry.name()) || entry.size() > MAX_COMIC_INFO_BYTES {
-                    continue;
-                }
-                let mut data = Vec::with_capacity(entry.size() as usize);
-                entry
-                    .by_ref()
-                    .take(MAX_COMIC_INFO_BYTES + 1)
-                    .read_to_end(&mut data)
-                    .map_err(|e| e.to_string())?;
-                if data.len() as u64 <= MAX_COMIC_INFO_BYTES {
-                    return Ok(Some(data));
+                if entry.is_file() && entry.size() <= MAX_COMIC_INFO_BYTES {
+                    let mut data = Vec::with_capacity(entry.size() as usize);
+                    entry
+                        .by_ref()
+                        .take(MAX_COMIC_INFO_BYTES + 1)
+                        .read_to_end(&mut data)
+                        .map_err(|e| e.to_string())?;
+                    if data.len() as u64 <= MAX_COMIC_INFO_BYTES {
+                        return Ok(Some(data));
+                    }
                 }
             }
             Ok(None)
         }
         "cbr" | "rar" => {
+            // Check central listing first so solid RAR archives without ComicInfo.xml are never decompressed.
+            let has_info = unrar::Archive::new(path)
+                .open_for_listing()
+                .map_err(|e| e.to_string())?
+                .filter_map(Result::ok)
+                .any(|e| {
+                    e.is_file()
+                        && e.unpacked_size <= MAX_COMIC_INFO_BYTES
+                        && is_comic_info_name(&e.filename.to_string_lossy())
+                });
+            if !has_info {
+                return Ok(None);
+            }
             let mut archive = unrar::Archive::new(path)
                 .open_for_processing()
                 .map_err(|e| e.to_string())?;
@@ -173,6 +209,15 @@ fn read_comic_info_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
         "cb7" | "7z" => {
             let mut reader = sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty())
                 .map_err(|e| e.to_string())?;
+            // Inspect 7z header table before ever invoking for_each_entries (avoids full-archive decompression).
+            let has_info = reader.archive().files.iter().any(|entry| {
+                !entry.is_directory()
+                    && is_comic_info_name(entry.name())
+                    && entry.size() <= MAX_COMIC_INFO_BYTES
+            });
+            if !has_info {
+                return Ok(None);
+            }
             let mut found: Option<Vec<u8>> = None;
             reader
                 .for_each_entries(|entry, r| {

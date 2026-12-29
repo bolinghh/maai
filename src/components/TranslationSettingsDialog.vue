@@ -398,9 +398,23 @@ async function save() {
               <span>在本机系统凭据管理器中安全记住密钥（重启后无需重填）</span>
             </label>
             <details v-if="provider === 'compatible'" class="translation-original">
-              <summary>兼容性选项</summary>
-              <label class="translation-row mt-2"><input v-model="jsonMode" type="checkbox" />请求 JSON 模式</label>
-              <p class="translation-muted mt-2">如果服务提示不支持输出格式，可以关闭后重试。</p>
+              <summary>翻译风格提示词 & 兼容性选项</summary>
+              <label for="translation-style-profile" class="block mt-2 text-xs font-semibold">翻译风格 Profile（全局生效）</label>
+              <textarea
+                id="translation-style-profile"
+                v-model="settings.styleProfile"
+                rows="2"
+                maxlength="600"
+                class="translation-input mt-1.5 text-xs"
+                placeholder="例如：保留日语敬称（-君/-酱/-前辈），拟声词结合语境意译，台词口语自然贴近原作性格"
+              />
+              <div class="mt-1.5 flex flex-wrap gap-1.5">
+                <button type="button" class="rounded border border-[color:var(--line)] px-2 py-0.5 text-[11px] hover:border-[color:var(--accent)]" @click="settings.styleProfile = '保留日语敬称（如-君/-酱/-前辈/-老师），人名音译统一，台词口语化自然。'">日漫敬称保留</button>
+                <button type="button" class="rounded border border-[color:var(--line)] px-2 py-0.5 text-[11px] hover:border-[color:var(--accent)]" @click="settings.styleProfile = '完全本土化意译，符合中文日常漫画语感，拟声词贴合画面氛围，避免机翻腔。'">地道本土化</button>
+                <button type="button" class="rounded border border-[color:var(--line)] px-2 py-0.5 text-[11px] hover:border-[color:var(--accent)]" @click="settings.styleProfile = '直译忠实原文结构与细微语气，适合日语/英语学习者对照精读。'">精读直译风</button>
+              </div>
+              <label class="translation-row mt-3"><input v-model="jsonMode" type="checkbox" />请求 JSON 模式</label>
+              <p class="translation-muted mt-1">如果服务提示不支持输出格式，可以关闭后重试。</p>
             </details>
             <p v-if="error" role="alert" class="translation-error">{{ error }}</p>
             <div class="translation-row"><button type="button" class="comic-btn" :disabled="testing" @click="testTranslation">{{ testing ? '测试中…' : '测试文字翻译' }}</button><span class="translation-muted">使用一句日语问候验证接口。</span></div>

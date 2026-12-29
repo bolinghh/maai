@@ -1,5 +1,6 @@
 import type { TranslationBlock, TranslationPoint, TranslationRect, TypesettingEdit } from '../types/translation'
 import { normalizeRect } from '../utils/translationImage'
+import { customFonts, getCustomFontCss, loadCustomFonts } from './customFonts'
 
 export interface TypesettingIssue { blockId: string; reason: string }
 export interface TypesettingSlot { x: number; y: number; text: string }
@@ -17,6 +18,8 @@ export interface TypesettingPlan {
   fontFamily: string
   fontWeight: 'normal' | 'bold'
   lineHeight: number
+  textAlign: 'left' | 'center' | 'right'
+  eraseShape: 'rect' | 'rounded' | 'ellipse'
   eraseRect?: TranslationRect
   slots?: TypesettingSlot[]
   contourFitted?: boolean
@@ -31,8 +34,50 @@ export const TYPESETTING_FONTS = [
   { key: 'round', label: '可爱圆体', css: '"YouYuan", "STYuanti", "Microsoft YaHei UI", "MangaReader Dialogue", sans-serif' },
 ] as const
 
+export interface TypesettingStylePreset {
+  id: string
+  label: string
+  patch: Partial<TypesettingEdit>
+}
+
+export const TYPESETTING_STYLE_PRESETS: TypesettingStylePreset[] = [
+  {
+    id: 'dialogue',
+    label: '对白',
+    patch: { fontFamily: 'default', fontWeight: 'normal', fgColor: '#111111', bgColor: '#ffffff', strokeWidth: 0, textAlign: 'center', lineHeight: 1.25 },
+  },
+  {
+    id: 'narration',
+    label: '旁白',
+    patch: { fontFamily: 'song', fontWeight: 'normal', fgColor: '#18181b', bgColor: '#f7f5f0', strokeWidth: 0, textAlign: 'left', lineHeight: 1.35 },
+  },
+  {
+    id: 'shout',
+    label: '呐喊',
+    patch: { fontFamily: 'hei', fontWeight: 'bold', fgColor: '#000000', bgColor: '#ffffff', strokeColor: '#ffffff', strokeWidth: 3, textAlign: 'center', lineHeight: 1.15 },
+  },
+  {
+    id: 'thought',
+    label: '心声',
+    patch: { fontFamily: 'kai', fontWeight: 'normal', fgColor: '#3f3f46', bgColor: '#ffffff', strokeWidth: 0, textAlign: 'center', lineHeight: 1.3 },
+  },
+  {
+    id: 'sfx',
+    label: '拟声词',
+    patch: { fontFamily: 'round', fontWeight: 'bold', fgColor: '#ffffff', strokeColor: '#111111', strokeWidth: 4, textAlign: 'center', lineHeight: 1.15 },
+  },
+]
+
+export function allTypesettingFonts() {
+  return [
+    ...TYPESETTING_FONTS.map((f) => ({ key: f.key, label: f.label })),
+    ...customFonts.value.map((f) => ({ key: f.key, label: `${f.label}（本地）` })),
+  ]
+}
+
 export function resolveTypesettingFont(fontKey: string | undefined, weight: 'normal' | 'bold', size: number) {
-  const family = TYPESETTING_FONTS.find(item => item.key === fontKey)?.css || TYPESETTING_FONTS[0].css
+  const custom = getCustomFontCss(fontKey)
+  const family = custom || TYPESETTING_FONTS.find(item => item.key === fontKey)?.css || TYPESETTING_FONTS[0].css
   return `${weight === 'bold' ? '700 ' : ''}${size}px ${family}`
 }
 
@@ -545,7 +590,9 @@ export function planTypesetting(
     const lineHeight = edit?.lineHeight && Number.isFinite(edit.lineHeight) ? Math.min(1.6, Math.max(1.05, edit.lineHeight)) : 1.25
     const strokeWidth = edit?.strokeWidth
     const strokeColor = strokeWidth === 0 ? undefined : (edit?.strokeColor || geometry?.strokeColor || (strokeWidth && strokeWidth > 0 ? autoContrastStroke(fgColor) : undefined))
-    const angle = geometry?.angle ?? 0
+    const angle = typeof edit?.angle === 'number' && Number.isFinite(edit.angle) ? edit.angle : (geometry?.angle ?? 0)
+    const textAlign = edit?.textAlign || 'center'
+    const eraseShape = edit?.eraseShape || 'rect'
 
     const useContour = !edit?.layoutRect && (geometry?.bubblePolygon?.length ?? 0) >= 6
     const polyPx = useContour ? geometry!.bubblePolygon!.map(p => ({ x: p.x * width, y: p.y * height })) : null
@@ -601,8 +648,13 @@ export function planTypesetting(
     let best = manualSize !== undefined ? attempt(manualSize) : null
     if (manualSize === undefined) {
       let low = minimum, high = maximum
-      for (let i = 0; i < 12; i++) {
-        const size = (low + high) / 2, fitted = attempt(size)
+      let lastTried = -1
+      for (let i = 0; i < 10 && high - low > 0.5; i++) {
+        const rawMid = (low + high) / 2
+        const size = Math.max(minimum, Math.min(maximum, Math.round(rawMid * 2) / 2))
+        if (size === lastTried) break
+        lastTried = size
+        const fitted = attempt(size)
         if (fitted) { best = fitted; low = size } else high = size
       }
       best ||= attempt(minimum)
@@ -623,6 +675,8 @@ export function planTypesetting(
       fontFamily,
       fontWeight,
       lineHeight,
+      textAlign,
+      eraseShape,
       eraseRect: edit?.eraseRect && normalizeRect(edit.eraseRect),
       slots: best.slots,
       contourFitted: best.contourFitted,
@@ -677,7 +731,7 @@ export async function renderTypesetting(
   options: TypesettingOptions = {},
   targetCanvas?: HTMLCanvasElement,
 ) {
-  await loadDialogueFont()
+  await Promise.all([loadDialogueFont(), loadCustomFonts()])
   const canvas = targetCanvas || document.createElement('canvas')
   if (canvas.width !== width) canvas.width = width
   if (canvas.height !== height) canvas.height = height
@@ -698,8 +752,21 @@ export async function renderTypesetting(
     const g = plan.block.typesetting
     if (plan.eraseRect) {
       const r = plan.eraseRect
+      const x = r.x * width, y = r.y * height, rw = r.width * width, rh = r.height * height
       ctx.fillStyle = plan.bgColor
-      ctx.fillRect(r.x * width, r.y * height, r.width * width, r.height * height)
+      if (plan.eraseShape === 'ellipse') {
+        ctx.beginPath()
+        ctx.ellipse(x + rw / 2, y + rh / 2, Math.max(1, rw / 2), Math.max(1, rh / 2), 0, 0, Math.PI * 2)
+        ctx.fill()
+      } else if (plan.eraseShape === 'rounded') {
+        const rad = Math.min(rw, rh) * 0.22
+        ctx.beginPath()
+        if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, rw, rh, rad)
+        else ctx.rect(x, y, rw, rh)
+        ctx.fill()
+      } else {
+        ctx.fillRect(x, y, rw, rh)
+      }
     } else if (g?.eraseMode === 'inpaint' && g.inpaintPatch && g.patchRect && patches.has(g.inpaintPatch)) {
       polygon(ctx, g.bubblePolygon!, width, height); ctx.clip()
       const pr = g.patchRect
@@ -729,7 +796,7 @@ export async function renderTypesetting(
     }
 
     ctx.font = resolveTypesettingFont(plan.fontFamily, plan.fontWeight, plan.fontSize)
-    ctx.textAlign = 'center'
+    ctx.textAlign = plan.vertical ? 'center' : plan.textAlign
     ctx.textBaseline = 'middle'
 
     const passes: ('stroke' | 'fill')[] = plan.strokeColor ? ['stroke', 'fill'] : ['fill']
@@ -772,13 +839,15 @@ export async function renderTypesetting(
         }
       } else {
         const leading = plan.fontSize * plan.lineHeight
+        const alignX = plan.textAlign === 'left' ? r.x * width + 4 : plan.textAlign === 'right' ? (r.x + r.width) * width - 4 : (r.x + r.width / 2) * width
         const slots = plan.slots || plan.lines.map((line, i) => {
           const top = r.y * height + (r.height * height - plan.lines.length * leading) / 2 + leading / 2
-          return { x: (r.x + r.width / 2) * width, y: top + i * leading, text: line }
+          return { x: alignX, y: top + i * leading, text: line }
         })
         for (const slot of slots) {
-          if (pass === 'stroke') ctx.strokeText(slot.text, slot.x, slot.y)
-          else ctx.fillText(slot.text, slot.x, slot.y)
+          const drawX = plan.slots && plan.textAlign !== 'center' ? alignX : slot.x
+          if (pass === 'stroke') ctx.strokeText(slot.text, drawX, slot.y)
+          else ctx.fillText(slot.text, drawX, slot.y)
         }
       }
     }

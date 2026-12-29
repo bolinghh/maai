@@ -14,10 +14,15 @@ const props = defineProps<{
 const canvasEl = ref<HTMLCanvasElement | null>(null)
 const ready = ref(false)
 let rafId = 0
+let debounceTimer = 0
 let generation = 0
 
 function scheduleRender() {
   const current = ++generation
+  if (debounceTimer) {
+    window.clearTimeout(debounceTimer)
+    debounceTimer = 0
+  }
   if (rafId) cancelAnimationFrame(rafId)
   rafId = requestAnimationFrame(() => {
     rafId = 0
@@ -38,6 +43,14 @@ function scheduleRender() {
   })
 }
 
+function scheduleSliderRender() {
+  if (debounceTimer) window.clearTimeout(debounceTimer)
+  debounceTimer = window.setTimeout(() => {
+    debounceTimer = 0
+    scheduleRender()
+  }, 140)
+}
+
 watch(
   () => [
     props.image,
@@ -46,17 +59,20 @@ watch(
     props.crop?.width,
     props.crop?.height,
     props.crop?.cropped,
-    props.radius,
-    props.strength,
-    props.threshold,
   ] as const,
   scheduleRender,
+)
+
+watch(
+  () => [props.radius, props.strength, props.threshold] as const,
+  scheduleSliderRender,
 )
 
 onMounted(scheduleRender)
 
 onBeforeUnmount(() => {
   generation++
+  if (debounceTimer) window.clearTimeout(debounceTimer)
   if (rafId) cancelAnimationFrame(rafId)
   if (canvasEl.value) {
     canvasEl.value.width = 0

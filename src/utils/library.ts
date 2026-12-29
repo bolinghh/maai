@@ -9,7 +9,7 @@ export function sourceIssueLabel(source: ComicSource): string {
 }
 
 export const IMAGE_RE = /\.(jpe?g|png|webp|gif|avif|bmp)$/i
-export const ARCHIVE_RE = /\.(cbz|cbr|cb7|zip|rar|7z|epub)$/i
+export const ARCHIVE_RE = /\.(cbz|cbr|cb7|zip|rar|7z|epub|mobi|azw3)$/i
 
 export function naturalCompare(a: string, b: string): number {
   return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })

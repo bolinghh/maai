@@ -2,7 +2,9 @@
 import { computed, ref, watch } from 'vue'
 import type { Comic } from '../types'
 import { useLibrary } from '../stores/library'
+import { useTranslationJobs } from '../stores/translationJobs'
 import { useOverlayFocus } from '../composables/useOverlayFocus'
+import { useToast } from '../composables/useToast'
 import { fetchMetadataCover, searchMangaMetadata, type MetadataCandidate, type MetadataSource } from '../services/metadata'
 import { nativeAvailable } from '../services/nativeFiles'
 import ComicCover from './ComicCover.vue'
@@ -39,6 +41,20 @@ const emit = defineEmits<{
 }>()
 
 const lib = useLibrary()
+const jobs = useTranslationJobs()
+const toast = useToast()
+
+async function enqueueSeriesTranslation() {
+  const res = await jobs.enqueueSeries(props.comics)
+  if (res.error) {
+    toast.error(res.error)
+  } else if (res.queued > 0) {
+    toast.success(`已将 ${res.queued} 话加入后台翻译队列${res.skipped ? `（跳过 ${res.skipped} 话）` : ''}`)
+    close()
+  } else {
+    toast.info('本系列没有可加入的新章节（可能页数未知或已在队列中）')
+  }
+}
 const open = ref(props.modelValue)
 const dialog = ref<HTMLElement>()
 const overlay = useOverlayFocus(open, dialog)
@@ -243,7 +259,12 @@ async function applyCandidate(cand: MetadataCandidate) {
 
           <!-- 章节列表 -->
           <section class="space-y-2">
-            <h3 class="text-sm font-semibold text-[color:var(--text)]">章节列表</h3>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3 class="text-sm font-semibold text-[color:var(--text)]">章节列表</h3>
+              <button type="button" class="comic-btn !min-h-8 !py-1 text-xs" @click="enqueueSeriesTranslation">
+                <Icon name="languages" :size="14" />整套批量翻译
+              </button>
+            </div>
             <ul class="max-h-52 divide-y divide-[color:var(--line)] overflow-y-auto rounded-xl border border-[color:var(--line)]">
               <li v-for="c in comics" :key="c.id">
                 <button type="button" class="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition hover:bg-[color:var(--wash)]" @click="close(); emit('open', c)">

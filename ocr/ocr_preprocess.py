@@ -82,30 +82,54 @@ def _call_engine(engine, rgb, manga_ocr_runtime=None):
     arr = np.ascontiguousarray(rgb)
     if hasattr(engine, "load_img"):
         arr = np.ascontiguousarray(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
-    res = engine(arr)
-    if manga_ocr_runtime is None or not _has_detections(res):
+    det_only = False
+    if manga_ocr_runtime is not None:
+        # Skip RapidOCR PP-OCR recognition pass when MangaOCR will recognize every crop.
+        try:
+            res = engine(arr, use_det=True, use_cls=False, use_rec=False)
+            det_only = True
+        except TypeError:
+            res = engine(arr)
+    else:
+        res = engine(arr)
+    if manga_ocr_runtime is None:
         return res
+    boxes = getattr(res, "boxes", None)
+    if boxes is None or len(boxes) == 0:
+        return res
+    orig_txts = getattr(res, "txts", None) or [""] * len(boxes)
+    orig_scores = getattr(res, "scores", None) or [0.95] * len(boxes)
     try:
-        kept_boxes, kept_txts, kept_scores = [], [], []
-        for pts, orig_txt, orig_score in zip(res.boxes, res.txts, res.scores):
+        items = []
+        crops = []
+        for pts, orig_txt, orig_score in zip(boxes, orig_txts, orig_scores):
             box_arr = np.asarray(pts, dtype=np.float32)
             crop = ocr_manga_ocr.crop_axis_aligned(rgb, box_arr)
             if crop is None:
                 continue
-            txt = manga_ocr_runtime.recognize_crop(crop)
+            items.append((box_arr, str(orig_txt or "").strip(), float(orig_score or 0.95)))
+            crops.append(crop)
+        if not crops:
+            return engine(arr) if det_only else res
+        if hasattr(manga_ocr_runtime, "recognize_crops"):
+            texts = manga_ocr_runtime.recognize_crops(crops)
+        else:
+            texts = [manga_ocr_runtime.recognize_crop(c) for c in crops]
+        kept_boxes, kept_txts, kept_scores = [], [], []
+        for (box_arr, orig_txt, orig_score), txt in zip(items, texts):
             if txt:
                 kept_boxes.append(box_arr)
                 kept_txts.append(txt)
-                kept_scores.append(max(0.95, float(orig_score)))
-            elif str(orig_txt).strip():
+                kept_scores.append(max(0.95, orig_score))
+            elif orig_txt:
                 kept_boxes.append(box_arr)
-                kept_txts.append(str(orig_txt).strip())
-                kept_scores.append(float(orig_score))
+                kept_txts.append(orig_txt)
+                kept_scores.append(orig_score)
         if kept_boxes:
             return SimpleNamespace(boxes=np.asarray(kept_boxes, dtype=np.float32), txts=kept_txts, scores=kept_scores)
     except Exception:
         pass
-    return res
+    return engine(arr) if det_only else res
 
 
 def _strip_ranges(h, w):

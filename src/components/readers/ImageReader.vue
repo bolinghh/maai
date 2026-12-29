@@ -666,21 +666,28 @@ function refreshPageHeight(i: number, nw: number, nh: number, _rw: number) {
 }
 function currentPageFromDom() {
   const scroller = scrollEl.value
-  if (!scroller) return currentIndex.value
-  const top = scroller.getBoundingClientRect().top + 12
-  let best = currentIndex.value
-  let bestDistance = Number.POSITIVE_INFINITY
-  for (const index of renderIndices.value) {
-    const page = targetElement(index)
-    if (!page) continue
-    const rect = page.getBoundingClientRect()
-    const distance = rect.top <= top && rect.bottom > top ? 0 : Math.min(Math.abs(rect.top - top), Math.abs(rect.bottom - top))
-    if (distance < bestDistance) {
-      bestDistance = distance
-      best = index
-    }
+  if (!scroller || total <= 0) return currentIndex.value
+  // O(log N) binary search over heightTree prefix sums instead of 21x forced DOM layout queries per rAF.
+  const probeY = scroller.scrollTop + 12
+  let lo = 0
+  let hi = total - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    // Include 4px flex gap + 8px top padding approximated per page
+    const bottom = heightTree.prefix(mid + 1) + (mid + 1) * 4 + 8
+    if (bottom <= probeY) lo = mid + 1
+    else hi = mid
   }
-  return best
+  return lo
+}
+
+function onDoubleClickZoom() {
+  if (readMode.value === 'webtoon') return
+  if (scale.value > 1.05) {
+    resetZoom()
+  } else {
+    scale.value = 2
+  }
 }
 function computeWebtoonIndex() {
   const index = currentPageFromDom()
@@ -993,6 +1000,7 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
         class="flex max-h-full max-w-full items-center justify-center gap-1 select-none"
         :class="dragging ? 'cursor-grabbing' : (scale > 1 || fit === 'actual') ? 'cursor-grab' : ''"
         :style="[spreadTransformStyle, stageFilter ? { filter: stageFilter } : undefined]"
+        @dblclick="onDoubleClickZoom"
         @pointerdown="onDown"
         @pointermove="onMove"
         @pointerup="onUp"
@@ -1018,7 +1026,7 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
             :ref="(el: any) => setBufferImage(slot, page.index, el)"
             :src="page.url"
             crossorigin="anonymous"
-            decoding="sync"
+            decoding="async"
             @load="onImgLoad(page.index, $event)"
             @error="onImgError(page.index)"
             :class="activeCrop(page.index) ? 'block select-none' : `${fitClass} block`"
@@ -1063,7 +1071,6 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
       v-else
       ref="scrollEl"
       class="webtoon-scroll h-full w-full"
-      :style="stageFilter ? { filter: stageFilter } : undefined"
       @scroll="onScroll"
       @pointerdown="onDown"
       @pointermove="onMove"
@@ -1096,7 +1103,7 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
           >
             此页加载失败
           </div>
-          <div v-else class="relative h-full w-full overflow-hidden border border-white/10 shadow-lg" :style="{ transform: `rotate(${rotation}deg)` }">
+          <div v-else class="relative h-full w-full overflow-hidden border border-white/10 shadow-lg" :style="[stageFilter ? { filter: stageFilter } : undefined, { transform: `rotate(${rotation}deg)` }]">
           <img
             :ref="(el: any) => setWebtoonImage(i, el)"
             :src="urlFor(i)"
@@ -1110,7 +1117,7 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
             alt=""
           />
           <SharpenCanvas
-            v-if="settings.sharpen && loadedPages.has(i) && Math.abs(i - currentIndex) <= 2"
+            v-if="settings.sharpen && loadedPages.has(i) && Math.abs(i - currentIndex) <= 1"
             :image="getWebtoonImage(i)"
             :crop="activeCrop(i)"
             :radius="settings.sharpenRadius"

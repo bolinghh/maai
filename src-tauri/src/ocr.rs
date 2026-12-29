@@ -369,11 +369,25 @@ fn start_gate() -> &'static tokio::sync::Mutex<()> {
     GATE.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+fn health_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(2))
+                .build()
+                .map_err(|_| "无法检测 OCR 服务。".to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 #[tauri::command]
 pub async fn start_local_ocr(app: tauri::AppHandle, endpoint: String) -> Result<(), String> {
     let port = local_port(&endpoint)?;
     let _gate = start_gate().lock().await;
-    let client = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(2)).build().map_err(|_| "无法检测 OCR 服务。")?;
+    let client = health_client()?;
     let url = format!("http://127.0.0.1:{port}/health");
     // Reuse a compatible manually started service without taking ownership of it.
     if let Ok(response) = client.get(&url).send().await {

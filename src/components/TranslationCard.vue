@@ -82,12 +82,12 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <section ref="card" tabindex="-1" class="translation-card" :style="style" role="region" aria-label="对白译文" @wheel.stop @keydown.esc.stop.prevent="closeAndRestore">
-      <header class="translation-row justify-between mb-3">
-        <span class="translation-muted">第 {{ active.pageIndex + 1 }} 页 · 对白译文</span>
-        <div class="flex items-center gap-1">
-          <button type="button" class="icon-button" title="调整此条位置" aria-label="调整此条位置" :disabled="busy" @click="emit('edit-position')"><Icon name="move" :size="15" /></button>
-          <button type="button" class="icon-button text-[color:var(--text-dim)] hover:text-[color:var(--danger)]" title="删除此条对白" aria-label="删除此条对白" :disabled="busy" @click="emit('delete')"><Icon name="trash-2" :size="15" /></button>
-          <button type="button" class="icon-button" aria-label="关闭对白译文" @click="closeAndRestore"><Icon name="x" :size="16" /></button>
+      <header class="translation-row justify-between mb-2.5">
+        <span class="translation-muted font-medium">第 {{ active.pageIndex + 1 }} 页 · 对白译文</span>
+        <div class="flex items-center gap-0.5">
+          <button type="button" class="icon-button !h-8 !w-8 !basis-8" title="调整此条位置" aria-label="调整此条位置" :disabled="busy" @click="emit('edit-position')"><Icon name="move" :size="15" /></button>
+          <button type="button" class="icon-button !h-8 !w-8 !basis-8 text-[color:var(--text-dim)] hover:text-[color:var(--danger)]" title="删除此条对白" aria-label="删除此条对白" :disabled="busy" @click="emit('delete')"><Icon name="trash-2" :size="15" /></button>
+          <button type="button" class="icon-button !h-8 !w-8 !basis-8" aria-label="关闭对白译文" @click="closeAndRestore"><Icon name="x" :size="15" /></button>
         </div>
       </header>
       <TranslationText :block="active.block" :busy="busy" @correct="emit('correct', $event)" />

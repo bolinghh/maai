@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import type { TranslationBlock, TranslationRecord, TranslationRect, TypesettingEdit } from '../types/translation'
+import { computed, onMounted, ref, watch } from 'vue'
+import type { TranslationBlock, TranslationDisplayMode, TranslationRecord, TranslationRect, TypesettingEdit } from '../types/translation'
 import { translationLanguages, useTranslationSettings } from '../stores/translation'
-import { TYPESETTING_FONTS } from '../services/typesettingRenderer'
+import { allTypesettingFonts } from '../services/typesettingRenderer'
+import { loadCustomFonts } from '../services/customFonts'
 import Icon from './Icon.vue'
 import TranslationText from './TranslationText.vue'
 import TypesettingEditor from './TypesettingEditor.vue'
@@ -10,7 +12,8 @@ import UiTooltip from './ui/UiTooltip.vue'
 
 const sourceLanguageOptions = translationLanguages.map((l) => ({ value: l.value, label: l.label }))
 const targetLanguageOptions = translationLanguages.filter((l) => l.value !== 'auto').map((l) => ({ value: l.value, label: l.label }))
-const typesetFontOptions = TYPESETTING_FONTS.map((f) => ({ value: f.key, label: f.label }))
+const typesetFontOptions = computed(() => allTypesettingFonts().map((f) => ({ value: f.key, label: f.label })))
+onMounted(() => { void loadCustomFonts() })
 const exportFormatOptions = [
   { value: 'webp', label: 'WebP（推荐，体积小）' },
   { value: 'jpeg', label: 'JPEG（通用兼容）' },
@@ -20,14 +23,15 @@ const exportFormatOptions = [
 const settings = useTranslationSettings()
 const props = defineProps<{
   pageIndex: number; records: TranslationRecord[]; busy: boolean; busyPage: number | null; phase: string; error: string; notice: string; ready: boolean
-  sourceLanguage: string; targetLanguage: string; activeId: string | null; displayMode?: 'point' | 'typeset'; edits?: Record<number, Record<string, TypesettingEdit>>
+  sourceLanguage: string; targetLanguage: string; activeId: string | null; displayMode?: TranslationDisplayMode; edits?: Record<number, Record<string, TypesettingEdit>>
   exporting?: boolean; exportStatus?: string; prefetching?: boolean; prefetchPage?: number | null; editingTypeset?: boolean; editingBlockId?: string | null; glossaryCount?: number
-  canUndoDelete?: boolean
+  canUndoDelete?: boolean; canUndo?: boolean; canRedo?: boolean
 }>()
 const emit = defineEmits<{
   (e: 'close'): void; (e: 'settings'): void; (e: 'translate', force: boolean): void; (e: 'region'): void; (e: 'cancel'): void; (e: 'retry'): void; (e: 'clear'): void
-  (e: 'batch'): void; (e: 'glossary'): void
-  (e: 'display-mode', value: 'point' | 'typeset'): void; (e: 'geometry'): void; (e: 'edit-typesetting', page: number, id: string, value: Partial<TypesettingEdit> | null): void
+  (e: 'batch'): void; (e: 'glossary'): void; (e: 'proofread'): void; (e: 'add-manual-block'): void; (e: 'undo'): void; (e: 'redo'): void
+  (e: 'display-mode', value: TranslationDisplayMode): void; (e: 'geometry'): void; (e: 'edit-typesetting', page: number, id: string, value: Partial<TypesettingEdit> | null): void
+  (e: 'apply-style-page', value: Partial<TypesettingEdit>): void
   (e: 'export-page'): void; (e: 'export-book'): void; (e: 'cancel-export'): void; (e: 'peek-original', value: boolean): void; (e: 'toggle-edit-typeset'): void
   (e: 'update:sourceLanguage', value: string): void; (e: 'update:targetLanguage', value: string): void
   (e: 'locate', pageIndex: number, block: TranslationBlock): void; (e: 'correct', pageIndex: number, id: string, source: string): void
@@ -37,6 +41,9 @@ const emit = defineEmits<{
   (e: 'delete-block', pageIndex: number, id: string): void
   (e: 'undo-delete'): void
 }>()
+
+const studioTab = ref<'blocks' | 'typeset' | 'export'>('blocks')
+watch(() => props.displayMode, (m) => { if (m !== 'typeset') studioTab.value = 'blocks' })
 
 function blockRect(pageIndex: number, block: TranslationBlock): TranslationRect {
   if (props.displayMode === 'typeset') {
@@ -90,7 +97,8 @@ function updateRectField(pageIndex: number, block: TranslationBlock, field: keyo
     <div class="translation-panel-body">
       <div class="translation-panel-controls">
         <div class="translation-segmented mb-3" role="group" aria-label="译文显示方式">
-          <button type="button" class="translation-segmented__btn" :class="{ 'is-active': displayMode !== 'typeset' }" :aria-pressed="displayMode !== 'typeset'" @click="emit('display-mode', 'point')">点读</button>
+          <button type="button" class="translation-segmented__btn" :class="{ 'is-active': !displayMode || displayMode === 'point' }" :aria-pressed="!displayMode || displayMode === 'point'" @click="emit('display-mode', 'point')">点读</button>
+          <button type="button" class="translation-segmented__btn" :class="{ 'is-active': displayMode === 'hover' }" :aria-pressed="displayMode === 'hover'" title="无遮挡生肉学习模式：悬停气泡浮现译文" @click="emit('display-mode', 'hover')">悬停</button>
           <button type="button" class="translation-segmented__btn" :class="{ 'is-active': displayMode === 'typeset' }" :aria-pressed="displayMode === 'typeset'" @click="emit('display-mode', 'typeset')">嵌字</button>
         </div>
         <div class="translation-language-row">
@@ -125,59 +133,73 @@ function updateRectField(pageIndex: number, block: TranslationBlock, field: keyo
         <div class="translation-btn-grid">
           <button type="button" class="comic-btn translation-tool-btn" :disabled="!ready" @click="emit('batch')"><Icon name="layers" :size="15" />批量翻译</button>
           <button type="button" class="comic-btn translation-tool-btn" @click="emit('glossary')"><Icon name="books" :size="15" />术语表{{ glossaryCount ? ` (${glossaryCount})` : '' }}</button>
+          <button type="button" class="comic-btn translation-tool-btn" @click="emit('proofread')"><Icon name="search" :size="14" />全书校对</button>
+          <button type="button" class="comic-btn translation-tool-btn" :disabled="busy" @click="emit('add-manual-block')"><Icon name="plus" :size="14" />手动加框</button>
         </div>
-
-        <template v-if="displayMode === 'typeset'">
-          <section class="translation-tool-group" aria-label="嵌字画布工具">
-            <div class="translation-tool-group__head">
-              <span class="translation-group-title">嵌字调整</span>
-              <span class="text-[11px] text-[color:var(--text-dim)]">按住 Alt 看原图</span>
-            </div>
-            <div class="translation-btn-grid">
-              <button
-                type="button"
-                class="comic-btn translation-tool-btn"
-                title="按住对比原图（快捷键 Alt）"
-                @pointerdown="emit('peek-original', true)"
-                @pointerup="emit('peek-original', false)"
-                @pointerleave="emit('peek-original', false)"
-                @pointercancel="emit('peek-original', false)"
-                @keydown.space.prevent="emit('peek-original', true)"
-                @keydown.enter.prevent="emit('peek-original', true)"
-                @keyup.space="emit('peek-original', false)"
-                @keyup.enter="emit('peek-original', false)"
-                @blur="emit('peek-original', false)"
-              ><Icon name="eye" :size="14" />按住看原图</button>
-              <button type="button" class="comic-btn translation-tool-btn" :class="{ 'is-active': !!editingTypeset }" :aria-pressed="!!editingTypeset" @click="emit('toggle-edit-typeset')"><Icon name="edit" :size="14" />{{ editingTypeset ? '完成调框' : '全局调框' }}</button>
-            </div>
-            <button type="button" class="comic-btn translation-tool-btn w-full" :disabled="busy || exporting" @click="emit('geometry')"><Icon name="sparkles" :size="14" />补充气泡边界</button>
-            <div class="translation-field-row">
-              <span>默认字体</span>
-              <UiSelect v-model="settings.defaultTypesetFont" :options="typesetFontOptions" size="sm" aria-label="默认嵌字字体" />
-            </div>
-          </section>
-
-          <section class="translation-tool-group" aria-label="嵌字导出">
-            <div class="translation-tool-group__head">
-              <span class="translation-group-title">导出成品</span>
-            </div>
-            <div class="translation-field-row">
-              <span>CBZ 格式</span>
-              <UiSelect v-model="settings.exportFormat" :options="exportFormatOptions" size="sm" aria-label="CBZ 导出格式" />
-            </div>
-            <div class="translation-btn-grid">
-              <button type="button" class="comic-btn translation-tool-btn" :disabled="busy || exporting" @click="emit('export-page')"><Icon name="image" :size="14" />导出本页 PNG</button>
-              <button type="button" class="comic-btn translation-tool-btn" :disabled="busy || exporting" @click="emit('export-book')"><Icon name="file-archive" :size="14" />导出整本 CBZ</button>
-            </div>
-            <div v-if="exportStatus || exporting" class="flex items-center justify-between gap-2 pt-1">
-              <p v-if="exportStatus" role="status" class="translation-muted flex-1">{{ exportStatus }}</p>
-              <button v-if="exporting" type="button" class="translation-link shrink-0" @click="emit('cancel-export')">取消导出</button>
-            </div>
-          </section>
-        </template>
+        <div v-if="canUndo || canRedo" class="flex items-center justify-end gap-2 text-xs">
+          <button type="button" class="translation-link" :disabled="!canUndo" title="撤销 (Ctrl+Z)" @click="emit('undo')"><Icon name="undo" :size="13" />撤销</button>
+          <button type="button" class="translation-link" :disabled="!canRedo" title="重做 (Ctrl+Shift+Z)" @click="emit('redo')">重做</button>
+        </div>
       </div>
 
-      <div class="translation-panel-results">
+      <div v-if="displayMode === 'typeset'" class="translation-studio-tabs" role="tablist" aria-label="嵌字工作台分区">
+        <button type="button" role="tab" class="translation-studio-tab" :class="{ 'is-active': studioTab === 'blocks' }" :aria-selected="studioTab === 'blocks'" @click="studioTab = 'blocks'">对白 ({{ records.reduce((s, r) => s + r.blocks.length, 0) }})</button>
+        <button type="button" role="tab" class="translation-studio-tab" :class="{ 'is-active': studioTab === 'typeset' }" :aria-selected="studioTab === 'typeset'" @click="studioTab = 'typeset'">嵌字工具</button>
+        <button type="button" role="tab" class="translation-studio-tab" :class="{ 'is-active': studioTab === 'export' }" :aria-selected="studioTab === 'export'" @click="studioTab = 'export'">导出成品</button>
+      </div>
+
+      <div v-if="displayMode === 'typeset' && studioTab === 'typeset'" class="translation-panel-tools">
+        <section class="translation-tool-group" aria-label="嵌字画布工具">
+          <div class="translation-tool-group__head">
+            <span class="translation-group-title">嵌字调整</span>
+            <span class="text-[11px] text-[color:var(--text-dim)]">按住 Alt 看原图</span>
+          </div>
+          <div class="translation-btn-grid">
+            <button
+              type="button"
+              class="comic-btn translation-tool-btn"
+              title="按住对比原图（快捷键 Alt）"
+              @pointerdown="emit('peek-original', true)"
+              @pointerup="emit('peek-original', false)"
+              @pointerleave="emit('peek-original', false)"
+              @pointercancel="emit('peek-original', false)"
+              @keydown.space.prevent="emit('peek-original', true)"
+              @keydown.enter.prevent="emit('peek-original', true)"
+              @keyup.space="emit('peek-original', false)"
+              @keyup.enter="emit('peek-original', false)"
+              @blur="emit('peek-original', false)"
+            ><Icon name="eye" :size="14" />按住看原图</button>
+            <button type="button" class="comic-btn translation-tool-btn" :class="{ 'is-active': !!editingTypeset }" :aria-pressed="!!editingTypeset" @click="emit('toggle-edit-typeset')"><Icon name="edit" :size="14" />{{ editingTypeset ? '完成调框' : '全局调框' }}</button>
+          </div>
+          <button type="button" class="comic-btn translation-tool-btn w-full" :disabled="busy || exporting" @click="emit('geometry')"><Icon name="sparkles" :size="14" />补充气泡边界</button>
+          <div class="translation-field-row">
+            <span>默认字体</span>
+            <UiSelect v-model="settings.defaultTypesetFont" :options="typesetFontOptions" size="sm" aria-label="默认嵌字字体" />
+          </div>
+        </section>
+      </div>
+
+      <div v-if="displayMode === 'typeset' && studioTab === 'export'" class="translation-panel-tools">
+        <section class="translation-tool-group" aria-label="嵌字导出">
+          <div class="translation-tool-group__head">
+            <span class="translation-group-title">导出成品</span>
+          </div>
+          <div class="translation-field-row">
+            <span>CBZ 格式</span>
+            <UiSelect v-model="settings.exportFormat" :options="exportFormatOptions" size="sm" aria-label="CBZ 导出格式" />
+          </div>
+          <div class="translation-btn-grid">
+            <button type="button" class="comic-btn translation-tool-btn" :disabled="busy || exporting" @click="emit('export-page')"><Icon name="image" :size="14" />导出本页 PNG</button>
+            <button type="button" class="comic-btn translation-tool-btn" :disabled="busy || exporting" @click="emit('export-book')"><Icon name="file-archive" :size="14" />导出整本 CBZ</button>
+          </div>
+          <div v-if="exportStatus || exporting" class="flex items-center justify-between gap-2 pt-1">
+            <p v-if="exportStatus" role="status" class="translation-muted flex-1">{{ exportStatus }}</p>
+            <button v-if="exporting" type="button" class="translation-link shrink-0" @click="emit('cancel-export')">取消导出</button>
+          </div>
+        </section>
+      </div>
+
+      <div v-if="displayMode !== 'typeset' || studioTab === 'blocks'" class="translation-panel-results">
         <template v-if="records.some((record) => record.blocks.length)">
           <section v-for="record in records" :key="record.pageIndex">
             <h3 v-if="records.length > 1" class="translation-muted mb-2">第 {{ record.pageIndex + 1 }} 页</h3>
@@ -257,7 +279,7 @@ function updateRectField(pageIndex: number, block: TranslationBlock, field: keyo
               </div>
 
               <TranslationText :block="block" :busy="busy" @correct="emit('correct', record.pageIndex, block.id, $event)" />
-              <TypesettingEditor v-if="displayMode === 'typeset'" :block="block" :edit="edits?.[record.pageIndex]?.[block.id]" :busy="busy || !!exporting" @save="emit('edit-typesetting', record.pageIndex, block.id, $event)" />
+              <TypesettingEditor v-if="displayMode === 'typeset'" :block="block" :edit="edits?.[record.pageIndex]?.[block.id]" :busy="busy || !!exporting" @save="emit('edit-typesetting', record.pageIndex, block.id, $event)" @apply-style-page="emit('apply-style-page', $event)" />
             </article>
           </section>
         </template>

@@ -1,7 +1,7 @@
-use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::Write, path::PathBuf, sync::{Mutex, OnceLock, atomic::{AtomicU64, Ordering}}};
+use std::{collections::HashMap, fs::{self, File, OpenOptions}, io::{BufWriter, Write}, path::PathBuf, sync::{Mutex, OnceLock, atomic::{AtomicU64, Ordering}}};
 use tauri::ipc::{Request, InvokeBody};
 use zip::{ZipWriter, write::SimpleFileOptions, CompressionMethod};
-enum Output { Png(File), Cbz(ZipWriter<File>) }
+enum Output { Png(BufWriter<File>), Cbz(ZipWriter<BufWriter<File>>) }
 struct Session { output: Output, temporary: PathBuf, destination: PathBuf }
 fn sessions() -> &'static Mutex<HashMap<String, Session>> { static VALUE: OnceLock<Mutex<HashMap<String,Session>>> = OnceLock::new(); VALUE.get_or_init(|| Mutex::new(HashMap::new())) }
 fn normalized(path: &std::path::Path) -> String { path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().replace('\\', "/").to_lowercase() }
@@ -19,7 +19,8 @@ pub fn start_typesetting_export(state: tauri::State<'_, crate::NativeState>, des
     let token=format!("{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed));
     let temporary=destination.with_file_name(format!(".mangareader-{token}.part"));
     let file=OpenOptions::new().write(true).create_new(true).open(&temporary).map_err(|_|"无法创建导出文件，请检查目录权限和磁盘空间。")?;
-    let output=if kind=="png" {Output::Png(file)} else {Output::Cbz(ZipWriter::new(file))};
+    let buffered=BufWriter::with_capacity(256*1024,file);
+    let output=if kind=="png" {Output::Png(buffered)} else {Output::Cbz(ZipWriter::new(buffered))};
     sessions().lock().map_err(|_|"无法创建导出会话。")?.insert(token.clone(),Session{output,temporary,destination});
     Ok(token)
 }
@@ -48,7 +49,9 @@ pub fn write_typesetting_export(request:Request<'_>)->Result<(),String>{
 pub fn finish_typesetting_export(token:String, report:Option<String>)->Result<(),String>{
     let session=sessions().lock().map_err(|_|"无法完成导出。")?.remove(&token).ok_or("导出会话已关闭。")?;
     let result:Result<(), &str>=(||{
-        let file=match session.output{Output::Png(file)=>file,Output::Cbz(writer)=>writer.finish().map_err(|_|"无法完成 CBZ 文件。")?};
+        let mut buffered=match session.output{Output::Png(file)=>file,Output::Cbz(writer)=>writer.finish().map_err(|_|"无法完成 CBZ 文件。")?};
+        buffered.flush().map_err(|_|"无法保存导出文件。")?;
+        let file=buffered.into_inner().map_err(|_|"无法保存导出文件。")?;
         file.sync_all().map_err(|_|"无法保存导出文件。")?;drop(file);
         fs::rename(&session.temporary,&session.destination).map_err(|_|"无法完成导出，请检查目标文件是否被占用。")?;
         if let Some(report)=report {
@@ -73,7 +76,7 @@ mod lifecycle_tests {
         let temporary=std::env::temp_dir().join(format!("mangareader-{token}.part"));
         let destination=temporary.with_extension("cbz");
         let file=OpenOptions::new().create_new(true).write(true).open(&temporary).unwrap();
-        let mut writer=ZipWriter::new(file);
+        let mut writer=ZipWriter::new(BufWriter::with_capacity(64*1024,file));
         for name in ["00001.png","00002.png","unprocessed.json"] {
             writer.start_file(name,SimpleFileOptions::default()).unwrap();writer.write_all(name.as_bytes()).unwrap();
         }

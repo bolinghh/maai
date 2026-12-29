@@ -142,8 +142,9 @@ def extract_stroke_mask(rgb_roi, polygons_roi, interior_roi, bg_rgb):
         if num_cc > 1:
             valid_ids = np.flatnonzero(cc_stats[1:, cv2.CC_STAT_AREA] >= 2) + 1
             if len(valid_ids):
-                keep = np.isin(cc_labels, valid_ids).astype(np.uint8)
-                stroke_mask[y1:y2, x1:x2] = keep
+                lut = np.zeros(num_cc, dtype=np.uint8)
+                lut[valid_ids] = 1
+                stroke_mask[y1:y2, x1:x2] = lut[cc_labels]
 
     fg_pixels = rgb_roi[stroke_mask > 0]
     if not len(fg_pixels):
@@ -248,9 +249,10 @@ def _encode_inpaint_patch(repaired_rgb, patch_budget=None, high_detail=False):
                 (max(1, int(round(rw * patch_scale))), max(1, int(round(rh * patch_scale)))),
                 interpolation=cv2.INTER_AREA,
             )
-        buf = io.BytesIO()
-        Image.fromarray(img).save(buf, format="JPEG", quality=quality)
-        data_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        ok, enc = cv2.imencode(".jpg", cv2.cvtColor(img, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if not ok:
+            continue
+        data_url = "data:image/jpeg;base64," + base64.b64encode(enc.tobytes()).decode("ascii")
         if len(data_url) <= 64_000 and (patch_budget is None or patch_budget["remaining"] >= len(data_url)):
             if patch_budget is not None:
                 patch_budget["remaining"] -= len(data_url)
@@ -341,9 +343,7 @@ def _borderless_lama_geometry(group, rgb, vertical, angle, raw_mask, patch_budge
     rx2 = min(page_w, ox1 + int(xs.max()) + 9)
     ry2 = min(page_h, oy1 + int(ys.max()) + 9)
 
-    inpaint_mask = np.zeros((page_h, page_w), dtype=np.uint8)
-    inpaint_mask[oy1:oy2, ox1:ox2] = inpaint_roi
-    repaired_rgb = ocr_inpaint.inpaint_roi_lama(rgb, inpaint_mask, patch_bounds=(rx1, ry1, rx2, ry2), session=session)
+    repaired_rgb = ocr_inpaint.inpaint_roi_lama(rgb, inpaint_roi, patch_bounds=(rx1, ry1, rx2, ry2), session=session, roi_origin=(ox1, oy1))
     if repaired_rgb is None:
         return {"safe": False, "reason": "没有明确的封闭气泡边界"}
     if patch_budget is not None and "lama_remaining" in patch_budget:
@@ -521,9 +521,7 @@ def bubble_geometry(group, rgb, labels, dark_labels=None, vertical=False, angle=
     repaired_rgb = None
     used_lama = False
     if lama_session is not None:
-        inpaint_full = np.zeros((page_h, page_w), dtype=np.uint8)
-        inpaint_full[by1:by2, bx1:bx2] = inpaint_roi
-        repaired_rgb = ocr_inpaint.inpaint_roi_lama(rgb, inpaint_full, patch_bounds=(rx1, ry1, rx2, ry2), session=lama_session)
+        repaired_rgb = ocr_inpaint.inpaint_roi_lama(rgb, inpaint_roi, patch_bounds=(rx1, ry1, rx2, ry2), session=lama_session, roi_origin=(bx1, by1))
         if repaired_rgb is not None:
             used_lama = True
             patch_polys = [[[pt[0] - lx1, pt[1] - ly1] for pt in points] for points in polys_roi]

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { useLibrary, tagLabel, seriesOf, chapterNum } from '../stores/library'
 import type { Comic, Bookmark, ImportResult } from '../types'
 import ComicCard from './ComicCard.vue'
@@ -20,6 +21,60 @@ const sortOptions = [
   { value: 'progress', label: '进度' },
   { value: 'series', label: '系列顺序' },
 ]
+const densityOptions = [
+  { value: 'compact', label: '紧凑网格' },
+  { value: 'normal', label: '标准网格' },
+  { value: 'large', label: '大图画廊' },
+  { value: 'list', label: '列表视图' },
+]
+const GRID_DENSITY_KEY = 'mangareader.gridDensity'
+const gridDensity = ref<'compact' | 'normal' | 'large' | 'list'>((() => {
+  try {
+    const saved = localStorage.getItem(GRID_DENSITY_KEY)
+    if (saved === 'compact' || saved === 'normal' || saved === 'large' || saved === 'list') return saved
+  } catch { /* ignore */ }
+  return 'normal'
+})())
+watch(gridDensity, (v) => { try { localStorage.setItem(GRID_DENSITY_KEY, v) } catch { /* ignore */ } })
+const gridStyle = computed(() => {
+  const min = gridDensity.value === 'compact' ? '124px' : gridDensity.value === 'large' ? '188px' : '152px'
+  return { '--grid-card-min': min }
+})
+
+function seriesProgressPct(comics: Comic[]): number {
+  let readPages = 0
+  let totalPages = 0
+  for (const c of comics) {
+    if (c.totalPages && c.totalPages > 0) {
+      totalPages += c.totalPages
+      if (c.lastReadAt > 0) readPages += Math.min(c.totalPages, Math.max(0, c.lastPosition))
+    }
+  }
+  return totalPages > 0 ? Math.min(100, Math.round((readPages / totalPages) * 100)) : 0
+}
+
+async function revealComicSource(comic: Comic) {
+  const target = comic.source.path || comic.source.rootPath
+  if (!target || !nativeSupported) return
+  try {
+    await invoke('reveal_in_explorer', { path: target })
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : '无法在资源管理器中定位该来源')
+  }
+}
+
+async function enqueueSelectedTranslation() {
+  const targets = lib.comics.filter((c) => selected.value.has(c.id))
+  if (!targets.length) return
+  const res = await translationJobs.enqueueSeries(targets)
+  if (res.error) toast.error(res.error)
+  else if (res.queued > 0) {
+    toast.success(`已将 ${res.queued} 本漫画加入后台翻译队列`)
+    clearSelection()
+  } else {
+    toast.info('所选漫画均已在翻译队列中或页数未知')
+  }
+}
 const editMetaSourceOptions = [
   { value: 'bangumi', label: 'Bangumi' },
   { value: 'anilist', label: 'AniList' },
@@ -30,13 +85,50 @@ import { alertDialog, confirmDialog, useDialogState } from '../composables/useDi
 import { nativeAvailable, type NativeBookCandidate } from '../services/nativeFiles'
 import { clearNativeReaderCache, getNativeCacheStats, listenNativeSourceChanges, unwatchNativeLibraryRoot, watchNativeLibraryRoot, writeNativeComicInfo, type NativeCacheStats } from '../services/nativeReader'
 import { fetchMetadataCover, searchMangaMetadata, type MetadataCandidate, type MetadataSource } from '../services/metadata'
+import { useLibraryPrefs } from '../stores/libraryPrefs'
+import { cancelBackgroundScraping, coverQueueState, scrapeSeriesCoversInBackground } from '../services/coverQueue'
 const SeriesDetailDialog = defineAsyncComponent(() => import('./SeriesDetailDialog.vue').then(m => m.default))
 const CommandPalette = defineAsyncComponent(() => import('./CommandPalette.vue').then(m => m.default))
+const OrganizeLibraryDialog = defineAsyncComponent(() => import('./OrganizeLibraryDialog.vue').then(m => m.default))
 defineOptions({ name: 'LibraryView' })
 import { pickNativeDirectory } from '../services/nativeFiles'
 import { sourceIssueLabel } from '../utils/library'
 
 const lib = useLibrary()
+const libPrefs = useLibraryPrefs()
+const organizeOpen = ref(false)
+const groupingModeOptions = [
+  { value: 'smart', label: '智能识别（优先父文件夹）' },
+  { value: 'folder', label: '优先父文件夹' },
+  { value: 'title', label: '仅按文件名' },
+]
+const coverStrategyOptions = [
+  { value: 'lazy', label: '按需懒提取各话封面（推荐）' },
+  { value: 'series-only', label: '仅用系列封面（极速零解压）' },
+]
+
+async function regroupLibraryByParent() {
+  const count = await lib.regroupByParentFolder()
+  if (count > 0) toast.success(`已按父文件夹重新归类 ${count} 本书目`)
+  else toast.info('当前书目合集归类已是最新')
+}
+
+async function scrapeMissingSeriesCovers() {
+  if (!nativeSupported) return
+  if (coverQueueState.scraping) {
+    toast.info('后台合集封面刮削正在进行中')
+    return
+  }
+  const missing = seriesGroups.value.filter((g) => g.comics.some((c) => !c.coverRev && !c.cover))
+  if (!missing.length) {
+    toast.info('所有合集均已有封面')
+    return
+  }
+  toast.info(`开始后台刮削 ${missing.length} 个合集封面…`)
+  const res = await scrapeSeriesCoversInBackground(missing, { fallbackToLocal: true })
+  if (res.matched > 0) toast.success(`合集刮削完成：成功匹配 ${res.matched} / ${res.total} 个合集`)
+  else toast.info('在线刮削未命中高置信度结果，已自动回退本地封面提取')
+}
 const libraryScroller = ref<HTMLElement>()
 let savedScrollTop = 0
 onDeactivated(() => {
@@ -187,6 +279,9 @@ onBeforeUnmount(() => {
   window.clearTimeout(searchDebounceTimer)
   stopSourceListener?.()
   clearTimeout(sourceChangeTimer)
+  if (nativeSupported) {
+    for (const root of watchedRoots.value) void unwatchNativeLibraryRoot(root).catch(() => undefined)
+  }
 })
 
 const emit = defineEmits<{ (e: 'open', c: Comic, page?: number): void }>()
@@ -636,13 +731,18 @@ async function onDrop(event: DragEvent) {
 }
 
 async function exportBackup() {
-  const payload = JSON.stringify({ ...(await lib.exportMetadata()), settings: localStorage.getItem('lumina.readingSettings') }, null, 2)
+  const payload = JSON.stringify({
+    ...(await lib.exportMetadata()),
+    settings: localStorage.getItem('lumina.readingSettings'),
+    watchedRoots: watchedRoots.value,
+  }, null, 2)
   const url = URL.createObjectURL(new Blob([payload], { type: 'application/json' }))
   const link = document.createElement('a')
   link.href = url
   link.download = `mangareader-backup-${new Date().toISOString().slice(0, 10)}.json`
   link.click()
   URL.revokeObjectURL(url)
+  toast.success('书库备份已导出（含监听目录设置）')
 }
 async function restoreBackup(event: Event) {
   const input = event.target as HTMLInputElement
@@ -652,6 +752,13 @@ async function restoreBackup(event: Event) {
     const data = JSON.parse(await file.text())
     const restored = await lib.restoreMetadata(data)
     if (typeof data.settings === 'string') localStorage.setItem('lumina.readingSettings', data.settings)
+    if (Array.isArray(data.watchedRoots)) {
+      const cleanRoots: string[] = Array.from(new Set(data.watchedRoots.filter((r: unknown): r is string => typeof r === 'string' && !!r.trim())))
+      if (cleanRoots.length) {
+        watchedRoots.value = cleanRoots
+        localStorage.setItem('mangareader.watchedRoots', JSON.stringify(cleanRoots))
+      }
+    }
     importError.value = ''
     await alertDialog(`已恢复 ${restored.comics} 本书目和 ${restored.bookmarks} 个书签。源文件不会包含在备份中，部分书目需要重新关联。`)
   } catch (error: any) {
@@ -772,17 +879,20 @@ function openStatsComic(comicId: string) {
 // ---- 批量标签 / 系列编辑 ----
 const batchEditOpen = ref(false)
 const batchAddTags = ref('')
+const batchRemoveTags = ref('')
 const batchSeries = ref('')
 async function applyBatchEdit() {
   const ids = [...selected.value]
   if (!ids.length) return
   await lib.updateComics(ids, {
     addTags: batchAddTags.value.split(/[,，]/),
+    removeTags: batchRemoveTags.value.split(/[,，]/),
     // 留空则不改动系列(而不是清空)
     series: batchSeries.value.trim() ? batchSeries.value : undefined,
   })
   batchEditOpen.value = false
   batchAddTags.value = ''
+  batchRemoveTags.value = ''
   batchSeries.value = ''
   toast.success(`已更新 ${ids.length} 本漫画的元数据`)
 }
@@ -829,7 +939,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('blur', resetDrag)
   window.removeEventListener('dragend', resetDrag)
 })
-const shelfNames = { all: '全部漫画', unread: '未开始', reading: '阅读中', completed: '已完成', favorite: '收藏', 'source-issues': '来源异常' }
+const shelfNames = { all: '全部漫画', unread: '未开始', reading: '阅读中', completed: '已完成', favorite: '收藏', translated: '已翻译', 'source-issues': '来源异常' }
 const shelfTitle = computed(() => shelfNames[lib.shelfFilter])
 const seriesPanelId = (series: string) => `series-${encodeURIComponent(series)}`
 function collapseSeries(series: string) {
@@ -847,7 +957,7 @@ const importMenuItems = computed<DropdownMenuEntry[]>(() => {
         type: 'item',
         icon: 'file-text',
         label: '导入漫画文件',
-        description: 'PDF · CBZ / CBR / 7z · EPUB · 图片',
+        description: 'PDF · CBZ / CBR / 7z · EPUB / MOBI · 图片',
         action: () => { void onNativeFiles() },
       },
       {
@@ -904,6 +1014,31 @@ const manageMenuItems = computed<DropdownMenuEntry[]>(() => {
       disabled: !lib.comics.length,
       action: () => { selecting.value = true },
     },
+    {
+      type: 'item',
+      icon: 'edit',
+      label: '漫画批量整理与重命名',
+      disabled: !lib.comics.length,
+      action: () => { organizeOpen.value = true },
+    },
+    ...(nativeSupported
+      ? [
+          {
+            type: 'item' as const,
+            icon: 'layers' as const,
+            label: '按父文件夹重新归类合集',
+            disabled: !lib.comics.length,
+            action: () => { void regroupLibraryByParent() },
+          },
+          {
+            type: 'item' as const,
+            icon: 'globe' as const,
+            label: '自动刮削缺失合集封面',
+            disabled: !lib.comics.length || coverQueueState.scraping,
+            action: () => { void scrapeMissingSeriesCovers() },
+          },
+        ]
+      : []),
     { type: 'separator' },
     {
       type: 'item',
@@ -924,7 +1059,7 @@ const manageMenuItems = computed<DropdownMenuEntry[]>(() => {
     items.push({
       type: 'item',
       icon: 'scan-line',
-      label: '来源健康中心',
+      label: '书库设置与来源体检',
       action: () => { void openHealthCenter() },
     })
   }
@@ -951,7 +1086,7 @@ const healthDialog = ref<HTMLElement>()
 const editDialog = ref<HTMLElement>()
 const statsDialog = ref<HTMLElement>()
 const batchEditDialog = ref<HTMLElement>()
-const libraryModalOpen = computed(() => commandOpen.value || bookmarksOpen.value || healthOpen.value || editOpen.value || statsOpen.value || batchEditOpen.value || seriesDetailOpen.value || translationJobs.open || dialogState.visible)
+const libraryModalOpen = computed(() => commandOpen.value || bookmarksOpen.value || healthOpen.value || editOpen.value || statsOpen.value || batchEditOpen.value || seriesDetailOpen.value || organizeOpen.value || translationJobs.open || dialogState.visible)
 for (const [visible, root] of [[bookmarksOpen, bookmarkDialog], [healthOpen, healthDialog], [editOpen, editDialog], [statsOpen, statsDialog], [batchEditOpen, batchEditDialog]] as const) {
   let opener: HTMLElement | null = null
   watch(visible, async (open) => {
@@ -982,7 +1117,7 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
   <div class="library-shell relative z-10 h-full min-w-0">
     <div v-if="sidebarOpen" class="sidebar-scrim" @click="sidebarOpen = false" />
     <aside ref="sidebarRoot" class="library-sidebar" :class="{ 'is-open': sidebarOpen }" :role="!wideSidebar && sidebarOpen ? 'dialog' : undefined" :aria-modal="!wideSidebar && sidebarOpen || undefined" aria-label="书库导航" :aria-hidden="(!wideSidebar && !sidebarOpen) || libraryModalOpen || undefined" :inert="(!wideSidebar && !sidebarOpen) || libraryModalOpen || undefined" @keydown="sidebarOpen && sidebarFocus.trap($event)" @keydown.esc.stop.prevent="sidebarOpen = false">
-      <LibrarySidebar :comics="lib.comics" :shelf="lib.shelfFilter" :tags="lib.allTags" :active-tag="lib.activeTag" :active-jobs="translationJobs.activeCount" :drawer-open="sidebarOpen" @shelf="lib.shelfFilter = $event; sidebarOpen = false" @tag="lib.activeTag = $event; sidebarOpen = false" @bookmarks="openSidebarDialog('bookmarks')" @jobs="openSidebarDialog('jobs')" @close="sidebarOpen = false" />
+      <LibrarySidebar :comics="lib.comics" :shelf="lib.shelfFilter" :tags="lib.allTags" :active-tag="lib.activeTag" :active-jobs="translationJobs.activeCount" :drawer-open="sidebarOpen" :translated-ids="lib.translatedIds" @shelf="lib.shelfFilter = $event; sidebarOpen = false" @tag="lib.activeTag = $event; sidebarOpen = false" @bookmarks="openSidebarDialog('bookmarks')" @jobs="openSidebarDialog('jobs')" @close="sidebarOpen = false" />
     </aside>
     <div class="library-stage" :inert="sidebarOpen || libraryModalOpen || undefined">
     <header class="library-toolbar">
@@ -1022,6 +1157,12 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
           <button v-if="selected.size" type="button" class="comic-btn comic-btn--ghost" @click="selected.clear()">取消全选</button>
           <button type="button" class="comic-btn comic-btn--ghost" :disabled="!selected.size" @click="batchEditOpen = true">
             <Icon name="tag" :size="15" /> 批量编辑
+          </button>
+          <button type="button" class="comic-btn comic-btn--ghost" :disabled="!selected.size" @click="organizeOpen = true">
+            <Icon name="edit" :size="15" /> 整理 / 重命名
+          </button>
+          <button type="button" class="comic-btn comic-btn--ghost" :disabled="!selected.size" @click="enqueueSelectedTranslation">
+            <Icon name="languages" :size="15" /> 批量翻译
           </button>
           <button type="button" class="comic-btn comic-btn--danger" :disabled="!selected.size" @click="deleteSelected">
             <Icon name="trash-2" :size="15" /> 删除选中
@@ -1069,13 +1210,36 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
           </div>
         </div>
 
-        <div v-if="importing" class="library-empty mx-auto my-14 grid place-items-center py-16 text-center" role="status" aria-live="polite">
+        <div v-if="importing && !lib.comics.length" class="library-empty mx-auto my-14 grid place-items-center py-16 text-center" role="status" aria-live="polite">
           <div class="mb-4 h-10 w-10 animate-spin rounded-full border-2 border-[color:var(--line)] border-t-[color:var(--accent)]" />
-          <p class="font-semibold text-[color:var(--text)]">正在整理书目</p>
-          <p class="mt-1 text-sm text-[color:var(--text-dim)]">封面与页数准备好后会自动打开</p>
+          <p class="font-semibold text-[color:var(--text)]">{{ lib.importProgress.active ? lib.importProgress.phase : '正在扫描目录' }}</p>
+          <p class="mt-1 text-sm tabular-nums text-[color:var(--text-dim)]">
+            {{ lib.importProgress.active && lib.importProgress.total ? `${lib.importProgress.done} / ${lib.importProgress.total} 本（封面将在后台按需生成）` : '正在快速索引文件结构与页数…' }}
+          </p>
         </div>
 
         <template v-else-if="lib.comics.length">
+          <div
+            v-if="importing || lib.importProgress.active || coverQueueState.scraping || coverQueueState.pending > 0"
+            class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[color:var(--line)] bg-[color:var(--surface-2)] px-4 py-2.5 text-xs"
+            role="status"
+            aria-live="polite"
+          >
+            <div class="flex min-w-0 items-center gap-2.5">
+              <span class="inline-block h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-[color:var(--line)] border-t-[color:var(--accent)]" />
+              <span v-if="lib.importProgress.active" class="truncate text-[color:var(--text)] tabular-nums">
+                {{ lib.importProgress.phase }}：{{ lib.importProgress.done }} / {{ lib.importProgress.total }} 本
+              </span>
+              <span v-else-if="importing" class="truncate text-[color:var(--text)]">正在扫描目录并建立索引…</span>
+              <span v-else-if="coverQueueState.scraping" class="truncate text-[color:var(--text)] tabular-nums">
+                后台刮削合集封面（{{ coverQueueState.scrapeDone }} / {{ coverQueueState.scrapeTotal }}，已匹配 {{ coverQueueState.scrapeMatched }}）：{{ coverQueueState.currentSeries }}
+              </span>
+              <span v-else class="truncate text-[color:var(--text-dim)] tabular-nums">
+                后台按需补齐封面中，剩余 {{ coverQueueState.pending }} 项（不影响阅读与浏览）
+              </span>
+            </div>
+            <button v-if="coverQueueState.scraping" type="button" class="comic-btn comic-btn--ghost !min-h-7 !py-0.5 !px-2 text-xs" @click="cancelBackgroundScraping">停止刮削</button>
+          </div>
           <section v-if="recent.length && !hasFilters && !selecting" class="recent-section" aria-labelledby="recent-heading">
             <div class="library-section-heading">
               <div>
@@ -1083,20 +1247,23 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
               </div>
             </div>
             <div class="recent-books">
-              <ComicCard v-for="(c, index) in recent" :key="c.id" :comic="c" :index="index + 1" compact @open="emit('open', $event)" @edit="openEdit" @reset="confirmReset" @favorite="lib.toggleFavorite" @rescan="rescanComic" @relink="relinkComic" @delete-source="deleteSource" @remove="confirmRemove" />
+              <ComicCard v-for="(c, index) in recent" :key="c.id" :comic="c" :index="index + 1" compact @open="emit('open', $event)" @edit="openEdit" @reset="confirmReset" @favorite="lib.toggleFavorite" @rescan="rescanComic" @relink="relinkComic" @reveal-source="revealComicSource" @delete-source="deleteSource" @remove="confirmRemove" />
             </div>
           </section>
 
           <section aria-labelledby="library-heading">
             <div class="library-section-heading catalog-heading">
               <div class="catalog-title"><h2 id="library-heading" class="section-title">{{ hasFilters ? '筛选结果' : '书架' }}</h2><span class="library-section-note">{{ lib.filtered.length }} 本</span></div>
-              <div class="library-sort"><span>排序</span><UiSelect v-model="lib.sortMode" :options="sortOptions" size="sm" variant="ghost" aria-label="书库排序" trigger-class="!min-w-[96px]" /></div>
+              <div class="flex items-center gap-2">
+                <UiSelect v-model="gridDensity" :options="densityOptions" size="sm" variant="ghost" aria-label="视图密度" trigger-class="!min-w-[88px]" />
+                <div class="library-sort"><span>排序</span><UiSelect v-model="lib.sortMode" :options="sortOptions" size="sm" variant="ghost" aria-label="书库排序" trigger-class="!min-w-[96px]" /></div>
+              </div>
             </div>
             <div v-if="hasFilters" class="library-filter-summary" aria-label="当前筛选">
               <span v-if="lib.query">搜索：{{ lib.query }}</span><button v-if="lib.activeTag" class="chip chip--active" @click="lib.activeTag = null">{{ tagLabel(lib.activeTag) }}<Icon name="x" :size="13" /></button><span v-if="lib.shelfFilter !== 'all'">{{ shelfTitle }}</span><button class="comic-btn comic-btn--ghost" @click="clearFilters">清除筛选</button>
             </div>
 
-            <div v-if="selecting && lib.filtered.length" class="library-grid">
+            <div v-if="selecting && lib.filtered.length" class="library-grid" :class="{ 'is-list': gridDensity === 'list' }" :style="gridStyle">
               <ComicCard
                 v-for="(c, index) in pagedSelection"
                 :key="c.id"
@@ -1108,17 +1275,17 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
               />
             </div>
 
-            <div v-else-if="lib.filtered.length" class="library-grid">
+            <div v-else-if="lib.filtered.length" class="library-grid" :class="{ 'is-list': gridDensity === 'list' }" :style="gridStyle">
               <template v-for="(g, groupIndex) in pagedSeriesGroups" :key="g.series">
-                <ComicCard v-if="g.count === 1" :comic="g.comics[0]" :index="(catalogPage - 1) * PAGE_SIZE + groupIndex + 1" @open="emit('open', $event)" @edit="openEdit" @reset="confirmReset" @favorite="lib.toggleFavorite" @rescan="rescanComic" @relink="relinkComic" @delete-source="deleteSource" @remove="confirmRemove" />
+                <ComicCard v-if="g.count === 1" :comic="g.comics[0]" :is-series-rep="true" :series-comics="g.comics" :index="(catalogPage - 1) * PAGE_SIZE + groupIndex + 1" @open="emit('open', $event)" @edit="openEdit" @reset="confirmReset" @favorite="lib.toggleFavorite" @rescan="rescanComic" @relink="relinkComic" @reveal-source="revealComicSource" @delete-source="deleteSource" @remove="confirmRemove" />
                 <template v-else>
-                  <SeriesCard :series="g.series" :comic="g.comics[0]" :count="g.count" :expanded="expanded.has(g.series)" :panel-id="seriesPanelId(g.series)" :has-native-source="g.comics.some(c => c.source.type === 'native-dir' || c.source.type === 'native-file')" :native-count="g.comics.filter(c => c.source.type === 'native-dir' || c.source.type === 'native-file').length" @toggle="toggleExpand(g.series)" @detail="openSeriesDetail(g.series)" @remove-series="confirmRemoveSeries(g.series, g.comics)" @delete-series-source="deleteSeriesSources(g.series, g.comics)" />
+                  <SeriesCard :series="g.series" :comic="g.comics[0]" :comics="g.comics" :count="g.count" :progress-pct="seriesProgressPct(g.comics)" :expanded="expanded.has(g.series)" :panel-id="seriesPanelId(g.series)" :has-native-source="g.comics.some(c => c.source.type === 'native-dir' || c.source.type === 'native-file')" :native-count="g.comics.filter(c => c.source.type === 'native-dir' || c.source.type === 'native-file').length" @toggle="toggleExpand(g.series)" @detail="openSeriesDetail(g.series)" @remove-series="confirmRemoveSeries(g.series, g.comics)" @delete-series-source="deleteSeriesSources(g.series, g.comics)" />
                   <Transition name="series-unfold"><div v-if="expanded.has(g.series)" :id="seriesPanelId(g.series)" class="series-unfold">
                   <div class="series-detail">
                     <div class="series-detail__inner">
                     <div class="series-detail-heading"><h3>{{ g.series }}<span>{{ g.count }} 话</span></h3><div class="flex flex-wrap items-center gap-2"><button type="button" class="comic-btn comic-btn--ghost" @click="openSeriesDetail(g.series)"><Icon name="globe" :size="14" />系列详情与刮削</button><button type="button" class="comic-btn comic-btn--ghost text-[color:var(--danger)]" :aria-label="`移出 ${g.series} 合集`" @click="confirmRemoveSeries(g.series, g.comics)"><Icon name="trash-2" :size="14" />移出合集</button><button type="button" class="comic-btn comic-btn--ghost" :aria-label="`收起 ${g.series}`" @click="collapseSeries(g.series)">收起<Icon name="chevron-up" :size="15" /></button></div></div>
                     <div class="library-grid series-grid">
-                    <ComicCard v-for="(c, issueIndex) in visibleSeriesComics(g.series, g.comics)" :key="c.id" :comic="c" :index="((seriesPages[g.series] || 1) - 1) * PAGE_SIZE + issueIndex + 1" @open="emit('open', $event)" @edit="openEdit" @reset="confirmReset" @favorite="lib.toggleFavorite" @rescan="rescanComic" @relink="relinkComic" @delete-source="deleteSource" @remove="confirmRemove" />
+                    <ComicCard v-for="(c, issueIndex) in visibleSeriesComics(g.series, g.comics)" :key="c.id" :comic="c" :series-comics="g.comics" :index="((seriesPages[g.series] || 1) - 1) * PAGE_SIZE + issueIndex + 1" @open="emit('open', $event)" @edit="openEdit" @reset="confirmReset" @favorite="lib.toggleFavorite" @rescan="rescanComic" @relink="relinkComic" @reveal-source="revealComicSource" @delete-source="deleteSource" @remove="confirmRemove" />
                     <nav v-if="g.count > PAGE_SIZE" class="col-span-full flex items-center justify-center gap-3 py-3" :aria-label="`${g.series} 分页`">
                       <button class="comic-btn comic-btn--ghost" :disabled="(seriesPages[g.series] || 1) <= 1" @click="setSeriesPage(g.series, (seriesPages[g.series] || 1) - 1, g.count)">上一页</button>
                       <span class="text-xs text-[color:var(--text-dim)]">{{ seriesPages[g.series] || 1 }} / {{ Math.ceil(g.count / PAGE_SIZE) }}</span>
@@ -1151,7 +1318,7 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
           <div class="library-empty max-w-lg">
             <div class="empty-library-icon"><Icon name="book-open" :size="44" :stroke-width="1.4" /></div>
                         <h2 class="mt-2 text-2xl font-bold tracking-tight text-[color:var(--text)]">把第一本漫画放上书架</h2>
-            <p class="mx-auto mt-3 max-w-md text-sm leading-6 text-[color:var(--text-dim)]">支持图片文件夹、PDF、CBZ/ZIP 与 CBR/RAR{{ nativeSupported ? '、CB7/7z' : '' }}。所有书目和阅读进度都保存在本机。</p>
+            <p class="mx-auto mt-3 max-w-md text-sm leading-6 text-[color:var(--text-dim)]">支持图片文件夹、PDF、CBZ/ZIP 与 CBR/RAR{{ nativeSupported ? '、CB7/7z、EPUB/MOBI' : '' }}。所有书目和阅读进度都保存在本机。</p>
             <div class="mt-6 flex items-center justify-center gap-3">
               <button type="button" class="comic-btn comic-btn--accent" @click="nativeSupported ? onNativeFiles() : fileInput?.click()"><Icon name="plus" :size="18" /> 选择文件导入</button>
               <button v-if="nativeSupported" type="button" class="comic-btn comic-btn--ghost" @click="onNativeDirectory"><Icon name="scan-line" :size="18" /> 导入文件夹</button>
@@ -1166,8 +1333,41 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
     <Transition name="view">
       <div v-if="healthOpen" class="library-dialog-scrim" @keydown="trapFocus($event, healthDialog)" @click.self="healthOpen = false" @keydown.esc.stop.prevent="healthOpen = false">
         <section ref="healthDialog" class="card flex max-h-[86vh] w-[min(92vw,720px)] flex-col p-5" role="dialog" aria-modal="true" aria-labelledby="health-title">
-          <div class="mb-4 flex items-center justify-between"><div><h2 id="health-title" class="text-xl font-bold text-[color:var(--text)]">来源健康中心</h2></div><button class="icon-button" aria-label="关闭来源健康中心" @click="healthOpen = false"><Icon name="x" :size="19" /></button></div>
+          <div class="mb-4 flex items-center justify-between"><div><h2 id="health-title" class="text-xl font-bold text-[color:var(--text)]">书库设置与来源体检</h2></div><button class="icon-button" aria-label="关闭来源健康中心" @click="healthOpen = false"><Icon name="x" :size="19" /></button></div>
           <div class="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
+            <section class="panel-section">
+              <div class="panel-row">
+                <div class="min-w-0">
+                  <p class="panel-row__label">合集归类方式</p>
+                  <p class="mt-1 text-xs text-[color:var(--text-dim)]">导入时默认优先按父文件夹自动合并同一漫画，平铺目录回退智能书名识别</p>
+                </div>
+                <div class="flex shrink-0 items-center gap-2">
+                  <UiSelect v-model="libPrefs.seriesGroupingMode" :options="groupingModeOptions" size="sm" aria-label="合集归类方式" trigger-class="!w-48" />
+                  <button type="button" class="comic-btn comic-btn--ghost !min-h-8 !py-1 text-xs" @click="regroupLibraryByParent">重归类</button>
+                </div>
+              </div>
+              <div class="panel-row">
+                <div class="min-w-0">
+                  <p class="panel-row__label">封面加载策略</p>
+                  <p class="mt-1 text-xs text-[color:var(--text-dim)]">极速模式让整套合集共享一张系列封面，大幅减少压缩包解压与内存占用</p>
+                </div>
+                <UiSelect v-model="libPrefs.coverStrategy" :options="coverStrategyOptions" size="sm" aria-label="封面加载策略" trigger-class="!w-52 shrink-0" />
+              </div>
+              <div class="panel-row">
+                <div class="min-w-0">
+                  <p class="panel-row__label">导入后自动刮削合集封面</p>
+                  <p class="mt-1 text-xs text-[color:var(--text-dim)]">按合集名去重限速查官方封面并共享缓存（未命中时自动回退本地首话封面）</p>
+                </div>
+                <div class="flex shrink-0 items-center gap-2">
+                  <UiSelect v-model="libPrefs.autoScrapeSource" :options="editMetaSourceOptions" size="sm" aria-label="自动刮削数据源" trigger-class="!w-28" />
+                  <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[color:var(--text)]">
+                    <input v-model="libPrefs.autoScrapeCovers" type="checkbox" class="rounded" />
+                    启用
+                  </label>
+                  <button type="button" class="comic-btn comic-btn--ghost !min-h-8 !py-1 text-xs" :disabled="coverQueueState.scraping" @click="scrapeMissingSeriesCovers">立即刮削</button>
+                </div>
+              </div>
+            </section>
             <section class="panel-section">
               <div class="panel-row"><div><p class="panel-row__label">阅读缓存</p><p class="mt-1 text-xs text-[color:var(--text-dim)]">{{ cacheStats.files }} 个文件 · {{ formatBytes(cacheStats.bytes) }} / {{ formatBytes(cacheStats.limitBytes) }}</p></div><button class="comic-btn comic-btn--ghost" @click="clearCache">清理缓存</button></div>
             </section>
@@ -1314,6 +1514,7 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
     </Transition>
 
     <SeriesDetailDialog v-model="seriesDetailOpen" :series="seriesDetailName" :comics="activeSeriesComics" @open="emit('open', $event)" @remove-series="confirmRemoveSeries(seriesDetailName, activeSeriesComics)" />
+    <OrganizeLibraryDialog v-model="organizeOpen" :comics="lib.comics" :selected-ids="selecting && selected.size ? selected : undefined" />
     <!-- 批量标签 / 系列 -->
     <Transition name="view">
       <div v-if="batchEditOpen" class="library-dialog-scrim" @keydown="trapFocus($event, batchEditDialog)" @click.self="batchEditOpen = false" @keydown.esc.stop.prevent="batchEditOpen = false">
@@ -1323,10 +1524,11 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
             <button type="button" class="icon-button" aria-label="关闭批量编辑" title="关闭" @click="batchEditOpen = false"><Icon name="x" :size="19" /></button>
           </div>
           <label class="block text-sm font-medium text-[color:var(--text)]">添加标签<input v-model="batchAddTags" class="mt-1.5 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--canvas)] px-3 py-2.5" placeholder="用逗号分隔，如：已读, 收藏" /></label>
+          <label class="block text-sm font-medium text-[color:var(--text)]">移除标签<input v-model="batchRemoveTags" class="mt-1.5 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--canvas)] px-3 py-2.5" placeholder="用逗号分隔需要移除的标签" /></label>
           <label class="block text-sm font-medium text-[color:var(--text)]">统一系列（留空不改动）<input v-model="batchSeries" class="mt-1.5 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--canvas)] px-3 py-2.5" placeholder="如：海贼王" /></label>
           <div class="flex justify-end gap-3 pt-2">
             <button type="button" class="comic-btn comic-btn--ghost" @click="batchEditOpen = false">取消</button>
-            <button type="submit" class="comic-btn comic-btn--accent" :disabled="!batchAddTags.trim() && !batchSeries.trim()">应用</button>
+            <button type="submit" class="comic-btn comic-btn--accent" :disabled="!batchAddTags.trim() && !batchRemoveTags.trim() && !batchSeries.trim()">应用</button>
           </div>
         </form>
       </div>

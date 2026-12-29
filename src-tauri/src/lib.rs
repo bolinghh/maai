@@ -20,14 +20,17 @@ mod typesetting_export;
 mod credentials;
 mod comic_info;
 mod epub;
+mod mobi;
 mod metadata;
 mod library_db;
 mod batch_import;
+mod organize;
 
 const CACHE_LIMIT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const MEMORY_PAGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PAGE_BYTES: u64 = 128 * 1024 * 1024;
-const SESSION_TTL_MS: u128 = 30 * 60 * 1000;
+const SESSION_TTL_MS: u128 = 10 * 60 * 1000;
+const MAX_ACTIVE_SESSIONS: usize = 4;
 
 #[derive(Default)]
 struct MemoryPageCache {
@@ -126,6 +129,7 @@ enum PageSource {
     Zip { entry_index: usize, name: String },
     Rar { name: PathBuf },
     SevenZ { name: String },
+    Mobi { offset: u64, length: u64, name: String },
 }
 
 #[derive(Clone, Serialize)]
@@ -196,6 +200,17 @@ fn now_millis() -> u128 {
 fn prune_sessions(sessions: &mut HashMap<String, ReaderSession>) {
     let now = now_millis();
     sessions.retain(|_, session| now.saturating_sub(session.last_access) <= SESSION_TTL_MS);
+    while sessions.len() > MAX_ACTIVE_SESSIONS {
+        let oldest_key = sessions
+            .iter()
+            .min_by_key(|(_, s)| s.last_access)
+            .map(|(k, _)| k.clone());
+        if let Some(key) = oldest_key {
+            sessions.remove(&key);
+        } else {
+            break;
+        }
+    }
 }
 
 fn active_session(state: &NativeState, token: &str) -> Result<ReaderSession, String> {
@@ -549,6 +564,13 @@ fn open_reader_source(
     } else if matches!(extension.as_str(), "cb7" | "7z") {
         listed = list_7z(&source_path, pw_ref)?;
         SessionKind::Archive
+    } else if matches!(extension.as_str(), "mobi" | "azw3") {
+        let (entries, _) = mobi::list_mobi_images(&source_path)?;
+        listed = entries
+            .into_iter()
+            .map(|e| (e.name.clone(), e.length, PageSource::Mobi { offset: e.offset, length: e.length, name: e.name }))
+            .collect();
+        SessionKind::Archive
     } else {
         return Err("unsupported native reader source".to_string());
     };
@@ -584,6 +606,7 @@ fn open_reader_source(
                 last_access: now_millis(),
             },
         );
+    prune_sessions(&mut sessions);
     drop(sessions);
     let document_url = matches!(kind, SessionKind::Pdf)
         .then(|| format!("http://manga-resource.localhost/{token}/document"));
@@ -712,6 +735,7 @@ fn read_page(session: &ReaderSession, page: usize) -> Result<Vec<u8>, String> {
                 .map_err(|error| error.to_string())?;
             found.ok_or_else(|| "7z page entry was not found".to_string())?
         }
+        PageSource::Mobi { offset, length, .. } => mobi::read_mobi_slice(&session.path, *offset, *length)?,
     };
     if bytes.len() as u64 > MAX_PAGE_BYTES {
         return Err("page exceeds the 128 MB safety limit".to_string());
@@ -720,6 +744,7 @@ fn read_page(session: &ReaderSession, page: usize) -> Result<Vec<u8>, String> {
 }
 
 fn read_rar_through(state: &NativeState, session: &ReaderSession, target: usize) -> Result<Vec<u8>, String> {
+    const SOLID_PREFETCH_WINDOW: usize = 16;
     let page_indices: HashMap<_, _> = session.pages.iter().enumerate().filter_map(|(index, source)| match source { PageSource::Rar { name } => Some((name, index)), _ => None }).collect();
     let target_name = match session.pages.get(target) {
         Some(PageSource::Rar { name }) => name.clone(),
@@ -730,9 +755,11 @@ fn read_rar_through(state: &NativeState, session: &ReaderSession, target: usize)
         None => unrar::Archive::new(&session.path).open_for_processing(),
     }
     .map_err(|error| error.to_string())?;
+    let mut target_data: Option<Vec<u8>> = None;
+    let mut prefetched_after = 0usize;
     loop {
         let Some(header) = archive.read_header().map_err(|error| error.to_string())? else {
-            return Err("RAR page entry was not found".to_string());
+            break;
         };
         let entry_name = header.entry().filename.clone();
         let page_index = page_indices.get(&entry_name).copied();
@@ -751,17 +778,27 @@ fn read_rar_through(state: &NativeState, session: &ReaderSession, target: usize)
             }
             let _ = atomic_write_file(&path, &data);
             if entry_name == target_name {
-                maybe_enforce_cache_limit(state);
-                return Ok(data);
+                target_data = Some(data);
+            } else if target_data.is_some() {
+                prefetched_after += 1;
+                if prefetched_after >= SOLID_PREFETCH_WINDOW {
+                    break;
+                }
             }
             archive = next;
         } else {
             archive = header.skip().map_err(|error| error.to_string())?;
         }
     }
+    if let Some(data) = target_data {
+        maybe_enforce_cache_limit(state);
+        return Ok(data);
+    }
+    Err("RAR page entry was not found".to_string())
 }
 
 fn read_7z_through(state: &NativeState, session: &ReaderSession, target: usize) -> Result<Vec<u8>, String> {
+    const SOLID_PREFETCH_WINDOW: usize = 16;
     let page_indices: HashMap<String, usize> = session
         .pages
         .iter()
@@ -783,6 +820,7 @@ fn read_7z_through(state: &NativeState, session: &ReaderSession, target: usize) 
     let mut reader = sevenz_rust::SevenZReader::open(&session.path, pw)
         .map_err(|error| error.to_string())?;
     let mut found: Option<Vec<u8>> = None;
+    let mut prefetched_after = 0usize;
     reader
         .for_each_entries(|entry, r| {
             if entry.is_directory() {
@@ -809,7 +847,13 @@ fn read_7z_through(state: &NativeState, session: &ReaderSession, target: usize) 
             let _ = atomic_write_file(&path, &data);
             if entry_name == target_name {
                 found = Some(data);
-                return Ok(false);
+                return Ok(true);
+            }
+            if found.is_some() {
+                prefetched_after += 1;
+                if prefetched_after >= SOLID_PREFETCH_WINDOW {
+                    return Ok(false);
+                }
             }
             Ok(true)
         })
@@ -943,11 +987,28 @@ fn enforce_cache_limit(root: &Path) {
     }
 }
 fn maybe_enforce_cache_limit(state: &NativeState) {
-    if let Ok(mut last) = state.inner.last_cache_sweep.try_lock() {
-        if last.elapsed() >= Duration::from_secs(10) {
-            enforce_cache_limit(&state.inner.cache_root);
+    use std::sync::atomic::AtomicBool;
+    static SWEEP_RUNNING: AtomicBool = AtomicBool::new(false);
+    let should_sweep = if let Ok(mut last) = state.inner.last_cache_sweep.try_lock() {
+        if last.elapsed() >= Duration::from_secs(10)
+            && SWEEP_RUNNING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
             *last = Instant::now();
+            true
+        } else {
+            false
         }
+    } else {
+        false
+    };
+    if should_sweep {
+        let cache_root = state.inner.cache_root.clone();
+        std::thread::spawn(move || {
+            enforce_cache_limit(&cache_root);
+            SWEEP_RUNNING.store(false, Ordering::Release);
+        });
     }
 }
 
@@ -1001,19 +1062,45 @@ fn watch_library_root(
     if !root.is_dir() {
         return Err("watch root is not a directory".to_string());
     }
+    if let Ok(watchers) = state.inner.watchers.lock() {
+        if watchers.contains_key(&path) {
+            return Ok(());
+        }
+    }
     let event_root = path.clone();
     let app_handle = app.clone();
+    let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+    let pending_paths = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-        if let Ok(event) = result {
+        let Ok(event) = result else { return };
+        if event.paths.is_empty() {
+            return;
+        }
+        let Ok(mut pending) = pending_paths.lock() else { return };
+        for p in event.paths {
+            if pending.len() < 256 {
+                pending.push(p.to_string_lossy().to_string());
+            }
+        }
+        let should_emit = last_emit
+            .lock()
+            .map(|mut ts| {
+                if ts.elapsed() >= Duration::from_millis(400) {
+                    *ts = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if should_emit {
+            let batch: Vec<String> = std::mem::take(&mut *pending);
+            drop(pending);
             let _ = app_handle.emit(
                 "library-source-change",
                 LibrarySourceChange {
                     root: event_root.clone(),
-                    paths: event
-                        .paths
-                        .into_iter()
-                        .map(|value| value.to_string_lossy().to_string())
-                        .collect(),
+                    paths: batch,
                 },
             );
         }
@@ -1164,6 +1251,7 @@ fn classify_protocol_request(state: &NativeState, uri_path: &str) -> ProtocolDis
                     Some(PageSource::Zip { name, .. }) => name.clone(),
                     Some(PageSource::Rar { name }) => name.to_string_lossy().to_string(),
                     Some(PageSource::SevenZ { name }) => name.clone(),
+                    Some(PageSource::Mobi { name, .. }) => name.clone(),
                     None => String::new(),
                 };
                 if let Ok(resp) = build_binary_response(hit.as_ref().to_vec(), &mime_for(&name)) {
@@ -1238,6 +1326,7 @@ fn protocol_response(state: &NativeState, request: tauri::http::Request<Vec<u8>>
                 Some(PageSource::Zip { name, .. }) => name.clone(),
                 Some(PageSource::Rar { name }) => name.to_string_lossy().to_string(),
                 Some(PageSource::SevenZ { name }) => name.clone(),
+                Some(PageSource::Mobi { name, .. }) => name.clone(),
                 None => return Err("page index is out of range".to_string()),
             };
             let shared = read_cached_page(state, &session, page)?;
@@ -1278,8 +1367,29 @@ fn is_archive_name(name: &str) -> bool {
             .unwrap_or_default()
             .to_ascii_lowercase()
             .as_str(),
-        "cbz" | "cbr" | "cb7" | "zip" | "rar" | "7z" | "epub"
+        "cbz" | "cbr" | "cb7" | "zip" | "rar" | "7z" | "epub" | "mobi" | "azw3"
     )
+}
+
+fn is_executable_or_software_file(name: &str) -> bool {
+    matches!(
+        Path::new(name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "exe" | "dll" | "msi" | "sys" | "so" | "dylib" | "com"
+    )
+}
+
+fn should_skip_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with('.')
+        || matches!(
+            lower.as_str(),
+            "__macosx" | "$recycle.bin" | "system volume information" | "node_modules"
+        )
 }
 
 fn scan_directory_impl(root_path: &str) -> Result<Vec<NativeBookCandidate>, String> {
@@ -1292,19 +1402,31 @@ fn scan_directory_impl(root_path: &str) -> Result<Vec<NativeBookCandidate>, Stri
     let mut candidates: Vec<NativeBookCandidate> = Vec::new();
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let mut dir_images: Vec<(String, u64, u128)> = Vec::new();
+        let mut dir_subdirs: Vec<PathBuf> = Vec::new();
+        let mut has_software_binaries = false;
+        let mut non_image_files = 0usize;
+
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(ft) = entry.file_type() else { continue };
+            let Some(name) = path.file_name().and_then(|v| v.to_str()) else { continue };
             if ft.is_dir() {
-                stack.push(path);
+                if !should_skip_dir_name(name) {
+                    dir_subdirs.push(path);
+                }
                 continue;
             }
             if !ft.is_file() {
                 continue;
             }
-            let Some(name) = path.file_name().and_then(|v| v.to_str()) else { continue };
             let lower = name.to_ascii_lowercase();
             let is_pdf = lower.ends_with(".pdf");
+            if is_executable_or_software_file(&lower) {
+                has_software_binaries = true;
+                non_image_files += 1;
+                continue;
+            }
             if is_image_name(&lower) {
                 let meta = entry.metadata().ok();
                 let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -1313,10 +1435,7 @@ fn scan_directory_impl(root_path: &str) -> Result<Vec<NativeBookCandidate>, Stri
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_millis())
                     .unwrap_or(0);
-                image_groups
-                    .entry(dir.clone())
-                    .or_default()
-                    .push((path.to_string_lossy().to_string(), size, mtime));
+                dir_images.push((path.to_string_lossy().to_string(), size, mtime));
             } else if is_pdf || is_archive_name(&lower) {
                 let meta = entry.metadata().ok();
                 let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -1340,9 +1459,50 @@ fn scan_directory_impl(root_path: &str) -> Result<Vec<NativeBookCandidate>, Stri
                     size,
                     modified: mtime,
                 });
+            } else {
+                non_image_files += 1;
             }
         }
+
+        // Skip software installation folders (e.g. reader apps containing .exe/.dll and icon .bmp/.jpg).
+        if has_software_binaries && dir_images.len() < 15 {
+            continue;
+        }
+        // Only descend into subdirectories when not inside a software installation folder.
+        for sub in dir_subdirs {
+            stack.push(sub);
+        }
+        if !dir_images.is_empty() && !(has_software_binaries && non_image_files > dir_images.len()) {
+            image_groups.insert(dir, dir_images);
+        }
     }
+
+    // Deduplicate: when an extracted image folder and a same-stem archive coexist in the same parent
+    // folder (e.g. `Vol_01/` + `Vol_01.zip`), prefer the extracted image folder to avoid duplicate books.
+    let extracted_folder_keys: std::collections::HashSet<(String, String)> = image_groups
+        .keys()
+        .filter_map(|dir| {
+            let parent = dir.parent()?.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            let name = dir.file_name()?.to_string_lossy().to_ascii_lowercase();
+            Some((parent, name))
+        })
+        .collect();
+    if !extracted_folder_keys.is_empty() {
+        candidates.retain(|cand| {
+            if cand.kind != "archive" {
+                return true;
+            }
+            let p = Path::new(&cand.source_path);
+            let Some(parent) = p.parent().map(|d| d.to_string_lossy().replace('\\', "/").to_ascii_lowercase()) else {
+                return true;
+            };
+            let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()) else {
+                return true;
+            };
+            !extracted_folder_keys.contains(&(parent, stem))
+        });
+    }
+
     for (parent, mut items) in image_groups {
         items.sort_by(|a, b| natord::compare(&a.0, &b.0));
         let size: u64 = items.iter().map(|i| i.1).sum();
@@ -1436,6 +1596,7 @@ pub fn run() {
             comic_info::write_comic_info,
             metadata::search_manga_metadata,
             metadata::fetch_metadata_cover,
+            metadata::save_metadata_cover_for_comics,
             library_db::library_load_snapshot,
             library_db::library_mark_migrated,
             library_db::library_upsert_comics,
@@ -1443,6 +1604,7 @@ pub fn run() {
             library_db::library_clear_all,
             library_db::library_get_page_paths,
             library_db::library_get_cover_data_url,
+            library_db::library_remap_manifest_prefix,
             library_db::library_put_bookmark,
             library_db::library_put_bookmarks_bulk,
             library_db::library_delete_bookmark,
@@ -1450,10 +1612,53 @@ pub fn run() {
             library_db::library_put_sessions_bulk,
             library_db::library_get_sessions,
             batch_import::prepare_native_imports,
+            batch_import::prepare_native_imports_fast,
+            batch_import::extract_book_cover,
+            organize::execute_library_organize,
+            organize::undo_library_organize,
+            reveal_in_explorer,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Maai application")
         .run(|_app, event| { if matches!(event, tauri::RunEvent::Exit) { ocr::stop_owned_ocr(); typesetting_export::cleanup(); } });
+}
+
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.is_absolute() || !target.exists() {
+        return Err("文件或目录不存在，无法在资源管理器中定位。".into());
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if target.is_file() {
+            cmd.arg(format!("/select,{}", target.to_string_lossy()));
+        } else {
+            cmd.arg(&target);
+        }
+        cmd.spawn().map_err(|e| format!("无法打开资源管理器：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if target.is_file() {
+            cmd.arg("-R");
+        }
+        cmd.arg(&target);
+        cmd.spawn().map_err(|e| format!("无法打开访达：{e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if target.is_file() { target.parent().unwrap_or(&target) } else { &target };
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("无法打开文件管理器：{e}"))?;
+        return Ok(());
+    }
 }
 
 #[tauri::command]
@@ -1462,7 +1667,7 @@ fn startup_files() -> Vec<String> {
         .skip(1)
         .filter(|arg| {
             let lower = arg.to_lowercase();
-            [".pdf", ".cbz", ".zip", ".cbr", ".rar", ".cb7", ".7z", ".epub"]
+            [".pdf", ".cbz", ".zip", ".cbr", ".rar", ".cb7", ".7z", ".epub", ".mobi", ".azw3"]
                 .iter()
                 .any(|extension| lower.ends_with(extension))
         })

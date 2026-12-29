@@ -29,6 +29,8 @@ export interface Comic {
   title: string
   format: ComicFormat
   cover?: string // dataURL
+  /** Optional shared cover file ID (e.g. series cover `sc_<hash>`). Defaults to `comic.id`. */
+  coverId?: string
   /** Revision stamp for disk-backed cover served via manga-resource://cover/<id> on desktop. */
   coverRev?: number
   addedAt: number

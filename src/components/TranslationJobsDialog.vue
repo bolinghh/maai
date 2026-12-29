@@ -20,8 +20,8 @@ const labels: Record<string, string> = { queued: '等待中', running: '翻译�
 const badgeClass: Record<string, string> = {
   queued: 'bg-[color:var(--surface-3)] text-[color:var(--text-dim)]',
   running: 'bg-[color:var(--chip-active-bg)] text-[color:var(--chip-active-text)]',
-  paused: 'bg-[color:var(--surface-3)] text-[color:var(--text)]',
-  complete: 'bg-[color:var(--chip-active-bg)] text-[color:var(--chip-active-text)]',
+  paused: 'bg-[color:var(--warning-soft)] text-[color:var(--warning)]',
+  complete: 'bg-[color:var(--success-soft)] text-[color:var(--success)]',
   failed: 'bg-[color:var(--danger-soft)] text-[color:var(--danger)]',
   cancelled: 'bg-[color:var(--surface-3)] text-[color:var(--text-dim)]',
 }

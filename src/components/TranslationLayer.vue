@@ -157,7 +157,7 @@ function activate(event: MouseEvent, block: typeof blocks.value[number]) {
 </script>
 
 <template>
-  <div v-if="state?.enabled" ref="surface" class="translation-layer" :class="{ 'is-selecting': state.selecting, 'is-peeking': state.peekingOriginal, 'is-editing-typeset': hasEditableBoxes }" :data-translation-page="pageIndex"
+  <div v-if="state?.enabled" ref="surface" class="translation-layer" :class="{ 'is-selecting': state.selecting, 'is-peeking': state.peekingOriginal, 'is-editing-typeset': hasEditableBoxes, 'is-typeset-mode': state.displayMode === 'typeset', 'is-hover-mode': state.displayMode === 'hover' }" :data-translation-page="pageIndex"
     @pointerdown.stop="down" @pointermove.stop="move" @pointerup.stop="up" @pointercancel.stop="reset" @lostpointercapture="reset" @touchstart.stop @touchmove.stop @touchend.stop @click.stop>
     <TypesettingLayer v-if="state.displayMode === 'typeset'" :blocks="blocks" :edits="effectivePageEdits" :target-language="state.targetLanguage" :default-font-family="state.defaultFontFamily" :width="dimensions.width" :height="dimensions.height" />
     <template v-for="(block, index) in blocks" :key="block.id">
@@ -221,6 +221,7 @@ function activate(event: MouseEvent, block: typeof blocks.value[number]) {
         :aria-label="`对白 ${index + 1}：${block.translation}`"
         :title="`查看对白 ${index + 1} 的译文`"
         @click="activate($event, block)"
+        @mouseenter="state.displayMode === 'hover' && activate($event, block)"
       >
         <span class="translation-region-number" :style="{ transform: `rotate(${-rotation}deg)` }">{{ index + 1 }}</span>
       </button>

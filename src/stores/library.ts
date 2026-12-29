@@ -2,7 +2,7 @@ import { ref, computed, watch } from 'vue'
 import { defineStore } from 'pinia'
 import type { Bookmark, Comic, ComicFormat, ComicSource, ImportResult, ReadingSession } from '../types'
 import { byName, classify, emptyResult, isImage, makeContentSignature, makeSourceId, makeSourceKey, mimeForImage, naturalCompare, SINGLE_RE, sourceWasChanged } from '../utils/library'
-import { isNativeDirectory, mapWithConcurrency, nativeAvailable, nativeFileInfo, pickNativeDirectory, pickNativeFiles, readNativeAsFile, scanNativeDirectory, type NativeBookCandidate } from '../services/nativeFiles'
+import { isNativeDirectory, nativeAvailable, nativeFileInfo, pickNativeDirectory, pickNativeFiles, readNativeAsFile, scanNativeDirectory, type NativeBookCandidate } from '../services/nativeFiles'
 import { remove as removeNativeFile } from '@tauri-apps/plugin-fs'
 import { clearNativeReaderCache, closeNativeReaderFiles, openNativeReaderSource, openNativeSourceWithPassword, readNativeComicInfo, writeNativeComicInfo } from '../services/nativeReader'
 import {
@@ -15,14 +15,18 @@ import {
   loadNativeLibrarySnapshot,
   markNativeLibraryMigrated,
   nativeCoverUrl,
-  prepareNativeImports,
+  prepareNativeImportsFast,
   putNativeBookmark,
   putNativeBookmarksBulk,
   putNativeReadingSession,
   putNativeReadingSessionsBulk,
+  remapNativeManifestPrefix,
   upsertNativeComics,
   useSqliteLibrary,
 } from '../services/nativeLibraryDb'
+import { extractAuthorFromName, extractChapterNumber, inferSeriesFromPath, smartSeriesOf } from '../utils/seriesNaming'
+import { useLibraryPrefs } from './libraryPrefs'
+import { requestLazyCover, scrapeSeriesCoversInBackground } from '../services/coverQueue'
 import { clearAllTranslations, clearBookTranslations, clearBooksTranslations } from '../services/translationCache'
 import { blobToDataUrl, clearBrowserPages, db, deleteBrowserPages, deleteBrowserPagesBulk, restorableIds, safePut, safePutBulk, sessionClear, sessionDelete, sessionGet, toPersistable } from '../services/libraryPersistence'
 import { makeCover } from '../services/libraryCovers'
@@ -39,17 +43,15 @@ export function tagLabel(t: string): string {
   return TAG_LABELS[t] ?? t
 }
 
-// Series grouping: strip a trailing chapter/volume marker so "蓝锁 第001话" and
-// "蓝锁 第002话" collapse under the same series "蓝锁".
-const SERIES_RE = /[\s\-_#·]*(?:第\s*|No\.?\s*|no\.?\s*)?\d+[\s]*[话卷期集回章节册]?$/i
+const naturalCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+
+// Series grouping: strip noise tags and chapter/volume markers.
 export function seriesOf(title: string): string {
-  const s = title.replace(SERIES_RE, '').trim()
-  return s || title
+  return smartSeriesOf(title)
 }
-// Extract the trailing chapter number for in-series ordering.
+// Extract the chapter number for in-series ordering without being fooled by trailing years like "(2024)".
 export function chapterNum(title: string): number {
-  const nums = title.match(/\d+/g)
-  return nums ? parseInt(nums[nums.length - 1], 10) : 0
+  return extractChapterNumber(title)
 }
 
 const SESSION_HISTORY_MAX = 30
@@ -59,17 +61,25 @@ export const useLibrary = defineStore('library', () => {
   const bookmarks = ref<Bookmark[]>([])
   const query = ref('')
   const activeTag = ref<string | null>(null)
-  const shelfFilter = ref<'all' | 'unread' | 'reading' | 'completed' | 'favorite' | 'source-issues'>('all')
+  const translatedIds = ref<Set<string>>(new Set())
+  const shelfFilter = ref<'all' | 'unread' | 'reading' | 'completed' | 'favorite' | 'translated' | 'source-issues'>('all')
   const sortMode = ref<'recent' | 'imported' | 'title' | 'progress' | 'series'>('recent')
   // 排序/筛选持久化: 刷新后保留用户的视图选择(query/activeTag 属临时搜索, 不持久化)
   const VIEW_PREF_KEY = 'mangareader.viewPrefs'
   try {
     const saved = JSON.parse(localStorage.getItem(VIEW_PREF_KEY) || '{}') as { shelfFilter?: typeof shelfFilter.value; sortMode?: typeof sortMode.value }
-    if (saved.shelfFilter && ['all', 'unread', 'reading', 'completed', 'favorite', 'source-issues'].includes(saved.shelfFilter)) shelfFilter.value = saved.shelfFilter
+    if (saved.shelfFilter && ['all', 'unread', 'reading', 'completed', 'favorite', 'translated', 'source-issues'].includes(saved.shelfFilter)) shelfFilter.value = saved.shelfFilter
     if (saved.sortMode && ['recent', 'imported', 'title', 'progress', 'series'].includes(saved.sortMode)) sortMode.value = saved.sortMode
   } catch {
     /* 损坏的偏好忽略即可 */
   }
+  async function refreshTranslatedIds() {
+    try {
+      const { getTranslatedComicIds } = await import('../services/translationCache')
+      translatedIds.value = await getTranslatedComicIds()
+    } catch { /* ignore */ }
+  }
+  void refreshTranslatedIds()
   watch([shelfFilter, sortMode], () => {
     try {
       localStorage.setItem(VIEW_PREF_KEY, JSON.stringify({ shelfFilter: shelfFilter.value, sortMode: sortMode.value }))
@@ -78,6 +88,7 @@ export const useLibrary = defineStore('library', () => {
     }
   })
   const scanning = ref(false)
+  const importProgress = ref({ active: false, phase: '', done: 0, total: 0 })
   const coverUrls = new Map<string, { url: string; uses: number }>()
   const coverPending = new Map<string, Promise<string>>()
   const coverBlobPrefetch = new Map<string, Blob | null>()
@@ -115,10 +126,12 @@ export const useLibrary = defineStore('library', () => {
     coverBlobPrefetch.clear()
   }
 
-  async function acquireCoverUrl(comicId: string, fallback?: string, coverRev?: number) {
+  async function acquireCoverUrl(comicId: string, fallback?: string, coverRev?: number, coverId?: string) {
     if (useSqliteLibrary()) {
-      const rev = coverRev ?? comics.value.find((c) => c.id === comicId)?.coverRev
-      if (rev && rev > 0) return nativeCoverUrl(comicId, rev)
+      const item = coverRev === undefined || coverId === undefined ? comics.value.find((c) => c.id === comicId) : undefined
+      const rev = coverRev ?? item?.coverRev
+      const cid = coverId ?? item?.coverId ?? comicId
+      if (rev && rev > 0) return nativeCoverUrl(cid, rev)
       if (fallback) return fallback
     }
     const cached = coverUrls.get(comicId)
@@ -184,6 +197,7 @@ export const useLibrary = defineStore('library', () => {
         if (shelfFilter.value === 'unread') return !isCompleted && c.lastReadAt <= 0
         if (shelfFilter.value === 'reading') return !isCompleted && c.lastReadAt > 0
         if (shelfFilter.value === 'favorite') return !!c.favorite
+        if (shelfFilter.value === 'translated') return translatedIds.value.has(c.id)
         if (shelfFilter.value === 'source-issues') return !!c.source.status && c.source.status !== 'available'
         return true
       })
@@ -193,9 +207,9 @@ export const useLibrary = defineStore('library', () => {
     }
     return result.sort((a, b) => {
       if (sortMode.value === 'imported') return b.addedAt - a.addedAt
-      if (sortMode.value === 'title') return a.title.localeCompare(b.title, undefined, { numeric: true })
+      if (sortMode.value === 'title') return naturalCollator.compare(a.title, b.title)
       if (sortMode.value === 'progress') return progressOf(b) - progressOf(a) || b.lastReadAt - a.lastReadAt
-      if (sortMode.value === 'series') return (a.series || seriesOf(a.title)).localeCompare(b.series || seriesOf(b.title), undefined, { numeric: true }) || chapterNum(a.title) - chapterNum(b.title)
+      if (sortMode.value === 'series') return naturalCollator.compare(a.series || seriesOf(a.title), b.series || seriesOf(b.title)) || chapterNum(a.title) - chapterNum(b.title)
       return b.lastReadAt - a.lastReadAt || b.addedAt - a.addedAt
     })
   })
@@ -396,10 +410,27 @@ export const useLibrary = defineStore('library', () => {
   }
 
   // 批量修改: 对多本漫画同时增/删标签, 可选统一设置系列(批量整理用)
+  async function patchComicsBatch(items: { id: string; title?: string; series?: string }[]) {
+    if (!items.length) return
+    const byId = new Map(comics.value.map((c) => [c.id, c]))
+    const mutated: Comic[] = []
+    for (const item of items) {
+      const comic = byId.get(item.id)
+      if (!comic) continue
+      if (item.title !== undefined && item.title.trim()) comic.title = item.title.trim()
+      if (item.series !== undefined) comic.series = item.series.trim() || undefined
+      mutated.push(comic)
+    }
+    if (mutated.length) {
+      await safePutBulk(mutated)
+      comics.value = [...comics.value]
+    }
+  }
+
   async function updateComics(ids: string[], patch: { addTags?: string[]; removeTags?: string[]; series?: string }) {
     const add = (patch.addTags || []).map((tag) => tag.trim()).filter(Boolean)
     const remove = new Set((patch.removeTags || []).map((tag) => tag.trim()).filter(Boolean))
-    let count = 0
+    const mutated: Comic[] = []
     for (const id of ids) {
       const comic = comics.value.find((item) => item.id === id)
       if (!comic) continue
@@ -407,10 +438,10 @@ export const useLibrary = defineStore('library', () => {
       add.forEach((tag) => next.add(tag))
       comic.tags = [...next]
       if (patch.series !== undefined) comic.series = patch.series.trim() || undefined
-      await safePut(comic)
-      count++
+      mutated.push(comic)
     }
-    return count
+    if (mutated.length) await safePutBulk(mutated)
+    return mutated.length
   }
 
   const SERIES_PRESETS_KEY = 'mangareader.seriesPresets'
@@ -436,7 +467,7 @@ export const useLibrary = defineStore('library', () => {
         localStorage.setItem(SERIES_PRESETS_KEY, JSON.stringify(all))
       } catch { /* ignore */ }
     }
-    let count = 0
+    const mutated: Comic[] = []
     for (const id of ids) {
       const comic = comics.value.find((item) => item.id === id)
       if (!comic) continue
@@ -446,17 +477,17 @@ export const useLibrary = defineStore('library', () => {
       if (preset.fit !== undefined) comic.fit = preset.fit
       if (preset.autoCrop !== undefined) comic.autoCrop = preset.autoCrop
       if (preset.autoSpread !== undefined) comic.autoSpread = preset.autoSpread
-      await safePut(comic)
-      count++
+      mutated.push(comic)
     }
-    return count
+    if (mutated.length) await safePutBulk(mutated)
+    return mutated.length
   }
   async function applySeriesMetadata(
     ids: string[],
     meta: { series?: string; author?: string; summary?: string; tags?: string[]; cover?: string },
     writeSidecar = false,
   ) {
-    let count = 0
+    const mutated: Comic[] = []
     const writtenPaths: string[] = []
     for (const id of ids) {
       const comic = comics.value.find((item) => item.id === id)
@@ -466,8 +497,7 @@ export const useLibrary = defineStore('library', () => {
       if (meta.summary !== undefined) comic.summary = meta.summary.trim() || undefined
       if (meta.tags) comic.tags = [...new Set([...comic.tags.filter(t => t === 'images' || t === 'pdf'), ...meta.tags.map(t => t.trim()).filter(Boolean)])]
       if (meta.cover !== undefined) comic.cover = meta.cover
-      await safePut(comic)
-      count++
+      mutated.push(comic)
       const targetPath = comic.source.rootPath || comic.source.path
       if (writeSidecar && targetPath) {
         const out = await writeNativeComicInfo(targetPath, {
@@ -482,7 +512,8 @@ export const useLibrary = defineStore('library', () => {
         if (out) writtenPaths.push(out)
       }
     }
-    return { count, writtenPaths }
+    if (mutated.length) await safePutBulk(mutated)
+    return { count: mutated.length, writtenPaths }
   }
 
   async function resetProgress(id: string) {
@@ -717,7 +748,7 @@ export const useLibrary = defineStore('library', () => {
         const coverFile = await readNativeAsFile(candidate.paths[0], mimeForImage(candidate.paths[0]))
         const comic = await addComic({
           title: info?.title?.trim() || candidate.title,
-          series: info?.series?.trim() || undefined,
+          series: resolveInitialSeries(candidate, info?.series),
           author: info?.writer?.trim() || info?.penciller?.trim() || undefined,
           summary: info?.summary?.trim() || undefined,
           language: info?.languageIso?.trim() || undefined,
@@ -794,6 +825,19 @@ export const useLibrary = defineStore('library', () => {
     }
   }
 
+  function resolveInitialSeries(
+    candidate: NativeBookCandidate,
+    comicInfoSeries?: string,
+  ): string | undefined {
+    const explicit = comicInfoSeries?.trim()
+    if (explicit) return explicit
+    const prefs = useLibraryPrefs()
+    if (prefs.seriesGroupingMode === 'title') return undefined
+    const inferred = inferSeriesFromPath(candidate.sourcePath, candidate.kind, candidate.rootPath)
+    if (inferred) return inferred
+    return undefined
+  }
+
   async function importNativeCandidatesBatch(candidates: NativeBookCandidate[], result: ImportResult) {
     if (!candidates.length) return
     if (!useSqliteLibrary()) {
@@ -813,93 +857,175 @@ export const useLibrary = defineStore('library', () => {
     }
     if (!pending.length) return
 
-    const outcomes = await prepareNativeImports(pending.map((item) => item.candidate))
-    const batchComics: Comic[] = []
-    const pdfTasks: { outcome: (typeof outcomes)[number]; sourceKey: string }[] = []
+    const CHUNK_SIZE = 80
     const passwordCandidates: NativeBookCandidate[] = []
+    const newlyAdded: Comic[] = []
+    importProgress.value = { active: true, phase: '正在写入书库', done: 0, total: pending.length }
 
-    for (let i = 0; i < outcomes.length; i++) {
-      const outcome = outcomes[i]!
-      const { candidate, sourceKey } = pending[i]!
-      if (outcome.status === 'password_required') {
-        passwordCandidates.push(candidate)
-        continue
-      }
-      if (outcome.status !== 'ok') {
-        result.failed.push({ name: candidate.title, reason: outcome.error || '无法读取原文件', retryable: true })
-        continue
-      }
-      if (outcome.kind === 'pdf') {
-        pdfTasks.push({ outcome, sourceKey })
-        continue
-      }
-      const info = outcome.comicInfo
-      const extraTags = [
-        ...(info?.genre ? info.genre.split(/[,，/]/) : []),
-        ...(info?.tags ? info.tags.split(/[,，/]/) : []),
-      ].map((t) => t.trim()).filter(Boolean)
-      const isDir = outcome.kind === 'images'
-      batchComics.push(
-        buildComicEntry({
-          id: outcome.generatedId,
-          title: info?.title?.trim() || candidate.title,
-          series: info?.series?.trim() || undefined,
-          author: info?.writer?.trim() || info?.penciller?.trim() || undefined,
-          summary: info?.summary?.trim() || undefined,
-          language: info?.languageIso?.trim() || undefined,
-          pageDir: info?.manga && /^(yes|yesandrighttoleft)$/i.test(info.manga.trim()) ? 'rtl' : undefined,
-          format: 'images',
-          coverRev: outcome.coverRev || undefined,
-          sourceKey,
-          sourceId: makeSourceId(candidate.sourcePath),
-          contentSignature: makeContentSignature(candidate.size, candidate.modified, candidate.paths),
-          source: isDir
-            ? { type: 'native-dir', rootPath: candidate.sourcePath, pagePaths: candidate.paths, signature: sourceKey, status: 'available' }
-            : { type: 'native-file', path: candidate.sourcePath, signature: sourceKey, status: 'available' },
-          totalPages: outcome.totalPages ?? candidate.paths.length,
-          tags: [...new Set(['images', ...extraTags])],
-        }),
-      )
-    }
+    try {
+      for (let start = 0; start < pending.length; start += CHUNK_SIZE) {
+        const slice = pending.slice(start, start + CHUNK_SIZE)
+        const outcomes = await prepareNativeImportsFast(slice.map((item) => item.candidate))
+        const chunkComics: Comic[] = []
 
-    if (pdfTasks.length) {
-      const { pdfCover } = await import('../utils/pdfCover')
-      const builtPdfs = await mapWithConcurrency(pdfTasks, 3, async ({ outcome, sourceKey }) => {
-        let cover: string | undefined
-        try {
-          const resources = await openNativeReaderSource(outcome.sourcePath)
-          try {
-            cover = resources[0]?.kind === 'native-resource' ? await pdfCover(resources[0].url) : undefined
-          } finally {
-            await closeNativeReaderFiles(resources)
+        for (let i = 0; i < outcomes.length; i++) {
+          const outcome = outcomes[i]!
+          const { candidate, sourceKey } = slice[i]!
+          if (outcome.status === 'password_required') {
+            passwordCandidates.push(candidate)
+            continue
           }
-        } catch {
-          cover = undefined
+          if (outcome.status !== 'ok') {
+            result.failed.push({ name: candidate.title, reason: outcome.error || '无法读取原文件', retryable: true })
+            continue
+          }
+          const info = outcome.comicInfo
+          const extraTags = [
+            ...(info?.genre ? info.genre.split(/[,，/]/) : []),
+            ...(info?.tags ? info.tags.split(/[,，/]/) : []),
+          ].map((t) => t.trim()).filter(Boolean)
+          const isDir = candidate.kind === 'images'
+          const isPdf = candidate.kind === 'pdf'
+          const resolvedSeries = resolveInitialSeries(candidate, info?.series)
+          const parentSegment = candidate.sourcePath.replace(/\\/g, '/').split('/').slice(-2, -1)[0]
+          const inferredAuthor = info?.writer?.trim() || info?.penciller?.trim() || extractAuthorFromName(candidate.title) || extractAuthorFromName(parentSegment)
+          chunkComics.push(
+            buildComicEntry({
+              id: outcome.generatedId,
+              title: info?.title?.trim() || candidate.title,
+              series: resolvedSeries,
+              author: inferredAuthor || undefined,
+              summary: info?.summary?.trim() || undefined,
+              language: info?.languageIso?.trim() || undefined,
+              pageDir: info?.manga && /^(yes|yesandrighttoleft)$/i.test(info.manga.trim()) ? 'rtl' : undefined,
+              format: isPdf ? 'pdf' : 'images',
+              sourceKey,
+              sourceId: makeSourceId(candidate.sourcePath),
+              contentSignature: makeContentSignature(candidate.size, candidate.modified, candidate.paths),
+              source: isDir
+                ? { type: 'native-dir', rootPath: candidate.sourcePath, pagePaths: candidate.paths, signature: sourceKey, status: 'available' }
+                : { type: 'native-file', path: candidate.sourcePath, signature: sourceKey, status: 'available' },
+              totalPages: outcome.totalPages ?? (isDir ? candidate.paths.length : undefined),
+              tags: [...new Set([isPdf ? 'pdf' : 'images', ...extraTags])],
+            }),
+          )
         }
-        return buildComicEntry({
-          id: outcome.generatedId,
-          title: outcome.candidateTitle,
-          format: 'pdf',
-          cover,
-          sourceKey,
-          sourceId: makeSourceId(outcome.sourcePath),
-          contentSignature: makeContentSignature(outcome.size, outcome.modified, outcome.paths),
-          source: { type: 'native-file', path: outcome.sourcePath, signature: sourceKey, status: 'available' },
-          tags: ['pdf'],
-        })
+
+        if (chunkComics.length) {
+          await safePutBulk(chunkComics)
+          comics.value = [...chunkComics.slice().reverse(), ...comics.value]
+          result.added.push(...chunkComics)
+          newlyAdded.push(...chunkComics)
+        }
+
+        importProgress.value = {
+          active: true,
+          phase: '正在写入书库',
+          done: Math.min(pending.length, start + slice.length),
+          total: pending.length,
+        }
+      }
+
+      if (passwordCandidates.length) {
+        importProgress.value = { active: true, phase: '处理加密压缩包', done: 0, total: passwordCandidates.length }
+        for (let i = 0; i < passwordCandidates.length; i++) {
+          await importNativeCandidate(passwordCandidates[i]!, result)
+          importProgress.value = { active: true, phase: '处理加密压缩包', done: i + 1, total: passwordCandidates.length }
+        }
+      }
+    } finally {
+      importProgress.value = { active: false, phase: '', done: 0, total: 0 }
+    }
+
+    // Post-import non-blocking cover pipeline: group newly added books by series.
+    if (newlyAdded.length) {
+      const seriesMap = new Map<string, Comic[]>()
+      for (const c of newlyAdded) {
+        const key = c.series || seriesOf(c.title)
+        const list = seriesMap.get(key) || []
+        list.push(c)
+        seriesMap.set(key, list)
+      }
+      const newGroups = [...seriesMap.entries()].map(([series, list]) => {
+        list.sort((a, b) => chapterNum(a.title) - chapterNum(b.title) || naturalCollator.compare(a.title, b.title))
+        return { series, comics: list }
       })
-      batchComics.push(...builtPdfs)
+      const prefs = useLibraryPrefs()
+      if (prefs.autoScrapeCovers) {
+        void scrapeSeriesCoversInBackground(newGroups, { fallbackToLocal: true })
+      } else {
+        // Warm only the first 24 visible series representatives; remaining cards load via IntersectionObserver.
+        for (const group of newGroups.slice(0, 24)) {
+          const rep = group.comics[0]
+          if (rep) requestLazyCover(rep, { priority: 'normal', isSeriesRep: true, seriesComics: group.comics })
+        }
+      }
+    }
+  }
+
+  async function regroupByParentFolder(scope?: Comic[]): Promise<number> {
+    const targets = scope ?? comics.value
+    const dirty: Comic[] = []
+    for (const comic of targets) {
+      const loc = comic.source.type === 'native-dir' ? comic.source.rootPath : comic.source.path
+      if (!loc) continue
+      const kind = comic.format === 'pdf' ? 'pdf' : comic.source.type === 'native-dir' ? 'images' : 'archive'
+      const inferred = inferSeriesFromPath(loc, kind)
+      const nextSeries = inferred || smartSeriesOf(comic.title)
+      if (nextSeries && nextSeries !== comic.series) {
+        comic.series = nextSeries
+        dirty.push(comic)
+      }
+    }
+    if (!dirty.length) return 0
+    await safePutBulk(dirty)
+    comics.value = [...comics.value]
+    return dirty.length
+  }
+
+  async function applyDiskOrganizeUpdates(
+    updates: {
+      comicId: string
+      oldPath: string
+      newPath: string
+      isDir: boolean
+      newTitle?: string
+      newSeries?: string
+    }[],
+  ): Promise<number> {
+    if (!updates.length) return 0
+    const byId = new Map(comics.value.map((c) => [c.id, c]))
+    const dirty: Comic[] = []
+    const manifestRemaps: { comicId: string; oldRoot: string; newRoot: string }[] = []
+
+    for (const upd of updates) {
+      const comic = byId.get(upd.comicId)
+      if (!comic) continue
+      if (upd.isDir && comic.source.type === 'native-dir') {
+        comic.source.rootPath = upd.newPath
+        comic.source.pagePaths = undefined
+        manifestRemaps.push({ comicId: comic.id, oldRoot: upd.oldPath, newRoot: upd.newPath })
+      } else if (comic.source.type === 'native-file') {
+        comic.source.path = upd.newPath
+      }
+      if (upd.newTitle?.trim()) comic.title = upd.newTitle.trim()
+      if (upd.newSeries !== undefined) comic.series = upd.newSeries.trim() || undefined
+      comic.sourceId = makeSourceId(upd.newPath)
+      comic.sourceKey = makeSourceKey(upd.newPath, 0, Date.now(), [upd.newPath])
+      comic.source.signature = comic.sourceKey
+      comic.source.status = 'available'
+      sessionDelete(comic.id)
+      dirty.push(comic)
     }
 
-    if (batchComics.length) {
-      await safePutBulk(batchComics)
-      comics.value = [...batchComics.slice().reverse(), ...comics.value]
-      result.added.push(...batchComics)
+    if (manifestRemaps.length && useSqliteLibrary()) {
+      await remapNativeManifestPrefix(manifestRemaps)
     }
-
-    for (const candidate of passwordCandidates) {
-      await importNativeCandidate(candidate, result)
+    if (dirty.length) {
+      await safePutBulk(dirty)
+      comics.value = [...comics.value]
     }
+    return dirty.length
   }
 
   async function importNativeDirectory(): Promise<ImportResult> {
@@ -942,7 +1068,7 @@ export const useLibrary = defineStore('library', () => {
       directCandidates.push({
         rootPath: path,
         sourcePath: path,
-        title: info.name.replace(/\.(pdf|cbz|zip|cbr|rar|cb7|7z|epub)$/i, ''),
+        title: info.name.replace(/\.(pdf|cbz|zip|cbr|rar|cb7|7z|epub|mobi|azw3)$/i, ''),
         kind: /\.pdf$/i.test(info.name) ? 'pdf' : 'archive',
         paths: [path],
         size: info.size,
@@ -1267,8 +1393,8 @@ export const useLibrary = defineStore('library', () => {
   }
 
   return {
-    comics, bookmarks, query, activeTag, shelfFilter, sortMode, filtered, allTags, recent, scanning,
-    load, addComic, updateComic, updateComics, getSeriesPreset, applySeriesPreset, applySeriesMetadata, resetProgress, toggleFavorite, markSourcesChanged, beginReadingSession, finishReadingSession, removeComic, removeComics, deleteSourceFiles, clearAll, touch, addTag, setPageMode, setPageDir, setFitMode, setReadMode, setSpreadOffset, setAutoSpread, setRotation, setAutoCrop, addBookmark, updateBookmark, removeBookmark, bookmarksFor, readingStats,
+    comics, bookmarks, query, activeTag, translatedIds, refreshTranslatedIds, shelfFilter, sortMode, filtered, allTags, recent, scanning, importProgress,
+    load, addComic, updateComic, updateComics, patchComicsBatch, regroupByParentFolder, applyDiskOrganizeUpdates, getSeriesPreset, applySeriesPreset, applySeriesMetadata, resetProgress, toggleFavorite, markSourcesChanged, beginReadingSession, finishReadingSession, removeComic, removeComics, deleteSourceFiles, clearAll, touch, addTag, setPageMode, setPageDir, setFitMode, setReadMode, setSpreadOffset, setAutoSpread, setRotation, setAutoCrop, addBookmark, updateBookmark, removeBookmark, bookmarksFor, readingStats,
     importInputFiles, batchImportFromInput, importArchive, relinkBrowserFiles, importNativeFiles, importNativePaths, importNativeDirectory, importNativeRoot, previewNativeRescan, applyNativeRescan, relinkSource, importFSADirectory, importScanDirectory, resolveFiles,
     exportMetadata, restoreMetadata, acquireCoverUrl, releaseCoverUrl, prefetchCovers, trimCoverPrefetch, coverDataUrl,
   }

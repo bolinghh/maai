@@ -6,11 +6,14 @@ export interface TypesettingGeometry {
   bgColor?: string; fgColor?: string; strokeColor?: string; direction?: 'h' | 'v'; angle?: number
   eraseMode?: 'fill' | 'inpaint'; inpaintPatch?: string; patchBlobKey?: string; patchRect?: TranslationRect
 }
+export type TranslationDisplayMode = 'point' | 'hover' | 'typeset'
+
 export interface TypesettingEdit {
   key: string; comicId: string; recordKey: string; pageIndex: number; blockId: string; source: string
   translation?: string; eraseRect?: TranslationRect; layoutRect?: TranslationRect; fontSize?: number; skip?: boolean
   direction?: 'auto' | 'h' | 'v'; bgColor?: string; fgColor?: string
   fontFamily?: string; fontWeight?: 'normal' | 'bold'; strokeColor?: string; strokeWidth?: number; lineHeight?: number
+  angle?: number; textAlign?: 'left' | 'center' | 'right'; eraseShape?: 'rect' | 'rounded' | 'ellipse'
 }
 
 export interface GlossaryEntry {
@@ -70,6 +73,7 @@ export interface TranslationConfig {
   secretId?: string
   region?: string
   email?: string
+  styleProfile?: string
 }
 
 export interface TranslationFrame { dataUrl: string; width: number; height: number }
@@ -103,7 +107,7 @@ export interface TranslationLayerState {
   selecting: boolean
   pages: Record<number, TranslationBlock[]>
   activeId: string | null
-  displayMode?: 'point' | 'typeset'
+  displayMode?: TranslationDisplayMode
   edits?: Record<number, Record<string, TypesettingEdit>>
   targetLanguage?: string
   peekingOriginal?: boolean

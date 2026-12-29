@@ -1,10 +1,10 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import type { Comic, ReaderController } from '../types'
-import type { TranslationActivation, TranslationBlock, TranslationConfig, TranslationLayerState, TranslationRecord, TranslationRect, TranslationSelection, TypesettingEdit } from '../types/translation'
+import type { TranslationActivation, TranslationBlock, TranslationConfig, TranslationDisplayMode, TranslationLayerState, TranslationRecord, TranslationRect, TranslationSelection, TypesettingEdit } from '../types/translation'
 import { useTranslationSettings } from '../stores/translation'
 import { useTranslationJobs } from '../stores/translationJobs'
 import {
-  clearBookTranslations, getBookLanguages, getEffectiveGlossary, getRecognitionCache, getTranslationCache,
+  clearBookTranslations, getBookLanguages, getBookTranslationPages, getBookTypesettingEdits, getEffectiveGlossary, getRecognitionCache, getTranslationCache,
   getTypesettingEdits, glossaryFingerprint, resetTypesettingEdit, saveBookLanguages, saveRecognitionCache,
   saveTranslationCache, saveTypesettingEdit, recognitionCacheKey, translationCacheEvents,
 } from '../services/translationCache'
@@ -20,12 +20,76 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
   const enabled = ref(false), sidebarOpen = ref(false), selecting = ref(false), configOpen = ref(false), glossaryOpen = ref(false)
   const sourceLanguage = ref('ja'), targetLanguage = ref('zh-Hans')
   const records = ref<Record<number, TranslationRecord>>({})
-  const displayMode = ref<'point' | 'typeset'>('point')
+  const displayMode = ref<TranslationDisplayMode>('point')
   const peekingOriginal = ref(false)
   const editingTypeset = ref(false)
   const editingBlockId = ref<string | null>(null)
   const deletedUndo = ref<{ pageIndex: number; recordKey: string; recognitionKey?: string; block: TranslationBlock; index: number; edit?: TypesettingEdit } | null>(null)
   const canUndoDelete = computed(() => !!deletedUndo.value)
+  interface HistorySnapshot {
+    pageIndex: number
+    recordKey: string
+    blocks: TranslationBlock[]
+    edits: Record<string, TypesettingEdit>
+  }
+  const undoStack = ref<HistorySnapshot[]>([])
+  const redoStack = ref<HistorySnapshot[]>([])
+  const canUndo = computed(() => undoStack.value.length > 0)
+  const canRedo = computed(() => redoStack.value.length > 0)
+  const cloneSnapshot = (pageIndex: number): HistorySnapshot | null => {
+    const rec = records.value[pageIndex]
+    if (!rec) return null
+    return {
+      pageIndex,
+      recordKey: rec.key,
+      blocks: JSON.parse(JSON.stringify(rec.blocks)) as TranslationBlock[],
+      edits: JSON.parse(JSON.stringify(edits.value[pageIndex] || {})) as Record<string, TypesettingEdit>,
+    }
+  }
+  function pushHistory(pageIndex: number) {
+    const snap = cloneSnapshot(pageIndex)
+    if (!snap) return
+    undoStack.value = [...undoStack.value.slice(-39), snap]
+    redoStack.value = []
+  }
+  async function applyHistorySnapshot(snap: HistorySnapshot) {
+    const existing = records.value[snap.pageIndex]
+    if (!existing || existing.key !== snap.recordKey) return
+    const updated: TranslationRecord = { ...existing, blocks: snap.blocks, updatedAt: Date.now() }
+    records.value = { ...records.value, [snap.pageIndex]: updated }
+    const prevEdits = edits.value[snap.pageIndex] || {}
+    edits.value = { ...edits.value, [snap.pageIndex]: snap.edits }
+    try {
+      await saveTranslationCache(updated)
+      await syncRecognitionBlocks(updated, snap.blocks)
+      for (const [id, prev] of Object.entries(prevEdits)) {
+        if (!snap.edits[id]) await resetTypesettingEdit(prev.key)
+      }
+      for (const edit of Object.values(snap.edits)) {
+        await saveTypesettingEdit(edit)
+      }
+    } catch {
+      error.value = '撤销/重做状态未能完全写入本地缓存。'
+    }
+  }
+  async function undo() {
+    const snap = undoStack.value[undoStack.value.length - 1]
+    if (!snap) return
+    const current = cloneSnapshot(snap.pageIndex)
+    undoStack.value = undoStack.value.slice(0, -1)
+    if (current) redoStack.value = [...redoStack.value.slice(-39), current]
+    await applyHistorySnapshot(snap)
+    notice.value = '已撤销上一步操作。'
+  }
+  async function redo() {
+    const snap = redoStack.value[redoStack.value.length - 1]
+    if (!snap) return
+    const current = cloneSnapshot(snap.pageIndex)
+    redoStack.value = redoStack.value.slice(0, -1)
+    if (current) undoStack.value = [...undoStack.value.slice(-39), current]
+    await applyHistorySnapshot(snap)
+    notice.value = '已重做操作。'
+  }
   const glossaryCount = ref(0)
   const glossaryHash = ref('')
   const edits = ref<Record<number, Record<string, TypesettingEdit>>>({})
@@ -34,7 +98,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
   const busyPage = ref<number | null>(null)
   const prefetching = ref(false), prefetchPage = ref<number | null>(null)
   const currentPage = computed(() => Math.max(0, Math.floor(position.value) - 1))
-  const config = computed<TranslationConfig>(() => ({ provider: settings.provider, ocrEndpoint: settings.ocrEndpoint, ocrDetector: settings.ocrDetector, ocrRecognizer: settings.ocrRecognizer, ocrInpainter: settings.ocrInpainter, ocrExecutionProvider: settings.ocrExecutionProvider, endpoint: settings.provider === 'indextranslate' ? settings.indexEndpoint : settings.endpoint, model: settings.provider === 'indextranslate' ? settings.indexModel : settings.model, apiKey: settings.provider === 'indextranslate' ? settings.indexApiKey : settings.apiKey, jsonMode: settings.jsonMode, secretId: settings.secretId, region: settings.region, email: settings.email, sourceLanguage: sourceLanguage.value, targetLanguage: targetLanguage.value, readingDirection: direction() }))
+  const config = computed<TranslationConfig>(() => ({ provider: settings.provider, ocrEndpoint: settings.ocrEndpoint, ocrDetector: settings.ocrDetector, ocrRecognizer: settings.ocrRecognizer, ocrInpainter: settings.ocrInpainter, ocrExecutionProvider: settings.ocrExecutionProvider, endpoint: settings.provider === 'indextranslate' ? settings.indexEndpoint : settings.endpoint, model: settings.provider === 'indextranslate' ? settings.indexModel : settings.model, apiKey: settings.provider === 'indextranslate' ? settings.indexApiKey : settings.apiKey, jsonMode: settings.jsonMode, secretId: settings.secretId, region: settings.region, email: settings.email, styleProfile: settings.styleProfile || undefined, sourceLanguage: sourceLanguage.value, targetLanguage: targetLanguage.value, readingDirection: direction() }))
   const layerPages = computed(() => Object.fromEntries(Object.entries(records.value).map(([key, record]) => [key, record.blocks])))
   const layer = computed<TranslationLayerState>(() => ({ enabled: enabled.value, selecting: selecting.value, displayMode: displayMode.value, peekingOriginal: peekingOriginal.value, editingTypeset: editingTypeset.value, editingBlockId: editingBlockId.value, defaultFontFamily: settings.defaultTypesetFont, edits: edits.value, targetLanguage: targetLanguage.value, pages: layerPages.value, activeId: active.value ? `${active.value.pageIndex}:${active.value.block.id}` : null }))
   const currentRecord = computed(() => records.value[currentPage.value])
@@ -298,7 +362,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
     } catch (cause) { if (!control.signal.aborted) error.value = cause instanceof Error ? cause.message : '边界准备失败，请重试或手动调整。' }
     finally { if (request === control) { request = null; busy.value = false; busyPage.value = null; phase.value = '' } }
   }
-  async function setDisplayMode(mode: 'point' | 'typeset') {
+  async function setDisplayMode(mode: TranslationDisplayMode) {
     displayMode.value = mode
     if (mode !== 'typeset') editingTypeset.value = false
     if (mode === 'typeset') await prepareTypesetting()
@@ -306,6 +370,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
   async function updateTypesetting(page: number, blockId: string, value: Partial<TypesettingEdit> | null) {
     const record = records.value[page], block = record?.blocks.find(item => item.id === blockId)
     if (!record || !block) return
+    pushHistory(page)
     const key = JSON.stringify([record.key, blockId])
     try {
       const next = { ...edits.value[page] }
@@ -319,6 +384,129 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
       }
       edits.value = { ...edits.value, [page]: next }; notice.value = '嵌字调整已保存。'; error.value = ''
     } catch { error.value = '嵌字调整未能保存，请检查本地存储空间后重试。' }
+  }
+  async function applyStyleToPage(page: number, stylePatch: Partial<TypesettingEdit>) {
+    const record = records.value[page]
+    if (!record || !record.blocks.length) return
+    pushHistory(page)
+    const next = { ...edits.value[page] }
+    try {
+      for (const block of record.blocks) {
+        const key = JSON.stringify([record.key, block.id])
+        const edit: TypesettingEdit = {
+          ...next[block.id],
+          ...stylePatch,
+          key,
+          comicId: comic().id,
+          recordKey: record.key,
+          pageIndex: page,
+          blockId: block.id,
+          source: block.source,
+        }
+        await saveTypesettingEdit(edit)
+        next[block.id] = edit
+      }
+      edits.value = { ...edits.value, [page]: next }
+      notice.value = `已将样式应用到本页全部 ${record.blocks.length} 条对白。`
+      error.value = ''
+    } catch {
+      error.value = '批量应用样式失败，请重试。'
+    }
+  }
+  async function addManualBlock(pageIndex = currentPage.value, initialText = '新对白') {
+    const snapshot = { ...config.value }
+    const key = pageTranslationKey(comic(), pageIndex, snapshot, glossaryHash.value)
+    const existing = records.value[pageIndex] || {
+      key,
+      comicId: comic().id,
+      pageIndex,
+      blocks: [],
+      complete: true,
+      updatedAt: Date.now(),
+    }
+    if (records.value[pageIndex]) pushHistory(pageIndex)
+    const blockId = `manual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+    const rect: TranslationRect = { x: 0.34, y: 0.36, width: 0.32, height: 0.14 }
+    const block: TranslationBlock = {
+      id: blockId,
+      source: initialText,
+      translation: initialText,
+      rect,
+      uncertain: false,
+      typesetting: { safe: true, layoutRect: rect, bgColor: '#ffffff', fgColor: '#111111', direction: 'v' },
+    }
+    const updated: TranslationRecord = { ...existing, blocks: [...existing.blocks, block], updatedAt: Date.now() }
+    records.value = { ...records.value, [pageIndex]: updated }
+    const editKey = JSON.stringify([updated.key, blockId])
+    const edit: TypesettingEdit = {
+      key: editKey,
+      comicId: comic().id,
+      recordKey: updated.key,
+      pageIndex,
+      blockId,
+      source: block.source,
+      translation: initialText,
+      eraseRect: rect,
+      layoutRect: rect,
+      eraseShape: 'rounded',
+      bgColor: '#ffffff',
+      fgColor: '#111111',
+    }
+    edits.value = { ...edits.value, [pageIndex]: { ...edits.value[pageIndex], [blockId]: edit } }
+    editingBlockId.value = `${pageIndex}:${blockId}`
+    try {
+      await saveTranslationCache(updated)
+      await saveTypesettingEdit(edit)
+      notice.value = '已添加手动文本框，可直接拖拽调整位置或修改文字。'
+      error.value = ''
+    } catch {
+      error.value = '新增文本框未能保存到本地缓存。'
+    }
+  }
+  async function replaceAcrossBook(findText: string, replaceText: string, caseSensitive = false): Promise<{ blocks: number; pages: number }> {
+    if (!findText) return { blocks: 0, pages: 0 }
+    const flags = caseSensitive ? 'g' : 'gi'
+    const escaped = findText.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const re = new RegExp(escaped, flags)
+    const [allPages, allEdits] = await Promise.all([
+      getBookTranslationPages(comic().id),
+      getBookTypesettingEdits(comic().id),
+    ])
+    let touchedBlocks = 0
+    const touchedPages = new Set<number>()
+    for (const rec of allPages) {
+      let changed = false
+      const nextBlocks = rec.blocks.map((b) => {
+        if (!re.test(b.translation)) return b
+        re.lastIndex = 0
+        const nextText = b.translation.replace(re, replaceText)
+        if (nextText === b.translation) return b
+        changed = true
+        touchedBlocks++
+        touchedPages.add(rec.pageIndex)
+        return { ...b, translation: nextText }
+      })
+      if (changed) {
+        const updated = { ...rec, blocks: nextBlocks, updatedAt: Date.now() }
+        await saveTranslationCache(updated)
+        if (records.value[rec.pageIndex]?.key === rec.key) {
+          records.value = { ...records.value, [rec.pageIndex]: updated }
+        }
+      }
+    }
+    for (const ed of allEdits) {
+      if (!ed.translation || !re.test(ed.translation)) continue
+      re.lastIndex = 0
+      const nextText = ed.translation.replace(re, replaceText)
+      if (nextText === ed.translation) continue
+      const updated = { ...ed, translation: nextText }
+      await saveTypesettingEdit(updated)
+      touchedPages.add(ed.pageIndex)
+      if (edits.value[ed.pageIndex]?.[ed.blockId]) {
+        edits.value = { ...edits.value, [ed.pageIndex]: { ...edits.value[ed.pageIndex], [ed.blockId]: updated } }
+      }
+    }
+    return { blocks: touchedBlocks, pages: touchedPages.size }
   }
   function clampBlockRect(rect: TranslationRect): TranslationRect {
     const minSize = 0.02
@@ -347,6 +535,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
     const record = records.value[pageIndex]
     const target = record?.blocks.find(item => item.id === blockId)
     if (!record || !target) return
+    pushHistory(pageIndex)
     const nextBlocks = record.blocks.map(block => block.id === blockId ? { ...block, originalRect: block.originalRect || block.rect, rect: normalized } : block)
     const updated: TranslationRecord = { ...record, blocks: nextBlocks, updatedAt: Date.now() }
     records.value = { ...records.value, [pageIndex]: updated }
@@ -365,6 +554,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
     const record = records.value[pageIndex]
     const target = record?.blocks.find(item => item.id === blockId)
     if (!record || !target) return
+    pushHistory(pageIndex)
     if (displayMode.value === 'typeset') {
       const existing = edits.value[pageIndex]?.[blockId]
       if (!existing?.layoutRect) return
@@ -399,6 +589,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
     if (!record) return
     const index = record.blocks.findIndex(item => item.id === blockId)
     if (index < 0) return
+    pushHistory(pageIndex)
     const block = record.blocks[index]!
     const edit = edits.value[pageIndex]?.[blockId]
     deletedUndo.value = { pageIndex, recordKey: record.key, recognitionKey: record.recognitionKey, block, index, edit }
@@ -489,7 +680,9 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
     settings, enabled, sidebarOpen, selecting, configOpen, glossaryOpen, glossaryCount, refreshGlossaryState,
     sourceLanguage, targetLanguage, records, layer, active, busy, phase, error, notice, busyPage, prefetching, prefetchPage,
     peekingOriginal, setPeekingOriginal, editingTypeset, toggleEditingTypeset, editingBlockId, toggleEditBlock, stopEditBlock,
-    moveBlock, resetBlockPosition, deleteBlock, canUndoDelete, undoDeleteBlock, currentPage, currentRecord, visibleRecords,
+    moveBlock, resetBlockPosition, deleteBlock, canUndoDelete, undoDeleteBlock,
+    canUndo, canRedo, undo, redo, addManualBlock, applyStyleToPage, replaceAcrossBook,
+    currentPage, currentRecord, visibleRecords,
     toggle, select, closeCard, startSelection, translatePage, translateRegion, correctSource, cancel, retry, clearCache, escape,
     config, displayMode, edits, setDisplayMode, prepareTypesetting, updateTypesetting,
   }

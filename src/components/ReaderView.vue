@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { isTauri } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { Comic, ReaderController, ReaderFile, ReaderUiState } from '../types'
 import { useLibrary, seriesOf, chapterNum } from '../stores/library'
 import { useReadingSettings } from '../stores/settings'
+import { useToast } from '../composables/useToast'
 import ReaderTopBar from './ReaderTopBar.vue'
 import ReaderControlDock from './ReaderControlDock.vue'
 import Icon from './Icon.vue'
@@ -24,12 +27,80 @@ const SettingsPanel = defineAsyncComponent(() => import('./SettingsPanel.vue').t
 const VirtualThumbnailGrid = defineAsyncComponent(() => import('./VirtualThumbnailGrid.vue').then(m => m.default))
 const TranslationSettingsDialog = defineAsyncComponent(() => import('./TranslationSettingsDialog.vue').then(m => m.default))
 const GlossaryDialog = defineAsyncComponent(() => import('./GlossaryDialog.vue').then(m => m.default))
+const CommandPalette = defineAsyncComponent(() => import('./CommandPalette.vue').then(m => m.default))
+const ProofreadDialog = defineAsyncComponent(() => import('./ProofreadDialog.vue').then(m => m.default))
 
 const props = defineProps<{ comic: Comic; files: ReaderFile[]; initialPage?: number | null }>()
 const emit = defineEmits<{ (e: 'back'): void; (e: 'open', comic: Comic): void }>()
 
 const lib = useLibrary()
 const settings = useReadingSettings()
+const toast = useToast()
+const commandOpen = ref(false)
+const proofreadOpen = ref(false)
+const autoScrollActive = ref(false)
+const autoScrollSpeed = ref(1.0)
+let autoScrollRaf = 0
+let autoScrollLastTs = 0
+
+function stopAutoScroll() {
+  autoScrollActive.value = false
+  if (autoScrollRaf) {
+    cancelAnimationFrame(autoScrollRaf)
+    autoScrollRaf = 0
+  }
+}
+
+function stepAutoScroll(ts: number) {
+  if (!autoScrollActive.value || !isWebtoon.value) {
+    stopAutoScroll()
+    return
+  }
+  const dt = autoScrollLastTs ? Math.min(64, ts - autoScrollLastTs) : 16
+  autoScrollLastTs = ts
+  const el = readerStage.value?.querySelector<HTMLElement>('.webtoon-scroll')
+  if (!el || el.scrollTop + el.clientHeight >= el.scrollHeight - 2) {
+    stopAutoScroll()
+    return
+  }
+  el.scrollTop += (dt / 1000) * 140 * autoScrollSpeed.value
+  autoScrollRaf = requestAnimationFrame(stepAutoScroll)
+}
+
+function toggleAutoScroll() {
+  if (!isWebtoon.value) return
+  if (autoScrollActive.value) {
+    stopAutoScroll()
+  } else {
+    autoScrollActive.value = true
+    autoScrollLastTs = 0
+    autoScrollRaf = requestAnimationFrame(stepAutoScroll)
+  }
+}
+
+function cycleAutoScrollSpeed() {
+  const speeds = [0.5, 1.0, 1.5, 2.0, 3.0]
+  const idx = speeds.findIndex((s) => Math.abs(s - autoScrollSpeed.value) < 0.05)
+  autoScrollSpeed.value = speeds[(idx + 1) % speeds.length]!
+}
+
+async function setCurrentPageAsCover() {
+  if (!readerRef.value) return
+  try {
+    const controller = new AbortController()
+    const frame = await readerRef.value.capturePage(Math.max(0, position.value - 1), controller.signal)
+    if (!frame.dataUrl) return
+    await lib.updateComic(props.comic.id, {
+      title: props.comic.title,
+      tags: props.comic.tags,
+      series: props.comic.series,
+      cover: frame.dataUrl,
+    })
+    toast.success(`已将第 ${position.value} 页设为本书封面`)
+  } catch {
+    toast.error('设置封面失败，请稍后重试')
+  }
+}
 const loupePinned = ref(false)
 const loupeHeld = ref(false)
 const loupeActive = computed(() => isSupported.value && (loupePinned.value || loupeHeld.value))
@@ -284,6 +355,17 @@ function jumpThumbnail(page: number) {
   closeThumbnails()
 }
 async function toggleFullscreen() {
+  if (isTauri()) {
+    try {
+      const win = getCurrentWindow()
+      const next = !(await win.isFullscreen())
+      await win.setFullscreen(next)
+      fullscreen.value = next
+      return
+    } catch {
+      /* fallback to Web Fullscreen API */
+    }
+  }
   if (document.fullscreenElement) await document.exitFullscreen()
   else await document.documentElement.requestFullscreen()
 }
@@ -341,8 +423,11 @@ function onWindowBlur() {
 }
 function onKey(e: KeyboardEvent) {
   if (dialogState.visible) return
-  // Esc: 优先关闭浮层(任务/设置/翻译设置/术语表/帮助/书签/跳转/缩略图), 否则返回书架
+  // Esc: 优先关闭浮层(命令面板/任务/设置/翻译设置/术语表/帮助/书签/跳转/缩略图), 否则返回书架
   if (e.key === 'Escape') {
+    if (autoScrollActive.value) { stopAutoScroll(); return }
+    if (proofreadOpen.value) { proofreadOpen.value = false; return }
+    if (commandOpen.value) { commandOpen.value = false; return }
     if (translationJobs.open) { translationJobs.open = false; translationJobs.draft = null; return }
     if (settingsOpen.value) { settingsOpen.value = false; return }
     if (translation.configOpen) { translation.configOpen = false; return }
@@ -367,20 +452,65 @@ function onKey(e: KeyboardEvent) {
     emit('back')
     return
   }
+  // 全局命令面板 Ctrl+K（阅读器内支持切章节、换漫画、跳页、切换主题）
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+    e.preventDefault()
+    commandOpen.value = !commandOpen.value
+    return
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'g' || e.key === 'G')) {
+    if (isPagedFormat()) { e.preventDefault(); goTo() }
+    return
+  }
+  // 嵌字工作台多步撤销/重做 (Ctrl+Z / Ctrl+Shift+Z)
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'z' || e.key === 'Z') && translation.enabled && !isTypingTarget(e.target)) {
+    if (e.shiftKey ? translation.canRedo : translation.canUndo) {
+      e.preventDefault()
+      if (e.shiftKey) void translation.redo()
+      else void translation.undo()
+      return
+    }
+  }
   // 焦点在输入/滑块上时, 方向键等应交给控件本身, 不要翻页/切模式(避免调参时页面乱跳)
   if (isTypingTarget(e.target)) return
   const k = e.key
   const noMod = !e.ctrlKey && !e.metaKey && !e.altKey
+  // 画布框聚焦调位时支持方向键微调（Shift 大步 3%）与 Delete 删除
+  if (translation.enabled && translation.editingBlockId && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const sep = translation.editingBlockId.indexOf(':')
+    const pIdx = Number(translation.editingBlockId.slice(0, sep))
+    const bId = translation.editingBlockId.slice(sep + 1)
+    const rec = translation.records[pIdx]
+    const blk = rec?.blocks.find((item) => item.id === bId)
+    if (blk) {
+      if (k === 'Delete' || k === 'Backspace') {
+        e.preventDefault()
+        void translation.deleteBlock(pIdx, bId)
+        return
+      }
+      if (k === 'ArrowLeft' || k === 'ArrowRight' || k === 'ArrowUp' || k === 'ArrowDown') {
+        e.preventDefault()
+        const step = e.shiftKey ? 0.03 : 0.005
+        const cur = translation.displayMode === 'typeset'
+          ? (translation.edits[pIdx]?.[bId]?.layoutRect || blk.typesetting?.layoutRect || blk.rect)
+          : blk.rect
+        const dx = k === 'ArrowLeft' ? -step : k === 'ArrowRight' ? step : 0
+        const dy = k === 'ArrowUp' ? -step : k === 'ArrowDown' ? step : 0
+        void translation.moveBlock(pIdx, bId, { ...cur, x: cur.x + dx, y: cur.y + dy })
+        return
+      }
+    }
+  }
   // 任一浮层打开时, 除上面的 Esc 外不应触发阅读器操作,
   // 否则方向键/空格会在弹窗背后偷偷翻页。例外: 帮助面板仍允许用 ? 再次关闭。
-  const overlayOpen = helpOpen.value || jumpOpen.value || bookmarksOpen.value || thumbnailsOpen.value || settingsOpen.value || translation.configOpen || translation.glossaryOpen || translationJobs.open
+  const overlayOpen = proofreadOpen.value || commandOpen.value || helpOpen.value || jumpOpen.value || bookmarksOpen.value || thumbnailsOpen.value || settingsOpen.value || translation.configOpen || translation.glossaryOpen || translationJobs.open
   if (overlayOpen && !(helpOpen.value && k === '?' && noMod)) return
   if (k === 'Alt' && translation.enabled && translation.displayMode === 'typeset') {
     e.preventDefault(); translation.setPeekingOriginal(true); return
   }
-  if (e.ctrlKey && e.shiftKey && !e.altKey && (k === 'f' || k === 'F')) {
+  if (k === 'F11' || (e.ctrlKey && e.shiftKey && !e.altKey && (k === 'f' || k === 'F'))) {
     e.preventDefault()
-    toggleFullscreen()
+    void toggleFullscreen()
     return
   }
   if (!noMod) return
@@ -391,12 +521,26 @@ function onKey(e: KeyboardEvent) {
     e.preventDefault(); toggleTranslation()
   } else if (translation.selecting) {
     return
-  } else if (k === ' ' || k === 'PageDown') {
+  } else if (k === ' ') {
+    e.preventDefault()
+    if (isWebtoon.value && autoScrollActive.value) stopAutoScroll()
+    else next()
+  } else if (k === 'PageDown') {
     e.preventDefault()
     next()
   } else if (k === 'PageUp') {
     e.preventDefault()
     prev()
+  } else if (k === 'Home') {
+    e.preventDefault()
+    readerRef.value?.goTo(1)
+  } else if (k === 'End') {
+    e.preventDefault()
+    if (total.value > 0) readerRef.value?.goTo(total.value)
+  } else if (k === '[') {
+    if (previousChapter.value) { e.preventDefault(); void openChapter(previousChapter.value) }
+  } else if (k === ']') {
+    if (nextChapter.value) { e.preventDefault(); void openChapter(nextChapter.value) }
   } else if (k === 'ArrowRight') {
     e.preventDefault()
     if (isPagedFormat() && !isWebtoon.value && readerUi.value.pageDir === 'rtl') prev()
@@ -411,6 +555,21 @@ function onKey(e: KeyboardEvent) {
     e.preventDefault(); zoom(-0.2)
   } else if (k === '0') {
     e.preventDefault(); zoom(1 - readerUi.value.zoom)
+  } else if (k === 'w' || k === 'W') {
+    if (isPagedFormat()) { e.preventDefault(); toggleReadMode() }
+  } else if (k === 'd' || k === 'D') {
+    if (isPagedFormat()) { e.preventDefault(); setDir(readerUi.value.pageDir === 'rtl' ? 'ltr' : 'rtl') }
+  } else if (k === 'j' || k === 'J') {
+    if (isPagedFormat()) { e.preventDefault(); goTo() }
+  } else if (k === 'm' || k === 'M') {
+    if (isPagedFormat()) { e.preventDefault(); openThumbnails() }
+  } else if (k === 'p' || k === 'P') {
+    if (translation.enabled) {
+      e.preventDefault()
+      const order = ['point', 'hover', 'typeset'] as const
+      const next = order[(order.indexOf(translation.displayMode) + 1) % order.length]!
+      translation.setDisplayMode(next)
+    }
   } else if (k === 'b' || k === 'B') {
     if (isPagedFormat()) toggleBookmark()
   } else if (k === 'h' || k === 'H') {
@@ -444,11 +603,26 @@ function zone(dir: 'prev' | 'next') {
   dir === 'next' ? next() : prev()
 }
 
-// wheel paging for paged formats
+function toggleChromeByCenterClick() {
+  if (locked.value) return
+  show.value = !show.value
+  if (show.value) clearHide()
+  else scheduleHide()
+}
+
+// wheel paging & Ctrl+Wheel zooming for paged formats
 let wheelLock = false
 function onWheel(e: WheelEvent) {
-  if (e.ctrlKey || e.metaKey || readerUi.value.zoom > 1) return
-  if (dialogState.visible || translation.selecting || translation.configOpen || translation.glossaryOpen || translationJobs.open || thumbnailsOpen.value || bookmarksOpen.value || jumpOpen.value || helpOpen.value || settingsOpen.value) return
+  if (autoScrollActive.value) stopAutoScroll()
+  if (dialogState.visible || commandOpen.value || translation.selecting || translation.configOpen || translation.glossaryOpen || translationJobs.open || thumbnailsOpen.value || bookmarksOpen.value || jumpOpen.value || helpOpen.value || settingsOpen.value) return
+  if (e.ctrlKey || e.metaKey) {
+    if (Math.abs(e.deltaY) >= 4) {
+      e.preventDefault()
+      zoom(e.deltaY < 0 ? 0.15 : -0.15)
+    }
+    return
+  }
+  if (readerUi.value.zoom > 1) return
   if (isWebtoon.value) return // 滚动模式交给原生滚动
   if (Math.abs(e.deltaY) < 8) return
   if (wheelLock) return
@@ -475,6 +649,7 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  stopAutoScroll()
   readingSessionGeneration++
   if (readingSessionId) void lib.finishReadingSession(readingSessionId, position.value)
   window.removeEventListener('keydown', onKey)
@@ -552,6 +727,13 @@ onBeforeUnmount(() => {
       <button
         type="button"
         tabindex="-1"
+        class="pointer-events-auto absolute inset-y-24 left-[12%] right-[12%] cursor-default bg-transparent"
+        aria-label="显示或隐藏控制栏"
+        @click="toggleChromeByCenterClick"
+      />
+      <button
+        type="button"
+        tabindex="-1"
         class="pointer-events-auto absolute inset-y-24 right-0 w-[12%] cursor-pointer bg-transparent"
         :aria-label="readerUi.pageDir === 'rtl' ? '上一页' : '下一页'"
         @click="zone(readerUi.pageDir === 'rtl' ? 'prev' : 'next')"
@@ -577,6 +759,8 @@ onBeforeUnmount(() => {
           :fullscreen="fullscreen"
           :bookmarked="bookmarked"
           :translation-enabled="translation.enabled"
+          :chapters="siblingChapters"
+          :current-comic-id="comic.id"
           @back="emit('back')"
           @go="goTo"
           @toggle-lock="toggleLock"
@@ -586,6 +770,8 @@ onBeforeUnmount(() => {
           @fullscreen="toggleFullscreen"
           @settings="openSettings"
           @translation="toggleTranslation"
+          @select-chapter="openChapter"
+          @set-cover="setCurrentPageAsCover"
         />
       </div>
     </Transition>
@@ -621,9 +807,13 @@ onBeforeUnmount(() => {
       >
         <ReaderControlDock
           :state="readerUi"
+          :position="position"
+          :total="total"
           :loupe-active="loupeActive"
           :supports-loupe="isSupported"
           :supports-panel-guide="comic.format === 'images'"
+          :auto-scroll-active="autoScrollActive"
+          :auto-scroll-speed="autoScrollSpeed"
           @zoom="zoom"
           @toggle-read-mode="toggleReadMode"
           @set-mode="setMode"
@@ -631,6 +821,9 @@ onBeforeUnmount(() => {
           @cycle-fit="cycleFit"
           @toggle-loupe="loupePinned = !loupePinned"
           @toggle-panel-guide="readerRef?.togglePanelGuide?.()"
+          @scrub="readerRef?.goTo($event)"
+          @toggle-auto-scroll="toggleAutoScroll"
+          @cycle-auto-scroll-speed="cycleAutoScrollSpeed"
         />
       </div>
     </Transition>
@@ -648,8 +841,9 @@ onBeforeUnmount(() => {
     <TranslationPanel v-if="translation.enabled && translation.sidebarOpen" :class="{ 'is-topbar-hidden': !show }" :page-index="translation.currentPage" :records="translation.visibleRecords"
       :busy="translation.busy" :busy-page="translation.busyPage" :phase="translation.phase" :error="translation.error" :notice="translation.notice" :ready="translation.settings.ready"
       :active-id="translation.layer.activeId" v-model:source-language="translation.sourceLanguage" v-model:target-language="translation.targetLanguage"
-      :display-mode="translation.displayMode" :edits="translation.edits" :exporting="typesettingExport.exporting" :export-status="typesettingExport.exportStatus" :prefetching="translation.prefetching" :prefetch-page="translation.prefetchPage" :editing-typeset="translation.editingTypeset" :editing-block-id="translation.editingBlockId" :glossary-count="translation.glossaryCount" :can-undo-delete="translation.canUndoDelete"
-      @display-mode="translation.setDisplayMode" @geometry="translation.prepareTypesetting(true)" @edit-typesetting="translation.updateTypesetting" @peek-original="translation.setPeekingOriginal" @toggle-edit-typeset="translation.toggleEditingTypeset" @glossary="translation.glossaryOpen = true"
+      :display-mode="translation.displayMode" :edits="translation.edits" :exporting="typesettingExport.exporting" :export-status="typesettingExport.exportStatus" :prefetching="translation.prefetching" :prefetch-page="translation.prefetchPage" :editing-typeset="translation.editingTypeset" :editing-block-id="translation.editingBlockId" :glossary-count="translation.glossaryCount" :can-undo-delete="translation.canUndoDelete" :can-undo="translation.canUndo" :can-redo="translation.canRedo"
+      @display-mode="translation.setDisplayMode" @geometry="translation.prepareTypesetting(true)" @edit-typesetting="translation.updateTypesetting" @apply-style-page="translation.applyStyleToPage(translation.currentPage, $event)" @peek-original="translation.setPeekingOriginal" @toggle-edit-typeset="translation.toggleEditingTypeset" @glossary="translation.glossaryOpen = true"
+      @proofread="proofreadOpen = true" @add-manual-block="translation.addManualBlock()" @undo="translation.undo()" @redo="translation.redo()"
       @toggle-edit-block="toggleEditBlockPosition" @move-block="translation.moveBlock" @reset-block-position="translation.resetBlockPosition" @delete-block="translation.deleteBlock" @undo-delete="translation.undoDeleteBlock"
       @export-page="typesettingExport.start('png')" @export-book="typesettingExport.start('cbz')" @cancel-export="typesettingExport.cancel"
       @close="translation.sidebarOpen = false" @settings="translation.configOpen = true" @translate="translation.translatePage" @region="translation.startSelection"
@@ -666,6 +860,20 @@ onBeforeUnmount(() => {
       @delete="translation.deleteBlock(translation.active!.pageIndex, translation.active!.block.id)" />
     <TranslationSettingsDialog v-model="translation.configOpen" :source-language="translation.sourceLanguage" />
     <GlossaryDialog v-model="translation.glossaryOpen" :comic="comic" :translation-config="translation.config" @updated="translation.refreshGlossaryState" />
+    <ProofreadDialog
+      v-model="proofreadOpen"
+      :comic="comic"
+      :on-replace-all="translation.replaceAcrossBook"
+      @jump="(p, b) => locateTranslation(p, b)"
+    />
+    <CommandPalette
+      v-model="commandOpen"
+      :comics="lib.comics"
+      :native-supported="isTauri()"
+      @open-comic="openChapter($event)"
+      @open-bookmarks="openBookmarks()"
+      @open-jobs="translationJobs.open = true"
+    />
 
     <!-- 快捷键速查 (? 唤出) -->
     <Transition name="view">

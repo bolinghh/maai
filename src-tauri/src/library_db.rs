@@ -103,8 +103,121 @@ pub fn write_cover_bytes(app: &tauri::AppHandle, comic_id: &str, bytes: &[u8]) -
     let dir = ensure_covers_dir(app)?;
     let safe = sanitize_id(comic_id).ok_or_else(|| "无效的漫画 ID".to_string())?;
     let path = dir.join(format!("{safe}.img"));
-    crate::atomic_write_file(&path, bytes).map_err(|e| format!("写入封面失败：{e}"))?;
+    if !path.exists() {
+        // Direct write for brand-new covers avoids Windows Defender rename contention during bulk ops.
+        fs::write(&path, bytes).map_err(|e| format!("写入封面失败：{e}"))?;
+    } else {
+        crate::atomic_write_file(&path, bytes).map_err(|e| format!("写入封面失败：{e}"))?;
+    }
     Ok(now_ms().max(1))
+}
+
+pub fn update_comics_cover_meta(
+    app: &tauri::AppHandle,
+    db: &LibraryDb,
+    comic_ids: &[String],
+    cover_id: Option<&str>,
+    cover_rev: i64,
+) -> Result<(), String> {
+    if comic_ids.is_empty() {
+        return Ok(());
+    }
+    db.with_conn(app, |conn| {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for id in comic_ids {
+            let existing: Option<String> = {
+                let mut stmt = tx
+                    .prepare_cached("SELECT data_json FROM comics WHERE id = ?1")
+                    .map_err(|e| e.to_string())?;
+                stmt.query_row(params![id], |row| row.get(0))
+                    .optional()
+                    .map_err(|e| e.to_string())?
+            };
+            let Some(raw) = existing else { continue };
+            let Ok(mut val) = serde_json::from_str::<Value>(&raw) else { continue };
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(cid) = cover_id {
+                    obj.insert("coverId".to_string(), Value::from(cid));
+                } else {
+                    obj.remove("coverId");
+                }
+                obj.remove("cover");
+                obj.remove("coverRev");
+            }
+            let updated_json = serde_json::to_string(&val).map_err(|e| e.to_string())?;
+            let mut upd = tx
+                .prepare_cached("UPDATE comics SET data_json = ?1, cover_rev = ?2 WHERE id = ?3")
+                .map_err(|e| e.to_string())?;
+            upd.execute(params![updated_json, cover_rev, id])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestRemapEntry {
+    pub comic_id: String,
+    pub old_root: String,
+    pub new_root: String,
+}
+
+#[tauri::command]
+pub fn library_remap_manifest_prefix(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, LibraryDb>,
+    remaps: Vec<ManifestRemapEntry>,
+) -> Result<usize, String> {
+    if remaps.is_empty() {
+        return Ok(0);
+    }
+    db.with_conn(&app, |conn| {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut updated = 0usize;
+        for entry in remaps {
+            let existing: Option<String> = {
+                let mut stmt = tx
+                    .prepare_cached("SELECT page_paths_json FROM comic_manifests WHERE comic_id = ?1")
+                    .map_err(|e| e.to_string())?;
+                stmt.query_row(params![&entry.comic_id], |row| row.get(0))
+                    .optional()
+                    .map_err(|e| e.to_string())?
+            };
+            let Some(raw) = existing else { continue };
+            let Ok(paths) = serde_json::from_str::<Vec<String>>(&raw) else { continue };
+            let old_norm = entry.old_root.replace('\\', "/").trim_end_matches('/').to_lowercase();
+            let new_root = PathBuf::from(&entry.new_root);
+            let remapped: Vec<String> = paths
+                .into_iter()
+                .map(|p| {
+                    let p_norm = p.replace('\\', "/");
+                    if p_norm.to_lowercase().starts_with(&format!("{old_norm}/")) {
+                        let rel = &p_norm[old_norm.len() + 1..];
+                        let mut target = new_root.clone();
+                        for part in rel.split('/') {
+                            if !part.is_empty() {
+                                target.push(part);
+                            }
+                        }
+                        target.to_string_lossy().to_string()
+                    } else {
+                        p
+                    }
+                })
+                .collect();
+            let json = serde_json::to_string(&remapped).map_err(|e| e.to_string())?;
+            let mut upd = tx
+                .prepare_cached("UPDATE comic_manifests SET page_paths_json = ?1 WHERE comic_id = ?2")
+                .map_err(|e| e.to_string())?;
+            upd.execute(params![json, &entry.comic_id])
+                .map_err(|e| e.to_string())?;
+            updated += 1;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    })
 }
 
 pub fn sniff_image_mime(bytes: &[u8]) -> &'static str {
@@ -264,9 +377,32 @@ impl LibraryDb {
 pub fn upsert_comics_in_tx(
     app: &tauri::AppHandle,
     conn: &mut Connection,
-    comics: Vec<Value>,
+    mut comics: Vec<Value>,
     prewritten_covers: &HashMap<String, i64>,
 ) -> Result<HashMap<String, i64>, String> {
+    // Persist inline cover data URLs to disk BEFORE opening the SQLite write transaction.
+    let mut disk_covers: HashMap<String, i64> = HashMap::new();
+    for comic in &mut comics {
+        let Some(obj) = comic.as_object_mut() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if let Some(cover_str) = obj.get("cover").and_then(Value::as_str) {
+            if cover_str.starts_with("data:") {
+                if let Some(bytes) = parse_data_url_bytes(cover_str) {
+                    if !bytes.is_empty() {
+                        if let Ok(rev) = write_cover_bytes(app, &id, &bytes) {
+                            disk_covers.insert(id, rev);
+                        }
+                    }
+                }
+            }
+        }
+        obj.remove("cover");
+    }
+
     let tx = conn
         .transaction()
         .map_err(|e| format!("开启书库写入事务失败：{e}"))?;
@@ -286,20 +422,10 @@ pub fn upsert_comics_in_tx(
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        // Extract and persist cover data URL onto disk outside JSON
-        let mut next_cover_rev = prewritten_covers.get(&id).copied();
-        if let Some(cover_str) = obj.get("cover").and_then(Value::as_str) {
-            if cover_str.starts_with("data:") {
-                if let Some(bytes) = parse_data_url_bytes(cover_str) {
-                    if !bytes.is_empty() {
-                        if let Ok(rev) = write_cover_bytes(app, &id, &bytes) {
-                            next_cover_rev = Some(rev);
-                        }
-                    }
-                }
-            }
-        }
-        obj.remove("cover");
+        let next_cover_rev = disk_covers
+            .get(&id)
+            .copied()
+            .or_else(|| prewritten_covers.get(&id).copied());
 
         // Strip large `source.pagePaths` from the main table into `comic_manifests`
         let mut manifest_json: Option<String> = None;
@@ -321,15 +447,15 @@ pub fn upsert_comics_in_tx(
             }
         }
 
-        let existing_rev: i64 = tx
-            .query_row(
-                "SELECT cover_rev FROM comics WHERE id = ?1",
-                params![&id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
-            .unwrap_or(0);
+        let existing_rev: i64 = {
+            let mut stmt = tx
+                .prepare_cached("SELECT cover_rev FROM comics WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            stmt.query_row(params![&id], |row| row.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0)
+        };
 
         let final_rev = next_cover_rev
             .or_else(|| {
@@ -340,21 +466,25 @@ pub fn upsert_comics_in_tx(
             .unwrap_or(existing_rev);
         obj.remove("coverRev");
 
-        let data_json = serde_json::to_string(&Value::Object(obj.clone()))
+        let data_json = serde_json::to_string(obj)
             .map_err(|e| format!("序列化书目失败：{e}"))?;
 
-        tx.execute(
-            "INSERT INTO comics (id, added_at, last_read_at, source_key, data_json, cover_rev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET
-               added_at = excluded.added_at,
-               last_read_at = excluded.last_read_at,
-               source_key = excluded.source_key,
-               data_json = excluded.data_json,
-               cover_rev = excluded.cover_rev",
-            params![&id, added_at, last_read_at, source_key, data_json, final_rev],
-        )
-        .map_err(|e| format!("写入书目记录失败：{e}"))?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO comics (id, added_at, last_read_at, source_key, data_json, cover_rev)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(id) DO UPDATE SET
+                       added_at = excluded.added_at,
+                       last_read_at = excluded.last_read_at,
+                       source_key = excluded.source_key,
+                       data_json = excluded.data_json,
+                       cover_rev = excluded.cover_rev",
+                )
+                .map_err(|e| format!("准备书目写入语句失败：{e}"))?;
+            stmt.execute(params![&id, added_at, last_read_at, source_key, data_json, final_rev])
+                .map_err(|e| format!("写入书目记录失败：{e}"))?;
+        }
 
         if let Some(manifest) = manifest_json {
             tx.execute(

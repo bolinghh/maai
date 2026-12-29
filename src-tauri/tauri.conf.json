@@ -48,7 +48,7 @@
     "resources": {"../ocr/ocr_server.py": "ocr/ocr_server.py", "../ocr/ocr_layout.py": "ocr/ocr_layout.py", "../ocr/ocr_panels.py": "ocr/ocr_panels.py", "../ocr/ocr_preprocess.py": "ocr/ocr_preprocess.py", "../ocr/ocr_models.py": "ocr/ocr_models.py", "../ocr/ocr_providers.py": "ocr/ocr_providers.py", "../ocr/ocr_ctd.py": "ocr/ocr_ctd.py", "../ocr/ocr_inpaint.py": "ocr/ocr_inpaint.py", "../ocr/ocr_manga_ocr.py": "ocr/ocr_manga_ocr.py", "../ocr/tencent_bridge.py": "ocr/tencent_bridge.py", "../ocr/requirements.txt": "ocr/requirements.txt", "../ocr/setup-ocr.cmd": "ocr/setup-ocr.cmd", "../ocr/setup-directml.cmd": "ocr/setup-directml.cmd", "../ocr/start-ocr.cmd": "ocr/start-ocr.cmd", "../ocr/ocr_typesetting.py": "ocr/ocr_typesetting.py"},
     "fileAssociations": [
       {
-        "ext": ["pdf", "cbz", "zip", "cbr", "rar", "cb7", "7z", "epub"],
+        "ext": ["pdf", "cbz", "zip", "cbr", "rar", "cb7", "7z", "epub", "mobi", "azw3"],
         "name": "Maai 间合",
         "description": "Maai 间合漫画阅读器",
         "role": "Viewer"

@@ -123,13 +123,18 @@ fn is_local_url(url: &reqwest::Url) -> bool {
     matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1"))
 }
 async fn send_service(kind: String, mut endpoint: reqwest::Url, payload: String, api_key: String, extra: Value) -> Result<Value, String> {
-    let body: Value = serde_json::from_str(&payload).map_err(|_| "服务请求格式无效。".to_string())?;
     let client = shared_client(is_local_url(&endpoint))?;
     let mut request = if kind == "mymemory" {
+        let body: Value = serde_json::from_str(&payload).map_err(|_| "服务请求格式无效。".to_string())?;
         let query: Vec<(&str, &str)> = ["q", "langpair", "de"].iter().filter_map(|key| body.get(key).and_then(Value::as_str).map(|value| (*key, value))).collect();
         endpoint.query_pairs_mut().extend_pairs(query);
         client.get(endpoint)
     } else {
+        // Forward raw JSON payload directly without parsing multi-MB OCR/image payloads into a Value DOM.
+        let trimmed = payload.trim_start();
+        if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+            return Err("服务请求格式无效。".to_string());
+        }
         client.post(endpoint).header("Content-Type", if kind == "tencent" { "application/json; charset=utf-8" } else { "application/json" }).body(payload)
     };
     if kind == "deepl" {
@@ -187,9 +192,9 @@ pub async fn translation_service_request(request_id: String, kind: String, endpo
     }
     run_registered(request_id, send_service(kind, url, payload, api_key, extra)).await
 }
-async fn send(endpoint: reqwest::Url, api_key: String, body: Value) -> Result<Value, String> {
+async fn send(endpoint: reqwest::Url, api_key: String, body_bytes: Vec<u8>) -> Result<Value, String> {
     let client = shared_client(is_local_url(&endpoint))?;
-    let mut request = client.post(endpoint).json(&body);
+    let mut request = client.post(endpoint).header("Content-Type", "application/json").body(body_bytes);
     if !api_key.is_empty() { request = request.bearer_auth(api_key); }
     let network_error = |error: reqwest::Error| if error.is_timeout() { "翻译请求超时，请稍后重试。".to_string() } else { "无法连接翻译服务，请检查地址和网络。".to_string() };
     let response = request.send().await.map_err(network_error)?;
@@ -199,10 +204,14 @@ async fn send(endpoint: reqwest::Url, api_key: String, body: Value) -> Result<Va
 #[tauri::command]
 pub async fn translation_request(request_id: String, endpoint: String, api_key: String, body: Value) -> Result<Value, String> {
     let url = validate_endpoint(&endpoint)?;
-    if request_id.len() > 80 || api_key.len() > 8192 || body.to_string().len() > 20_000_000 || !body.get("messages").is_some_and(Value::is_array) {
+    if request_id.len() > 80 || api_key.len() > 8192 || !body.get("messages").is_some_and(Value::is_array) {
         return Err("翻译请求无效或图片过大。".into());
     }
-    run_registered(request_id, send(url, api_key, body)).await
+    let body_bytes = serde_json::to_vec(&body).map_err(|_| "翻译请求格式无效。".to_string())?;
+    if body_bytes.len() > 20_000_000 {
+        return Err("翻译请求无效或图片过大。".into());
+    }
+    run_registered(request_id, send(url, api_key, body_bytes)).await
 }
 
 async fn run_registered<F: Future<Output = Result<Value, String>>>(request_id: String, operation: F) -> Result<Value, String> {

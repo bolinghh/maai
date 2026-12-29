@@ -284,6 +284,65 @@ fn is_allowed_cover_url(raw: &str) -> bool {
 }
 
 #[tauri::command]
+pub async fn save_metadata_cover_for_comics(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, crate::library_db::LibraryDb>,
+    url: String,
+    cover_id: String,
+    comic_ids: Vec<String>,
+) -> Result<i64, String> {
+    if !is_allowed_cover_url(&url) {
+        return Err("封面地址不受支持。".into());
+    }
+    if comic_ids.is_empty() {
+        return Err("没有需要更新封面的书目。".into());
+    }
+    let resp = http_client()?
+        .get(&url)
+        .send()
+        .await
+        .map_err(|_| "下载封面失败。".to_string())?;
+    if !resp.status().is_success() {
+        return Err("封面图片下载失败。".into());
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| "读取封面图片失败。".to_string())?;
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        return Err("封面图片无效或过大。".into());
+    }
+    let raw_bytes = bytes.to_vec();
+    let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        // Fast-path: if already compact JPEG/WebP under 180 KB, validate dimensions and write directly.
+        let mime = crate::library_db::sniff_image_mime(&raw_bytes);
+        if matches!(mime, "image/jpeg" | "image/webp") && raw_bytes.len() <= 180 * 1024 {
+            if let Ok(reader) = image::io::Reader::new(Cursor::new(&raw_bytes)).with_guessed_format() {
+                if let Ok((w, h)) = reader.into_dimensions() {
+                    if w > 0 && h > 0 && w <= 900 && h <= 1400 {
+                        return Ok(raw_bytes);
+                    }
+                }
+            }
+        }
+        let img = image::load_from_memory(&raw_bytes).map_err(|_| "封面图片格式无效。".to_string())?;
+        let thumb = img.thumbnail(360, 540).into_rgb8();
+        let mut cursor = Cursor::new(Vec::with_capacity(28 * 1024));
+        let mut encoder = JpegEncoder::new_with_quality(&mut cursor, 80);
+        encoder
+            .encode_image(&thumb)
+            .map_err(|_| "封面编码失败。".to_string())?;
+        Ok(cursor.into_inner())
+    })
+    .await
+    .map_err(|_| "封面处理任务异常。".to_string())??;
+
+    let rev = crate::library_db::write_cover_bytes(&app, &cover_id, &encoded)?;
+    crate::library_db::update_comics_cover_meta(&app, &db, &comic_ids, Some(&cover_id), rev)?;
+    Ok(rev)
+}
+
+#[tauri::command]
 pub async fn fetch_metadata_cover(url: String) -> Result<String, String> {
     if !is_allowed_cover_url(&url) {
         return Err("封面地址不受支持。".into());

@@ -152,7 +152,7 @@ const props = withDefaults(
     strokeWidth: 1.75,
     variant: 'line-duo',
     filled: false,
-    trigger: 'parent',
+    trigger: 'none',
   },
 )
 

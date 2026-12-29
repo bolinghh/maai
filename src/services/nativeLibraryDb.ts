@@ -93,7 +93,44 @@ export async function getNativeReadingSessions(): Promise<ReadingSession[]> {
   return invoke<ReadingSession[]>('library_get_sessions')
 }
 
+export interface PreparedFastOutcome {
+  status: 'ok' | 'password_required' | 'error'
+  sourcePath: string
+  generatedId: string
+  totalPages?: number
+  comicInfo?: ComicInfoMeta | null
+  error?: string | null
+}
+
+export interface ManifestRemapEntry {
+  comicId: string
+  oldRoot: string
+  newRoot: string
+}
+
 export async function prepareNativeImports(candidates: NativeBookCandidate[]): Promise<PreparedBookOutcome[]> {
   if (!candidates.length) return []
   return invoke<PreparedBookOutcome[]>('prepare_native_imports', { candidates })
+}
+
+export async function prepareNativeImportsFast(candidates: NativeBookCandidate[]): Promise<PreparedFastOutcome[]> {
+  if (!candidates.length) return []
+  return invoke<PreparedFastOutcome[]>('prepare_native_imports_fast', { candidates })
+}
+
+export async function extractNativeBookCover(params: {
+  comicId: string
+  sourcePath: string
+  kind: 'images' | 'archive'
+  firstPagePath?: string
+  coverId?: string
+  shareWithIds?: string[]
+  allowFolderCover?: boolean
+}): Promise<number> {
+  return invoke<number>('extract_book_cover', params)
+}
+
+export async function remapNativeManifestPrefix(remaps: ManifestRemapEntry[]): Promise<number> {
+  if (!remaps.length) return 0
+  return invoke<number>('library_remap_manifest_prefix', { remaps })
 }

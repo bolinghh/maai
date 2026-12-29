@@ -28,7 +28,7 @@ export const useTranslationSettings = defineStore('translationSettings', () => {
   let saved: {
     provider?: TranslationConfig['provider']; ocrEndpoint?: string; ocrDetector?: TranslationConfig['ocrDetector']; ocrRecognizer?: TranslationConfig['ocrRecognizer']; ocrInpainter?: TranslationConfig['ocrInpainter']
     ocrExecutionProvider?: TranslationConfig['ocrExecutionProvider']; endpoint?: string; model?: string; indexEndpoint?: string; indexModel?: string
-    jsonMode?: boolean; secretId?: string; region?: string; rememberCredentials?: boolean; autoTranslate?: boolean; prefetchNext?: boolean; defaultTypesetFont?: string; exportFormat?: 'webp' | 'jpeg' | 'png'
+    jsonMode?: boolean; secretId?: string; region?: string; rememberCredentials?: boolean; autoTranslate?: boolean; prefetchNext?: boolean; defaultTypesetFont?: string; exportFormat?: 'webp' | 'jpeg' | 'png'; styleProfile?: string
   } = {}
   try { saved = JSON.parse(localStorage.getItem('mangareader.translationSettings') || '{}') || {} } catch { /* defaults */ }
   const endpoint = ref(typeof saved.endpoint === 'string' ? saved.endpoint : '')
@@ -49,6 +49,7 @@ export const useTranslationSettings = defineStore('translationSettings', () => {
   const prefetchNext = ref(saved.prefetchNext === true)
   const defaultTypesetFont = ref(typeof saved.defaultTypesetFont === 'string' && saved.defaultTypesetFont ? saved.defaultTypesetFont : 'default')
   const exportFormat = ref<'webp' | 'jpeg' | 'png'>(saved.exportFormat === 'png' || saved.exportFormat === 'jpeg' || saved.exportFormat === 'webp' ? saved.exportFormat : 'webp')
+  const styleProfile = ref(typeof saved.styleProfile === 'string' ? saved.styleProfile : '')
   const email = ref('')
   const apiKey = ref('') // Deliberately kept out of localStorage/IndexedDB; optionally stored in OS keyring.
   const indexApiKey = ref('')
@@ -88,19 +89,19 @@ export const useTranslationSettings = defineStore('translationSettings', () => {
     }
   }
 
-  watch([provider, ocrEndpoint, ocrDetector, ocrRecognizer, ocrInpainter, ocrExecutionProvider, endpoint, model, indexEndpoint, indexModel, jsonMode, secretId, region, rememberCredentials, autoTranslate, prefetchNext, defaultTypesetFont, exportFormat], () => {
+  watch([provider, ocrEndpoint, ocrDetector, ocrRecognizer, ocrInpainter, ocrExecutionProvider, endpoint, model, indexEndpoint, indexModel, jsonMode, secretId, region, rememberCredentials, autoTranslate, prefetchNext, defaultTypesetFont, exportFormat, styleProfile], () => {
     try {
       localStorage.setItem('mangareader.translationSettings', JSON.stringify({
         provider: provider.value, ocrEndpoint: ocrEndpoint.value, ocrDetector: ocrDetector.value, ocrRecognizer: ocrRecognizer.value, ocrInpainter: ocrInpainter.value, ocrExecutionProvider: ocrExecutionProvider.value,
         endpoint: endpoint.value, model: model.value, indexEndpoint: indexEndpoint.value, indexModel: indexModel.value, jsonMode: jsonMode.value,
         secretId: secretId.value, region: region.value, rememberCredentials: rememberCredentials.value, autoTranslate: autoTranslate.value,
-        prefetchNext: prefetchNext.value, defaultTypesetFont: defaultTypesetFont.value, exportFormat: exportFormat.value,
+        prefetchNext: prefetchNext.value, defaultTypesetFont: defaultTypesetFont.value, exportFormat: exportFormat.value, styleProfile: styleProfile.value,
       }))
     } catch { /* still usable for this session */ }
   })
   return {
     provider, ocrEndpoint, ocrDetector, ocrRecognizer, ocrInpainter, ocrExecutionProvider, endpoint, model, indexEndpoint, indexModel, jsonMode,
-    apiKey, indexApiKey, secretId, region, email, rememberCredentials, autoTranslate, prefetchNext, defaultTypesetFont, exportFormat, ready,
+    apiKey, indexApiKey, secretId, region, email, rememberCredentials, autoTranslate, prefetchNext, defaultTypesetFont, exportFormat, styleProfile, ready,
     loadStoredCredentials, persistCredentials,
   }
 })

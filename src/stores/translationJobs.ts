@@ -8,6 +8,7 @@ import { recognizePageStage, translatePageStage, type RecognizedPageResult } fro
 import { backgroundPageSource } from '../services/backgroundPageSource'
 import { closeNativeReaderFiles } from '../services/nativeReader'
 import { validateTranslationConfig } from '../services/translationProviders'
+import type { Comic } from '../types'
 import type { TranslationConfig } from '../types/translation'
 
 type Status = 'queued' | 'running' | 'paused' | 'complete' | 'failed' | 'cancelled'
@@ -60,7 +61,7 @@ export const useTranslationJobs = defineStore('translationJobs', () => {
     const book = lib.comics.find(book => book.id === value.comicId)
     if (!book) { error.value = '漫画已从书库移除。'; return }
     if (!Number.isInteger(value.start) || !Number.isInteger(value.end) || value.start < 1 || value.end < value.start || value.end > value.total || value.end - value.start >= 10000) { error.value = '请输入有效的页码范围，一次最多 10,000 页。'; return }
-    const config: TranslationConfig = { provider: settings.provider, ocrEndpoint: settings.ocrEndpoint, ocrDetector: settings.ocrDetector, ocrRecognizer: settings.ocrRecognizer, ocrInpainter: settings.ocrInpainter, ocrExecutionProvider: settings.ocrExecutionProvider, endpoint: settings.provider === 'indextranslate' ? settings.indexEndpoint : settings.endpoint, model: settings.provider === 'indextranslate' ? settings.indexModel : settings.model, apiKey: settings.provider === 'indextranslate' ? settings.indexApiKey : settings.apiKey, secretId: settings.secretId, region: settings.region, email: settings.email, jsonMode: settings.jsonMode, sourceLanguage: value.sourceLanguage, targetLanguage: value.targetLanguage, readingDirection: value.readingDirection }
+    const config: TranslationConfig = { provider: settings.provider, ocrEndpoint: settings.ocrEndpoint, ocrDetector: settings.ocrDetector, ocrRecognizer: settings.ocrRecognizer, ocrInpainter: settings.ocrInpainter, ocrExecutionProvider: settings.ocrExecutionProvider, endpoint: settings.provider === 'indextranslate' ? settings.indexEndpoint : settings.endpoint, model: settings.provider === 'indextranslate' ? settings.indexModel : settings.model, apiKey: settings.provider === 'indextranslate' ? settings.indexApiKey : settings.apiKey, secretId: settings.secretId, region: settings.region, email: settings.email, styleProfile: settings.styleProfile || undefined, jsonMode: settings.jsonMode, sourceLanguage: value.sourceLanguage, targetLanguage: value.targetLanguage, readingDirection: value.readingDirection }
     try { validateTranslationConfig(config); if (config.provider === 'mymemory' && config.sourceLanguage === 'auto') throw new Error('MyMemory 需要指定原文语言。') } catch (cause) { error.value = (cause as Error).message; return }
     if (jobs.value.some(job => job.comicId === book.id && ['queued', 'running', 'paused'].includes(job.status))) { error.value = '此书已有未结束的任务，请继续或取消原任务。'; return }
     try { await setBookTranslationRetention(book.id, true) } catch { error.value = '无法保留此书译文，请检查本地存储空间后重试。'; return }
@@ -154,11 +155,80 @@ export const useTranslationJobs = defineStore('translationJobs', () => {
     job.status = 'cancelled'; job.pending = []; if (active?.id === id) active.control.abort(); snapshots.delete(id); await persist(job)
   }
   async function remove(id: string) { if (active?.id === id) return; const job = jobs.value.find(job => job.id === id); if (job && ['running', 'queued', 'paused'].includes(job.status)) return; await jobsDB.jobs.delete(id); jobs.value = jobs.value.filter(job => job.id !== id) }
+  async function enqueueSeries(books: Comic[], sourceLanguage = 'ja', targetLanguage = 'zh-Hans'): Promise<{ queued: number; skipped: number; error?: string }> {
+    await settings.loadStoredCredentials().catch(() => undefined)
+    const baseConfig: TranslationConfig = {
+      provider: settings.provider,
+      ocrEndpoint: settings.ocrEndpoint,
+      ocrDetector: settings.ocrDetector,
+      ocrRecognizer: settings.ocrRecognizer,
+      ocrInpainter: settings.ocrInpainter,
+      ocrExecutionProvider: settings.ocrExecutionProvider,
+      endpoint: settings.provider === 'indextranslate' ? settings.indexEndpoint : settings.endpoint,
+      model: settings.provider === 'indextranslate' ? settings.indexModel : settings.model,
+      apiKey: settings.provider === 'indextranslate' ? settings.indexApiKey : settings.apiKey,
+      secretId: settings.secretId,
+      region: settings.region,
+      email: settings.email,
+      styleProfile: settings.styleProfile || undefined,
+      jsonMode: settings.jsonMode,
+      sourceLanguage,
+      targetLanguage,
+      readingDirection: 'rtl',
+    }
+    try {
+      validateTranslationConfig(baseConfig)
+      if (baseConfig.provider === 'mymemory' && baseConfig.sourceLanguage === 'auto') throw new Error('MyMemory 需要指定原文语言。')
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : '翻译服务尚未配置完整。'
+      error.value = msg
+      return { queued: 0, skipped: books.length, error: msg }
+    }
+    let queued = 0
+    let skipped = 0
+    for (const book of books) {
+      const total = book.totalPages || 0
+      if (total < 1 || jobs.value.some(job => job.comicId === book.id && ['queued', 'running', 'paused'].includes(job.status))) {
+        skipped++
+        continue
+      }
+      const config: TranslationConfig = { ...baseConfig, readingDirection: book.pageDir || 'rtl' }
+      try { await setBookTranslationRetention(book.id, true) } catch { skipped++; continue }
+      const { apiKey: _key, secretId: _id, email: _email, ...publicConfig } = config
+      const job: TranslationJob = {
+        id: crypto.randomUUID(),
+        comicId: book.id,
+        title: book.title,
+        start: 1,
+        end: total,
+        total,
+        fingerprint: pageFingerprint(book, 0),
+        config: publicConfig,
+        status: 'queued',
+        done: [],
+        failed: {},
+        pending: Array.from({ length: total }, (_, index) => index),
+        current: null,
+        phase: '',
+        error: '',
+        updatedAt: Date.now(),
+      }
+      jobs.value.unshift(job)
+      snapshots.set(job.id, config)
+      await persist(job)
+      queued++
+    }
+    if (queued > 0) {
+      open.value = true
+      void pump()
+    }
+    return { queued, skipped }
+  }
   const clearListener = (event: Event) => {
     const id = (event as CustomEvent<string | null>).detail
     for (const job of jobs.value) if ((!id || job.comicId === id) && ['running', 'queued', 'paused'].includes(job.status)) void cancel(job.id)
   }
   translationCacheEvents.addEventListener('clear', clearListener)
   onScopeDispose(() => { disposed = true; translationCacheEvents.removeEventListener('clear', clearListener); active?.control.abort() })
-  return { jobs, open, draft, error, activeCount, revision, load, configure, start, pause, resume, cancel, remove }
+  return { jobs, open, draft, error, activeCount, revision, load, configure, start, enqueueSeries, pause, resume, cancel, remove }
 })

@@ -8,6 +8,7 @@ import { useReaderCore } from '../../composables/useReaderCore'
 import { useReadingSettings } from '../../stores/settings'
 import { sharpenCanvasInPlace } from '../../utils/sharpen'
 import { FenwickTree } from '../../utils/readerState'
+import { createTaskQueue } from '../../utils/taskQueue'
 import Icon from '../Icon.vue'
 import TranslationLayer from '../TranslationLayer.vue'
 import type { TranslationActivation, TranslationLayerState, TranslationRect, TranslationSelection } from '../../types/translation'
@@ -65,9 +66,14 @@ const rendered = reactive(new Set<number>())
 const loadingPage = reactive(new Set<number>())
 let io: IntersectionObserver | null = null
 let webtoonGeneration = 0
+let webtoonAbort = new AbortController()
 const webtoonTasks = new Map<number, any>()
+const webtoonQueue = createTaskQueue(2)
+const pageTextCache = new Map<number, string>()
 function cancelWebtoonRenders() {
   webtoonGeneration++
+  webtoonAbort.abort()
+  webtoonAbort = new AbortController()
   for (const task of webtoonTasks.values()) {
     try { task.cancel() } catch { /* already complete */ }
   }
@@ -291,24 +297,24 @@ async function renderPageTo(cv: HTMLCanvasElement, pageNum: number, token: numbe
   const page = await doc.getPage(pageNum + 1)
   throwIfAborted(signal)
   const buf = document.createElement('canvas')
+  let cachedInMap = false
   try {
-  const { canvas: base, dprVp, dpr } = await renderPageBitmap(page, buf, signal)
-  if (token !== spreadToken) return
-  // 离屏 base 位图 -> 可见 canvas: 放大到 dpr 尺寸, 与旧页瞬时替换, 无空白闪烁
-  cv.width = dprVp.width
-  cv.height = dprVp.height
-  cv.style.width = dprVp.width / dpr + 'px'
-  cv.style.height = dprVp.height / dpr + 'px'
-  cv.getContext('2d')!.drawImage(base, 0, 0, dprVp.width, dprVp.height)
-  displayedPages.set(cv === canvasL.value ? 0 : 1, pageNum)
-  // 写入缓存: 另存一份 base 分辨率副本(已含锐化), 供后续翻页命中
-  const cc = document.createElement('canvas')
-  cc.width = base.width
-  cc.height = base.height
-  cc.getContext('2d')!.drawImage(base, 0, 0)
-  pageCache.set(pageNum, { canvas: cc, key, dprVp, dpr, bytes: cc.width * cc.height * 4 })
-  evictCache()
-  } finally { buf.width = 0; buf.height = 0 }
+    const { canvas: base, dprVp, dpr } = await renderPageBitmap(page, buf, signal)
+    if (token !== spreadToken) return
+    // 离屏 base 位图 -> 可见 canvas: 放大到 dpr 尺寸, 与旧页瞬时替换, 无空白闪烁
+    cv.width = dprVp.width
+    cv.height = dprVp.height
+    cv.style.width = dprVp.width / dpr + 'px'
+    cv.style.height = dprVp.height / dpr + 'px'
+    cv.getContext('2d')!.drawImage(base, 0, 0, dprVp.width, dprVp.height)
+    displayedPages.set(cv === canvasL.value ? 0 : 1, pageNum)
+    // 直接移交 base 画布所有权进入缓存，免去一次全页离屏复制
+    pageCache.set(pageNum, { canvas: base, key, dprVp, dpr, bytes: base.width * base.height * 4 })
+    cachedInMap = true
+    evictCache()
+  } finally {
+    if (!cachedInMap) { buf.width = 0; buf.height = 0 }
+  }
 }
 // 后台预解码下一跨页: 布局变化时 prefetchToken 自增使旧任务作废, 避免把过期布局写入缓存
 function schedulePrefetch() {
@@ -512,6 +518,15 @@ function setMode(target: 'single' | 'double') {
 }
 
 // ---- webtoon scroll tracking ----
+function enqueueWebtoonPage(n: number) {
+  if (!doc || !pageRefs.value[n] || rendered.has(n) || loadingPage.has(n)) return
+  const generation = webtoonGeneration
+  void webtoonQueue.run(() => {
+    if (generation !== webtoonGeneration || Math.abs(n - currentIndex.value) > WEBTOON_KEEP + 1) return Promise.resolve()
+    return renderPage(n)
+  }, webtoonAbort.signal).catch(() => undefined)
+}
+
 function computeWebtoonIndex() {
   const el = webtoonEl.value
   if (!el) return
@@ -522,9 +537,11 @@ function computeWebtoonIndex() {
     if (pages[k].offsetTop <= probe) i = Number(pages[k].dataset.i)
     else break
   }
-  currentIndex.value = i
-  updateRenderWindow(i)
-  emitProgress()
+  if (i !== currentIndex.value) {
+    currentIndex.value = i
+    updateRenderWindow(i)
+    emitProgress()
+  }
 }
 function onScroll() {
   if (readMode.value !== 'webtoon' || !webtoonEl.value) return
@@ -611,8 +628,9 @@ watch([renderLo, renderHi], async () => {
   if (readMode.value !== 'webtoon') return
   await nextTick()
   observeRenderedPages()
-  for (const i of renderIndices.value) {
-    if (pageRefs.value[i]) void renderPage(i)
+  const ordered = [...renderIndices.value].sort((a, b) => Math.abs(a - currentIndex.value) - Math.abs(b - currentIndex.value))
+  for (const i of ordered) {
+    if (pageRefs.value[i]) enqueueWebtoonPage(i)
   }
 })
 
@@ -702,9 +720,17 @@ async function runFind() {
   try {
     for (let p = 1; p <= doc.numPages; p++) {
       if (token !== findToken) return
-      const page = await doc.getPage(p)
-      const content = await page.getTextContent()
-      const text = content.items.map((it: any) => it.str).join(' ')
+      const cachedText = pageTextCache.get(p)
+      let text: string
+      if (cachedText === undefined) {
+        const page = await doc.getPage(p)
+        const content = await page.getTextContent()
+        text = content.items.map((it: any) => it.str).join(' ')
+        pageTextCache.set(p, text)
+        try { page.cleanup?.() } catch { /* ignore */ }
+      } else {
+        text = cachedText
+      }
       const at = text.toLowerCase().indexOf(q)
       if (at >= 0) {
         const from = Math.max(0, at - 20)

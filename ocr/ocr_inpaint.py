@@ -24,19 +24,24 @@ def _resolve_lama_inputs(session, img_in, msk_in):
     return feed
 
 
-def inpaint_roi_lama(rgb, mask, patch_bounds=None, session=None):
-    """Run 512x512 LaMa ONNX on a square context ROI around mask; return RGB crop matching patch_bounds."""
+def inpaint_roi_lama(rgb, mask, patch_bounds=None, session=None, roi_origin=None):
+    """Run 512x512 LaMa ONNX on a square context ROI around mask; return RGB crop matching patch_bounds.
+
+    When `roi_origin=(ox, oy)` is supplied, `mask` is in local ROI coordinates anchored at `(ox, oy)`
+    so callers never have to allocate or scan a full-page mask per bubble.
+    """
     session = session or get_lama_session()
     if session is None:
         return None
 
     page_h, page_w = rgb.shape[:2]
+    ox, oy = roi_origin if roi_origin is not None else (0, 0)
     bin_mask = (mask > 0).astype(np.uint8)
     ys, xs = np.where(bin_mask > 0)
     if not len(xs):
         return None
 
-    mx1, my1, mx2, my2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    mx1, my1, mx2, my2 = ox + int(xs.min()), oy + int(ys.min()), ox + int(xs.max()) + 1, oy + int(ys.max()) + 1
     if patch_bounds is not None:
         bx1, by1, bx2, by2 = patch_bounds
         ux1, uy1, ux2, uy2 = min(mx1, bx1), min(my1, by1), max(mx2, bx2), max(my2, by2)
@@ -56,8 +61,16 @@ def inpaint_roi_lama(rgb, mask, patch_bounds=None, session=None):
     wy1 = min(wy1, uy1)
 
     crop_rgb = np.ascontiguousarray(rgb[wy1:wy2, wx1:wx2])
-    crop_mask = np.ascontiguousarray(bin_mask[wy1:wy2, wx1:wx2])
     ch, cw = crop_rgb.shape[:2]
+    if roi_origin is None:
+        crop_mask = np.ascontiguousarray(bin_mask[wy1:wy2, wx1:wx2])
+    else:
+        crop_mask = np.zeros((ch, cw), dtype=np.uint8)
+        mh, mw = bin_mask.shape[:2]
+        ix1, iy1 = max(wx1, ox), max(wy1, oy)
+        ix2, iy2 = min(wx2, ox + mw), min(wy2, oy + mh)
+        if ix2 > ix1 and iy2 > iy1:
+            crop_mask[iy1 - wy1:iy2 - wy1, ix1 - wx1:ix2 - wx1] = bin_mask[iy1 - oy:iy2 - oy, ix1 - ox:ix2 - ox]
     sq = max(ch, cw)
     if ch != sq or cw != sq:
         sq_rgb = cv2.copyMakeBorder(crop_rgb, 0, sq - ch, 0, sq - cw, cv2.BORDER_REFLECT_101)
