@@ -15,7 +15,7 @@ import { encodeTranslationFrame, throwIfAborted } from '../../utils/translationI
 
 const settings = useReadingSettings()
 
-const props = defineProps<{ comic: Comic; files: ReaderFile[]; initialPage?: number | null; translation?: TranslationLayerState; loupeActive?: boolean }>()
+const props = defineProps<{ comic: Comic; files: ReaderFile[]; initialPage?: number | null; translation?: TranslationLayerState; loupeActive?: boolean; stageFilter?: string; topbarVisible?: boolean }>()
 const emit = defineEmits<{
   (e: 'progress', p: { position: number; total: number }): void
   (e: 'ui-state', state: ReaderUiState): void
@@ -37,6 +37,7 @@ const {
   onUiState: (state) => emit('ui-state', state),
   onSwipeNext: () => next(),
   onSwipePrev: () => prev(),
+  pinchInWebtoon: true,
 })
 
 const root = ref<HTMLDivElement>()
@@ -408,12 +409,13 @@ function next() {
     webtoonEl.value?.scrollBy({ top: webtoonEl.value.clientHeight * 0.9, behavior: 'smooth' })
     return
   }
-  const step = mode.value === 'double' ? 2 : 1
-  if (idx.value < total.value - 1) {
-    idx.value = mode.value === 'double' && spreadOffset.value === 1 && idx.value === 0 ? Math.min(1, total.value - 1) : Math.min(idx.value + step, total.value - 1)
+  const lastBase = mode.value === 'double' ? alignDouble(total.value - 1) : total.value - 1
+  if (idx.value < lastBase) {
+    idx.value = mode.value === 'double' && spreadOffset.value === 1 && idx.value === 0
+      ? Math.min(1, total.value - 1)
+      : Math.min(idx.value + (mode.value === 'double' ? 2 : 1), lastBase)
     currentIndex.value = idx.value
-    tx.value = 0
-    ty.value = 0
+    resetZoom()
     renderSpreadFade()
     emitProgress()
   }
@@ -427,8 +429,7 @@ function prev() {
   if (idx.value > 0) {
     idx.value = mode.value === 'double' && spreadOffset.value === 1 && idx.value <= 1 ? 0 : Math.max(idx.value - step, 0)
     currentIndex.value = idx.value
-    tx.value = 0
-    ty.value = 0
+    resetZoom()
     renderSpreadFade()
     emitProgress()
   }
@@ -459,8 +460,7 @@ function goTo(n: number) {
     cancelWebtoonRenders()
     idx.value = mode.value === 'double' ? alignDouble(i) : i
     currentIndex.value = i
-    tx.value = 0
-    ty.value = 0
+    resetZoom()
     renderSpreadFade()
     emitProgress()
   }
@@ -630,7 +630,7 @@ onMounted(() => {
     })
   })
   if (root.value) ro.observe(root.value)
-  window.addEventListener('keydown', onFindKey)
+  window.addEventListener('keydown', onFindKey, true)
 })
 onBeforeUnmount(() => {
   spreadAbort.abort(); prefetchAbort.abort()
@@ -644,7 +644,7 @@ onBeforeUnmount(() => {
   if (zoomTimer) clearTimeout(zoomTimer)
   clearPageCache()
   doc?.destroy?.()
-  window.removeEventListener('keydown', onFindKey)
+  window.removeEventListener('keydown', onFindKey, true)
 })
 watch(scale, () => {
   if (scale.value === 1) {
@@ -683,6 +683,7 @@ watch(() => [settings.sharpenStrength, settings.sharpenRadius, settings.sharpenT
 // ---- 文本搜索 (pdfjs 文本层) ----
 // Ctrl/Cmd+F 打开; 逐页抽取文本匹配, 记录命中页+摘要, 可上一个/下一个跳转。
 const findOpen = ref(false)
+const findInput = ref<HTMLInputElement>()
 const findQuery = ref('')
 const findBusy = ref(false)
 const findResults = ref<{ page: number; snippet: string }[]>([])
@@ -728,6 +729,7 @@ function findStep(delta: number) {
 }
 function showFind() {
   findOpen.value = true
+  void nextTick(() => findInput.value?.focus())
 }
 function closeFind() {
   findOpen.value = false
@@ -735,8 +737,15 @@ function closeFind() {
   findBusy.value = false
 }
 function onFindKey(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
+  if (e.key === 'Escape' && findOpen.value) {
     e.preventDefault()
+    e.stopPropagation()
+    closeFind()
+    return
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'f' || e.key === 'F')) {
+    e.preventDefault()
+    e.stopPropagation()
     showFind()
   }
 }
@@ -867,8 +876,8 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
     @touchcancel.passive="onTouchEnd"
   >
     <!-- 加载 / 错误 -->
-    <div v-if="loading" class="grid h-full w-full place-items-center text-sm text-[color:var(--text-dim)]">正在加载 PDF…</div>
-    <div v-else-if="error" class="grid h-full w-full place-items-center px-6 text-center text-sm font-bold text-[color:var(--accent)]">{{ error }}</div>
+    <div v-if="loading" class="grid h-full w-full place-items-center text-sm text-[color:var(--stage-text-dim)]" role="status">正在加载 PDF…</div>
+    <div v-else-if="error" class="grid h-full w-full place-items-center px-6 text-center text-sm font-bold text-[color:var(--stage-text)]" role="alert">{{ error }}</div>
 
     <!-- 翻页模式 (单页 / 双页) -->
     <div
@@ -882,16 +891,17 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
     >
       <div
         class="flex max-h-full max-w-full items-center justify-center gap-1 select-none"
-        :class="[dragging ? 'cursor-grabbing' : scale > 1 ? 'cursor-grab' : '', mode === 'double' && dir === 'rtl' ? 'flex-row-reverse' : '']"
+        :class="[dragging ? 'cursor-grabbing' : (scale > 1 || fit === 'actual') ? 'cursor-grab' : '', mode === 'double' && dir === 'rtl' ? 'flex-row-reverse' : '']"
+        :style="{ transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transition: dragging ? 'none' : 'transform .25s cubic-bezier(.16,1,.3,1)', filter: stageFilter }"
       >
-        <div class="relative shrink-0" :style="{ transform: `translate(${tx}px, ${ty}px) scale(${scale}) rotate(${rotation}deg)`, transition: dragging ? 'none' : 'transform .25s cubic-bezier(.16,1,.3,1)' }">
+        <div class="relative shrink-0" :style="rotation ? { transform: `rotate(${rotation}deg)` } : undefined">
         <canvas
           ref="canvasL"
           class="block border border-white/10 shadow-2xl"
         />
         <TranslationLayer v-if="displayedPages.get(0) === idx && !loading" :page-index="idx" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" @block-delete="emit('translation-block-delete', $event)" @block-edit-done="emit('translation-block-edit-done')" />
         </div>
-        <div v-if="mode === 'double' && !(spreadOffset === 1 && idx === 0) && idx + 1 < total" class="relative shrink-0" :style="{ transform: `translate(${tx}px, ${ty}px) scale(${scale}) rotate(${rotation}deg)`, transition: dragging ? 'none' : 'transform .25s cubic-bezier(.16,1,.3,1)' }">
+        <div v-if="mode === 'double' && !(spreadOffset === 1 && idx === 0) && idx + 1 < total" class="relative shrink-0" :style="rotation ? { transform: `rotate(${rotation}deg)` } : undefined">
         <canvas
           ref="canvasR"
           class="block border border-white/10 shadow-2xl"
@@ -902,7 +912,7 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
     </div>
 
     <!-- Webtoon 竖向滚动模式 (#3: 仅窗口内挂载 canvas, 其余占位维持滚动) -->
-    <div v-else ref="webtoonEl" class="webtoon-scroll h-full w-full" @scroll="onScroll">
+    <div v-else ref="webtoonEl" class="webtoon-scroll h-full w-full" :style="stageFilter ? { filter: stageFilter } : undefined" @scroll="onScroll">
       <div class="mx-auto flex flex-col items-center gap-1 px-2 py-2" :style="{ maxWidth: `${Math.round(1000 * scale)}px` }">
         <div aria-hidden="true" class="w-full shrink-0" :style="{ height: `${topSpacerHeight}px` }" />
         <div
@@ -920,65 +930,77 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
           />
           <TranslationLayer v-if="rendered.has(pageIndex)" :page-index="pageIndex" :state="translation" :rotation="rotation" @select="emit('translation-select', $event)" @region="emit('translation-region', $event)" @typeset-move="emit('translation-typeset-move', $event)" @block-delete="emit('translation-block-delete', $event)" @block-edit-done="emit('translation-block-edit-done')" />
           </div>
-          <div v-if="loadingPage.has(pageIndex)" class="absolute inset-0 grid place-items-center text-xs text-[color:var(--text-dim)]">渲染中…</div>
+          <div v-if="loadingPage.has(pageIndex)" class="absolute inset-0 grid place-items-center text-xs text-[color:var(--stage-text-dim)]" role="status">渲染中…</div>
         </div>
         <div aria-hidden="true" class="w-full shrink-0" :style="{ height: `${bottomSpacerHeight}px` }" />
       </div>
     </div>
 
-    <!-- 文本搜索 (Ctrl/Cmd+F): 独立于上面的 v-if 链, 避免打断 v-else 邻接 -->
-    <button
-      v-if="!loading && !error"
-      class="pdf-find-trigger glass-bar"
-      title="查找文本 (Ctrl+F)"
-      aria-label="查找文本"
-      @click="showFind"
-    ><Icon name="search" :size="18" /></button>
-
-    <Transition name="view">
-      <div v-if="findOpen && !loading && !error" class="pdf-find absolute left-4 top-4 z-30 w-[min(92vw,420px)]">
-        <div class="card flex items-center gap-1.5 p-2">
-          <Icon name="search" :size="16" />
-          <input
-            v-model="findQuery"
-            class="min-w-0 flex-1 bg-transparent px-1 text-sm outline-none"
-            placeholder="在 PDF 中查找…"
-            aria-label="查找文本"
-            @keyup.enter="runFind"
-          />
-          <span class="shrink-0 px-1 text-xs tabular-nums text-[color:var(--text-dim)]">
-            {{ findBusy ? '搜索中…' : findResults.length ? (findIndex + 1) + '/' + findResults.length : findQuery ? '无结果' : '' }}
-          </span>
-          <button class="icon-button" title="上一个匹配" aria-label="上一个匹配" :disabled="!findResults.length" @click="findStep(-1)"><Icon name="chevron-up" :size="17" /></button>
-          <button class="icon-button" title="下一个匹配" aria-label="下一个匹配" :disabled="!findResults.length" @click="findStep(1)"><Icon name="chevron-down" :size="17" /></button>
-          <button class="icon-button" title="关闭查找" aria-label="关闭查找" @click="closeFind"><Icon name="x" :size="17" /></button>
-        </div>
-        <ul v-if="findResults.length" class="card mt-1 max-h-60 overflow-y-auto p-1">
-          <li v-for="(r, i) in findResults" :key="r.page + '-' + i">
-            <button
-              class="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[color:var(--wash)]"
-              :class="i === findIndex ? 'bg-[color:var(--wash)]' : ''"
-              @click="findIndex = i; goTo(r.page)"
-            >
-              <span class="shrink-0 text-xs font-semibold tabular-nums text-[color:var(--accent)]">P{{ r.page }}</span>
-              <span class="min-w-0 flex-1 truncate text-xs text-[color:var(--text-dim)]">{{ r.snippet }}</span>
-            </button>
-          </li>
-        </ul>
-      </div>
-    </Transition>
-
+    <!-- 文本搜索 (Ctrl/Cmd+F): Teleport 到 body, 避免被阅读器顶栏与点击翻页区压住 -->
     <Teleport to="body">
+      <button
+        v-if="!loading && !error && !findOpen"
+        type="button"
+        class="pdf-find-trigger glass-bar fixed z-[36]"
+        :style="{ top: topbarVisible ? '84px' : '16px', left: '16px' }"
+        title="查找文本 (Ctrl+F)"
+        aria-label="查找文本"
+        @click="showFind"
+      ><Icon name="search" :size="18" /></button>
+
+      <Transition name="view">
+        <div
+          v-if="findOpen && !loading && !error"
+          class="pdf-find fixed left-4 z-[36] w-[min(92vw,420px)] transition-[top] duration-200"
+          :style="{ top: topbarVisible ? '84px' : '16px' }"
+          @wheel.stop
+          @pointerdown.stop
+          @keydown.esc.stop.prevent="closeFind"
+        >
+          <div class="card flex items-center gap-1.5 p-2">
+            <Icon name="search" :size="16" />
+            <input
+              ref="findInput"
+              v-model="findQuery"
+              class="min-w-0 flex-1 bg-transparent px-1 text-sm outline-none"
+              placeholder="在 PDF 中查找…"
+              aria-label="查找文本"
+              @keyup.enter="!$event.isComposing && runFind()"
+            />
+            <span class="shrink-0 px-1 text-xs tabular-nums text-[color:var(--text-dim)]">
+              {{ findBusy ? '搜索中…' : findResults.length ? (findIndex + 1) + '/' + findResults.length : findQuery ? '无结果' : '' }}
+            </span>
+            <button type="button" class="icon-button" title="上一个匹配" aria-label="上一个匹配" :disabled="!findResults.length" @click="findStep(-1)"><Icon name="chevron-up" :size="17" /></button>
+            <button type="button" class="icon-button" title="下一个匹配" aria-label="下一个匹配" :disabled="!findResults.length" @click="findStep(1)"><Icon name="chevron-down" :size="17" /></button>
+            <button type="button" class="icon-button" title="关闭查找" aria-label="关闭查找" @click="closeFind"><Icon name="x" :size="17" /></button>
+          </div>
+          <ul v-if="findResults.length" class="card mt-1 max-h-60 overflow-y-auto p-1">
+            <li v-for="(r, i) in findResults" :key="r.page + '-' + i">
+              <button
+                type="button"
+                class="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[color:var(--wash)]"
+                :class="i === findIndex ? 'bg-[color:var(--wash)]' : ''"
+                @click="findIndex = i; goTo(r.page)"
+              >
+                <span class="shrink-0 text-xs font-semibold tabular-nums text-[color:var(--accent-text)]">P{{ r.page }}</span>
+                <span class="min-w-0 flex-1 truncate text-xs text-[color:var(--text-dim)]">{{ r.snippet }}</span>
+              </button>
+            </li>
+          </ul>
+        </div>
+      </Transition>
+
       <canvas
         v-if="loupeActive && loupePos"
         ref="loupeCanvas"
         aria-hidden="true"
-        class="reader-loupe pointer-events-none fixed z-50 rounded-full border-2 border-white/75 bg-[color:var(--stage)] shadow-2xl"
+        class="reader-loupe pointer-events-none fixed z-50 rounded-full border-2 border-white/85 ring-1 ring-black/45 bg-[color:var(--stage)] shadow-2xl"
         :style="{
           width: `${LOUPE_SIZE}px`,
           height: `${LOUPE_SIZE}px`,
           left: `${loupePos.left}px`,
           top: `${loupePos.top}px`,
+          filter: stageFilter,
         }"
       />
     </Teleport>

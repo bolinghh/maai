@@ -23,20 +23,22 @@ function fmt(bytes) {
   return `${bytes} B`
 }
 
-// Default cleanup keeps src-tauri/target/release/deps & dist-desktop/ocr-runtime so next build stays fast.
+// Default cleanup keeps src-tauri/target/release/deps, final Maai binaries, and dist-desktop/ocr-runtime.
 const targets = [
   'src-tauri/target/debug',
+  'src-tauri/target/x86_64-pc-windows-msvc',
   'src-tauri/target/release-fast/deps',
   'src-tauri/target/release-fast/build',
   'src-tauri/target/release-fast/.fingerprint',
   'src-tauri/target/release-fast/incremental',
+  'src-tauri/target/release/bundle/nsis/Manga Reader_0.1.0_x64-setup.exe',
   'src-tauri/target/release/bundle/nsis/MangaReader_0.1.0_x64-setup.exe',
   'src-tauri/target/release/bundle/nsis/Koma_0.1.0_x64-setup.exe',
-  'src-tauri/target/release/bundle/nsis/Maai_0.1.0_x64-setup.exe',
   'dist-desktop/mangareader-ocr',
   'dist-desktop/ocr-build',
   'dist',
   '.qa',
+  '.workbuddy',
   '.hypothesis',
   'ocr/__pycache__',
 ]
@@ -51,6 +53,9 @@ if (deep) {
     'src-tauri/target/release/nsis',
     'src-tauri/target/release/ocr',
     'src-tauri/target/release/ocr-runtime',
+    'src-tauri/target/release/libmangareader_lib.rlib',
+    'src-tauri/target/release/libmangareader_lib.d',
+    'src-tauri/target/release/mangareader_lib.d',
     'src-tauri/target/release/mangareader.pdb',
     'src-tauri/target/release/mangareader.d',
   )

@@ -356,7 +356,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
     try {
       await saveTranslationCache(updated)
       await syncRecognitionBlocks(updated, nextBlocks)
-      notice.value = '词条位置已更新。'; error.value = ''
+      notice.value = '对白位置已更新。'; error.value = ''
     } catch {
       error.value = '位置未能保存到本地缓存。'
     }
@@ -371,7 +371,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
       const { key: _k, comicId: _c, recordKey: _r, pageIndex: _p, blockId: _b, source: _s, layoutRect: _l, ...others } = existing
       const hasOtherEdits = Object.values(others).some(v => v !== undefined)
       await updateTypesetting(pageIndex, blockId, hasOtherEdits ? { layoutRect: undefined } : null)
-      notice.value = '已恢复词条原始位置。'
+      notice.value = '已恢复对白原始位置。'
       return
     }
     if (!target.originalRect) return
@@ -389,7 +389,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
     try {
       await saveTranslationCache(updated)
       await syncRecognitionBlocks(updated, nextBlocks)
-      notice.value = '已恢复词条原始位置。'; error.value = ''
+      notice.value = '已恢复对白原始位置。'; error.value = ''
     } catch {
       error.value = '位置重置未能保存到本地缓存。'
     }
@@ -416,7 +416,7 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
       await saveTranslationCache(updated)
       await syncRecognitionBlocks(updated, nextBlocks)
       if (edit) await resetTypesettingEdit(edit.key)
-      notice.value = '已删除 1 条译文词条。'; error.value = ''
+      notice.value = '已删除 1 条对白。'; error.value = ''
     } catch {
       error.value = '删除未能保存到本地缓存。'
     }
@@ -441,9 +441,9 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
       await saveTranslationCache(updated)
       await syncRecognitionBlocks(updated, nextBlocks)
       if (snap.edit) await saveTypesettingEdit(snap.edit)
-      notice.value = '已恢复刚才删除的词条。'; error.value = ''
+      notice.value = '已恢复刚才删除的对白。'; error.value = ''
     } catch {
-      error.value = '词条恢复未能保存到本地缓存。'
+      error.value = '对白恢复未能保存到本地缓存。'
     }
   }
   async function clearCache() {
@@ -461,6 +461,9 @@ export function useTranslation(comic: () => Comic, reader: Ref<ReaderController 
     if (enabled.value) { toggle(); return true }
     return false
   }
+  watch([configOpen, glossaryOpen], ([cfg, glos]) => {
+    if (cfg || glos) active.value = null
+  })
   watch([() => comic().id, currentPage, () => JSON.stringify([settings.provider, settings.ocrEndpoint, settings.ocrDetector, settings.ocrInpainter, settings.ocrExecutionProvider, settings.endpoint, settings.model, settings.region, sourceLanguage.value, targetLanguage.value, direction(), comic().autoCrop, glossaryHash.value])], (now, old) => {
     cancel(); cacheRead?.abort(); active.value = null; selecting.value = false; editingBlockId.value = null; error.value = ''; notice.value = ''; pendingRetry = null
     if (old && now[0] !== old[0]) {

@@ -349,7 +349,11 @@ def _borderless_lama_geometry(group, rgb, vertical, angle, raw_mask, patch_budge
     if patch_budget is not None and "lama_remaining" in patch_budget:
         patch_budget["lama_remaining"] -= 1
 
-    local_mask = inpaint_roi[ry1 - oy1:ry2 - oy1, rx1 - ox1:rx2 - ox1] > 0
+    local_mask_u8 = inpaint_roi[ry1 - oy1:ry2 - oy1, rx1 - ox1:rx2 - ox1]
+    patch_polys = [[[pt[0] - rx1, pt[1] - ry1] for pt in points] for points in polygons]
+    ocr_inpaint.clean_white_balloon_residue(repaired_rgb, local_mask_u8, patch_polys)
+
+    local_mask = local_mask_u8 > 0
     clean_pixels = repaired_rgb[local_mask] if np.any(local_mask) else repaired_rgb.reshape(-1, 3)
     clean_bg_rgb = np.median(clean_pixels, axis=0)
     if float(np.linalg.norm(fg_rgb - clean_bg_rgb)) < 90.0:
@@ -522,6 +526,8 @@ def bubble_geometry(group, rgb, labels, dark_labels=None, vertical=False, angle=
         repaired_rgb = ocr_inpaint.inpaint_roi_lama(rgb, inpaint_full, patch_bounds=(rx1, ry1, rx2, ry2), session=lama_session)
         if repaired_rgb is not None:
             used_lama = True
+            patch_polys = [[[pt[0] - lx1, pt[1] - ly1] for pt in points] for points in polys_roi]
+            ocr_inpaint.clean_white_balloon_residue(repaired_rgb, inpaint_roi[ly1:ly2, lx1:lx2], patch_polys)
             if patch_budget is not None and "lama_remaining" in patch_budget:
                 patch_budget["lama_remaining"] -= 1
 

@@ -51,4 +51,4 @@ onBeforeUnmount(() => {
   if (canvas) canvas.width = 0
 })
 </script>
-<template><div ref="container" class="absolute inset-0 pointer-events-none" /><span v-if="error" class="absolute bottom-1 left-1 bg-white text-black text-xs p-1" role="status">{{ error }}</span></template>
+<template><div ref="container" class="absolute inset-0 pointer-events-none" /><span v-if="error" class="absolute bottom-1.5 left-1.5 max-w-[calc(100%-12px)] rounded-md border border-[color:var(--danger)]/40 bg-[color:var(--danger-soft)] px-2 py-1 text-xs font-medium text-[color:var(--danger)] shadow-sm" role="status">{{ error }}</span></template>

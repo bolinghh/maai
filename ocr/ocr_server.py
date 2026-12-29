@@ -176,12 +176,32 @@ def decode_image(value):
         raise ValueError("Image too large")
     raw = base64.b64decode(encoded, validate=True)
     arr = np.frombuffer(raw, dtype=np.uint8)
-    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if bgr is None or bgr.ndim != 3 or bgr.shape[0] < 1 or bgr.shape[1] < 1:
+    decoded = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
+    if decoded is None or decoded.ndim not in (2, 3) or decoded.shape[0] < 1 or decoded.shape[1] < 1:
         raise ValueError("Invalid image data")
-    if bgr.shape[0] * bgr.shape[1] > 4_500_000:
+    if decoded.shape[0] * decoded.shape[1] > 4_500_000:
         raise ValueError("Image dimensions exceed the OCR limit")
-    return _RgbImage(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    if decoded.dtype == np.uint16:
+        decoded = (decoded >> 8).astype(np.uint8)
+    elif decoded.dtype != np.uint8:
+        decoded = np.clip(decoded, 0, 255).astype(np.uint8)
+    if decoded.ndim == 2:
+        rgb = cv2.cvtColor(decoded, cv2.COLOR_GRAY2RGB)
+    elif decoded.shape[2] == 2:
+        # Grayscale + alpha (LA PNG): composite onto white background to preserve transparency.
+        gray = decoded[:, :, 0].astype(np.float32)
+        alpha = decoded[:, :, 1].astype(np.float32) / 255.0
+        comp = np.clip(np.round(gray * alpha + 255.0 * (1.0 - alpha)), 0, 255).astype(np.uint8)
+        rgb = cv2.cvtColor(comp, cv2.COLOR_GRAY2RGB)
+    elif decoded.shape[2] == 4:
+        # BGRA PNG: composite onto white background to avoid turning transparent pixels black.
+        bgr_f = decoded[:, :, :3].astype(np.float32)
+        alpha = decoded[:, :, 3:4].astype(np.float32) / 255.0
+        comp_bgr = np.clip(np.round(bgr_f * alpha + 255.0 * (1.0 - alpha)), 0, 255).astype(np.uint8)
+        rgb = cv2.cvtColor(comp_bgr, cv2.COLOR_BGR2RGB)
+    else:
+        rgb = cv2.cvtColor(decoded[:, :, :3], cv2.COLOR_BGR2RGB)
+    return _RgbImage(np.ascontiguousarray(rgb))
 
 
 def recognize(body):

@@ -11,7 +11,11 @@ import {
   setTranslationCacheLimits,
   translationCacheEvents,
 } from '../services/translationCache'
-import { confirmDialog } from '../composables/useDialog'
+import { choiceDialog } from '../composables/useDialog'
+import { useToast } from '../composables/useToast'
+import UiSelect from './ui/UiSelect.vue'
+
+const toast = useToast()
 
 const props = defineProps<{ books: Comic[]; lockedBookIds: string[]; initialBookId?: string }>()
 const selected = ref(props.initialBookId || props.books[0]?.id || '')
@@ -19,6 +23,11 @@ const limits = ref({ ...DEFAULT_TRANSLATION_CACHE_LIMITS })
 const retained = ref(false), busy = ref(false), message = ref(''), error = ref('')
 const importInput = ref<HTMLInputElement>()
 const book = computed(() => props.books.find(value => value.id === selected.value))
+const bookOptions = computed(() =>
+  props.books.length
+    ? props.books.map((item) => ({ value: item.id, label: item.title }))
+    : [{ value: '', label: '书架中还没有漫画', disabled: true }],
+)
 const locked = computed(() => props.lockedBookIds.includes(selected.value))
 let generation = 0
 async function refresh() {
@@ -36,7 +45,7 @@ async function run(action: () => Promise<void>, success: string) {
   if (busy.value) return
   const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
   busy.value = true; message.value = ''; error.value = ''
-  try { await action(); message.value = success }
+  try { await action(); message.value = success; if (success) toast.success(success) }
   catch (cause) { error.value = cause instanceof Error ? cause.message : '操作失败，请检查本地存储空间后重试。' }
   finally {
     busy.value = false
@@ -75,15 +84,18 @@ async function onImportFile(event: Event) {
     error.value = '译文文件不是有效的 JSON 格式。'
     return
   }
-  const replace = await confirmDialog({
-    title: '导入译文方式',
-    message: `准备将译文导入到《${current.title}》。是否先清空此书现有译文再导入？（选“取消”将改为按页合并，选“确认”则覆盖现有译文）`,
+  const choice = await choiceDialog({
+    title: '选择导入方式',
+    message: `准备将译文导入到《${current.title}》。请选择“合并导入”（保留未冲突页面）或“覆盖导入”（先清空现有译文与嵌字调整）。`,
     confirmText: '覆盖导入',
-    cancelText: '合并导入',
+    secondaryText: '合并导入',
+    cancelText: '取消',
+    danger: true,
   })
+  if (choice === 'cancel') return
   let summary = ''
   await run(async () => {
-    const res = await importBookTranslations(current, parsed, replace ? 'replace' : 'merge')
+    const res = await importBookTranslations(current, parsed, choice === 'confirm' ? 'replace' : 'merge')
     summary = `已导入 ${res.pages} 页译文、${res.recognitions} 页识别与 ${res.typesetting} 条嵌字调整，并已设为保留。`
   }, '')
   if (summary && !error.value) message.value = summary
@@ -95,12 +107,10 @@ async function onImportFile(event: Event) {
   <details class="mt-4 border-b border-[color:var(--line)] pb-4">
     <summary class="cursor-pointer py-2 font-semibold">译文保存与导入导出</summary>
     <p class="translation-muted mt-2">批量翻译或导入译文会自动保留此书的全部结果。保留的书不受普通缓存容量限制，直到取消保留、清除缓存或移出书架。</p>
-    <label class="mt-4 block text-sm">选择漫画
-      <select v-model="selected" class="translation-input mt-2" :disabled="busy || !books.length">
-        <option v-if="!books.length" value="">书库中还没有漫画</option>
-        <option v-for="item in books" :key="item.id" :value="item.id">{{ item.title }}</option>
-      </select>
-    </label>
+    <div class="mt-4 block text-sm">
+      <span class="block">选择漫画</span>
+      <UiSelect v-model="selected" :options="bookOptions" aria-label="选择漫画" trigger-class="mt-2" :disabled="busy || !books.length" />
+    </div>
     <div class="translation-row mt-3 flex-wrap">
       <button type="button" class="comic-btn" :aria-pressed="retained" :disabled="busy || !book || locked" @click="toggleRetention">{{ retained ? '取消保留此书' : '保留此书全部译文' }}</button>
       <button type="button" class="comic-btn" :disabled="busy || !book" @click="download">导出此书译文</button>

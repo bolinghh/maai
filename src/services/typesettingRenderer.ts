@@ -62,7 +62,28 @@ export const CJK_H2V: Record<string, string> = {
 
 export const ROTATED_VERTICAL_CHARS = new Set(['ー', '―', '-', '−', '~'])
 
-const CLOSING_VERTICAL_PUNCT = new Set(['︶', '︸', '︺', '︼', '︾', '﹀', '﹂', '﹄', '﹈', '︒', '︐', '︕', '︖', '︔', '︓', '⋮', '︙'])
+// Keep opening punctuation with the following character and closing/small-kana punctuation with the preceding character.
+const OPEN_PUNCT = new Set([...'「『（〔［【〈《“‘([{﹁﹃︵︷︹︻︽︿﹇'])
+const CLOSE_PUNCT = new Set([
+  ...'」』）〕］】〉》”’)]}、。，．！？：；,.!?;:%％…‥ー〜～ぁぃぅぇぉっゃゅょァィゥェォッャュョ',
+  ...'﹂﹄︶︸︺︼︾﹀﹈︐︑︒︓︔︕︖︙⋮︰︱︲︴',
+])
+const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u3000-\u303f\uff01-\uff60\ufe10-\ufe4f]/
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+
+interface TextUnit {
+  gap: string
+  word: string
+}
+
+interface LayoutItem {
+  gap: string
+  word: string
+  width: number
+  gapWidth: number
+  newPara: boolean
+  forcedOwnLine: boolean
+}
 
 export function compactSpecialSymbols(text: string) {
   return text.replace(/\.\.\./g, '…').replace(/\.\./g, '…')
@@ -91,61 +112,241 @@ export function loadDialogueFont() {
   }).catch(error => { fontReady = undefined; throw error })
 }
 
-const WORD_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'word' })
-
-function segmentParagraph(paragraph: string): string[][] {
-  const result: string[][] = []
-  for (const { segment } of WORD_SEGMENTER.segment(paragraph)) {
-    result.push([...segment])
-  }
-  return result
-}
-
-export function wrapDialogue(text: string, width: number, measure: (value: string) => number) {
-  const lines: string[] = []
-  for (const paragraph of text.replace(/\r/g, '').split('\n')) {
-    let line = ''
-    for (const { segment } of WORD_SEGMENTER.segment(paragraph)) {
-      if (line && measure(line + segment) <= width) { line += segment; continue }
-      if (line) { lines.push(line.trimEnd()); line = '' }
-      for (const char of [...segment]) {
-        if (line && measure(line + char) > width) { lines.push(line.trimEnd()); line = '' }
-        if (line || char.trim()) line += char
+function splitHorizontalUnits(paragraph: string): TextUnit[] {
+  const units: TextUnit[] = []
+  let word = ''
+  let lastChar = ''
+  let gap = ''
+  for (const { segment: ch } of GRAPHEME_SEGMENTER.segment(paragraph.trim())) {
+    if (/^\s+$/.test(ch)) {
+      if (word) {
+        units.push({ gap, word })
+        word = ''
+        lastChar = ''
+      }
+      gap = ch === '　' ? '　' : ' '
+      continue
+    }
+    const first = [...ch][0] ?? ch
+    if (word && !OPEN_PUNCT.has(lastChar) && !CLOSE_PUNCT.has(first)) {
+      if (CJK_CHAR_RE.test(lastChar) || CJK_CHAR_RE.test(first) || OPEN_PUNCT.has(first)) {
+        units.push({ gap, word })
+        gap = ''
+        word = ''
       }
     }
-    lines.push(line.trimEnd())
+    word += ch
+    lastChar = first
+  }
+  if (word) units.push({ gap, word })
+  return units
+}
+
+function splitVerticalUnits(paragraph: string, maxCap: number): string[] {
+  const rawUnits: string[] = []
+  let word = ''
+  let lastChar = ''
+  for (const ch of [...paragraph]) {
+    if (ch === ' ' || ch === '\t') continue
+    const mapped = mapVerticalChar(ch)
+    if (word && !OPEN_PUNCT.has(lastChar) && !CLOSE_PUNCT.has(mapped)) {
+      rawUnits.push(word)
+      word = ''
+    }
+    word += mapped
+    lastChar = mapped
+  }
+  if (word) rawUnits.push(word)
+  if (maxCap < 1) return rawUnits
+  const units: string[] = []
+  for (const unit of rawUnits) {
+    const chars = [...unit]
+    if (chars.length <= maxCap) {
+      units.push(unit)
+    } else {
+      for (let i = 0; i < chars.length; i += maxCap) {
+        units.push(chars.slice(i, i + maxCap).join(''))
+      }
+    }
+  }
+  return units
+}
+
+function safeMeasure(measure: (value: string) => number, value: string): number {
+  const width = measure(value)
+  return Number.isFinite(width) && width > 0 ? width : 0
+}
+
+function balanceUniformParagraph(units: TextUnit[], limit: number, measure: (value: string) => number): string[] {
+  if (!units.length) return ['']
+  const effectiveLimit = Math.max(1e-3, limit)
+  const widths = units.map(unit => safeMeasure(measure, unit.word))
+  const gaps = units.map((unit, idx) => (idx > 0 && unit.gap ? safeMeasure(measure, unit.gap) : 0))
+  let totalWidth = 0
+  for (let i = 0; i < units.length; i++) totalWidth += widths[i]! + gaps[i]!
+  if (totalWidth <= effectiveLimit) {
+    return [units.map((u, idx) => (idx > 0 ? u.gap : '') + u.word).join('')]
+  }
+
+  const n = units.length
+  const costLines = new Int32Array(n + 1)
+  const costWaste = new Float64Array(n + 1)
+  const starts = new Int32Array(n)
+
+  for (let i = 0; i < n; i++) {
+    let lineWidth = 0
+    let bestLines = Infinity
+    let bestWaste = Infinity
+    let bestStart = i
+    for (let j = i; j >= 0; j--) {
+      lineWidth += widths[j]!
+      if (j < i) lineWidth += gaps[j + 1]!
+      if (lineWidth > effectiveLimit && j < i) break
+      const lines = costLines[j]! + 1
+      const diff = effectiveLimit - lineWidth
+      const waste = costWaste[j]! + diff * diff
+      if (lines < bestLines || (lines === bestLines && waste < bestWaste)) {
+        bestLines = lines
+        bestWaste = waste
+        bestStart = j
+      }
+    }
+    costLines[i + 1] = bestLines
+    costWaste[i + 1] = bestWaste
+    starts[i] = bestStart
+  }
+
+  const rows: string[] = []
+  let end = n
+  while (end > 0) {
+    const start = starts[end - 1]!
+    let row = units[start]!.word
+    for (let k = start + 1; k < end; k++) row += units[k]!.gap + units[k]!.word
+    rows.push(row)
+    end = start
+  }
+  return rows.reverse()
+}
+
+function balanceVariableCapacities(items: LayoutItem[], capacities: number[]): string[] | null {
+  const n = items.length
+  const k = capacities.length
+  if (!n) return ['']
+  if (!k) return null
+
+  let minTotal = 0
+  let maxCap = 0
+  let totalCap = 0
+  for (const item of items) minTotal += item.width
+  for (const cap of capacities) {
+    if (cap > maxCap) maxCap = cap
+    if (cap > 0) totalCap += cap
+  }
+  if (minTotal > totalCap + 1e-6) return null
+  for (const item of items) {
+    if (!item.forcedOwnLine && item.width > maxCap + 1e-6) return null
+  }
+
+  const dp: Float64Array[] = Array.from({ length: k + 1 }, () => new Float64Array(n + 1).fill(Infinity))
+  const starts: Int32Array[] = Array.from({ length: k + 1 }, () => new Int32Array(n + 1).fill(-1))
+  dp[0]![0] = 0
+
+  for (let r = 1; r <= k; r++) {
+    const cap = capacities[r - 1]!
+    if (cap <= 0) continue
+    const prevDp = dp[r - 1]!
+    const curDp = dp[r]!
+    const curStarts = starts[r]!
+    for (let i = 1; i <= n; i++) {
+      let lineWidth = 0
+      let bestWaste = Infinity
+      let bestStart = -1
+      for (let j = i - 1; j >= 0; j--) {
+        if (j < i - 1 && (items[j + 1]!.newPara || items[j]!.forcedOwnLine)) break
+        lineWidth += items[j]!.width
+        if (j < i - 1) lineWidth += items[j + 1]!.gapWidth
+        if (lineWidth > cap + 1e-6) break
+        const prev = prevDp[j]!
+        if (prev === Infinity) continue
+        const ratio = (cap - lineWidth) / cap
+        const waste = prev + ratio * ratio
+        if (waste < bestWaste) {
+          bestWaste = waste
+          bestStart = j
+        }
+      }
+      curDp[i] = bestWaste
+      curStarts[i] = bestStart
+    }
+    if (curDp[n]! < Infinity) {
+      const rows: string[] = []
+      let end = n
+      for (let lineIdx = r; lineIdx >= 1; lineIdx--) {
+        const start = starts[lineIdx]![end]!
+        if (start < 0) return null
+        if (items[start]!.forcedOwnLine) {
+          rows.push('')
+        } else {
+          let row = items[start]!.word
+          for (let m = start + 1; m < end; m++) row += items[m]!.gap + items[m]!.word
+          rows.push(row)
+        }
+        end = start
+      }
+      return rows.reverse()
+    }
+  }
+  return null
+}
+
+function wrapHorizontalParagraphs(paragraphs: TextUnit[][], width: number, measure: (value: string) => number): string[] {
+  const limit = Number.isFinite(width) && width > 0 ? width : 1
+  const lines: string[] = []
+  for (const units of paragraphs) {
+    lines.push(...balanceUniformParagraph(units, limit, measure))
   }
   return lines
 }
 
-export function wrapDialogueVertical(text: string, maxColHeights: number | number[], charStep: number): string[] | null {
-  if (charStep <= 0) return null
-  const getHeight = (colIdx: number) => Array.isArray(maxColHeights) ? maxColHeights[colIdx] : maxColHeights
-  const columns: string[] = []
-  let colIdx = 0
+export function wrapDialogue(text: string, width: number, measure: (value: string) => number) {
+  const paragraphs = text.replace(/\r\n?/g, '\n').split('\n').map(splitHorizontalUnits)
+  return wrapHorizontalParagraphs(paragraphs, width, measure)
+}
 
-  for (const paragraph of compactSpecialSymbols(text).replace(/\r/g, '').split('\n')) {
-    const chars = [...paragraph].filter(ch => ch !== ' ' && ch !== '\t').map(mapVerticalChar)
-    if (!chars.length) {
-      if (getHeight(colIdx) === undefined) return null
+export function wrapDialogueVertical(text: string, maxColHeights: number | number[], charStep: number): string[] | null {
+  if (!Number.isFinite(charStep) || charStep <= 0) return null
+  const paragraphs = compactSpecialSymbols(text).replace(/\r\n?/g, '\n').split('\n')
+
+  if (Array.isArray(maxColHeights)) {
+    const caps = maxColHeights.map(h => (Number.isFinite(h) ? Math.floor(h / charStep) : 0))
+    const maxCap = caps.reduce((m, c) => Math.max(m, c), 0)
+    if (maxCap < 1) return null
+    const items: LayoutItem[] = []
+    for (const para of paragraphs) {
+      const units = splitVerticalUnits(para, maxCap)
+      if (!units.length) {
+        items.push({ gap: '', word: '', width: 0, gapWidth: 0, newPara: true, forcedOwnLine: true })
+        continue
+      }
+      units.forEach((word, idx) => {
+        items.push({ gap: '', word, width: [...word].length, gapWidth: 0, newPara: idx === 0, forcedOwnLine: false })
+      })
+    }
+    return balanceVariableCapacities(items, caps)
+  }
+
+  if (!Number.isFinite(maxColHeights)) return null
+  const cap = Math.floor(maxColHeights / charStep)
+  if (cap < 1) return null
+  const columns: string[] = []
+  for (const para of paragraphs) {
+    const units = splitVerticalUnits(para, cap)
+    if (!units.length) {
       columns.push('')
-      colIdx++
       continue
     }
-    let idx = 0
-    while (idx < chars.length) {
-      const colHeight = getHeight(colIdx)
-      if (colHeight === undefined || colHeight < charStep) return null
-      const cap = Math.max(1, Math.floor(colHeight / charStep))
-      let take = Math.min(cap, chars.length - idx)
-      if (idx + take < chars.length && CLOSING_VERTICAL_PUNCT.has(chars[idx + take]!) && take > 1) {
-        const nextHeight = getHeight(colIdx + 1)
-        if (nextHeight !== undefined && nextHeight >= charStep * 2) take--
-      }
-      columns.push(chars.slice(idx, idx + take).join(''))
-      idx += take
-      colIdx++
-    }
+    const textUnits: TextUnit[] = units.map(word => ({ gap: '', word }))
+    columns.push(...balanceUniformParagraph(textUnits, cap, word => [...word].length))
   }
   return columns
 }
@@ -190,34 +391,31 @@ export function polygonVerticalSpan(poly: TranslationPoint[], xLeft: number, xRi
   return span ? { top: span[0], bottom: span[1], height: span[2] } : null
 }
 
-function wrapHorizontalToWidths(paragraphs: string[][][], widths: number[], measure: (value: string) => number): string[] | null {
-  const lines: string[] = []
-  let lineIdx = 0
-  for (const segments of paragraphs) {
-    let line = ''
-    let maxW = widths[lineIdx]
-    if (maxW === undefined) return null
-    for (const chars of segments) {
-      const seg = chars.join('')
-      if (line && measure(line + seg) <= maxW) { line += seg; continue }
-      if (line) {
-        lines.push(line.trimEnd()); line = ''; lineIdx++; maxW = widths[lineIdx]
-        if (maxW === undefined) return null
-      }
-      for (const char of chars) {
-        if (line && measure(line + char) > maxW) {
-          lines.push(line.trimEnd()); line = ''; lineIdx++; maxW = widths[lineIdx]
-          if (maxW === undefined) return null
-        }
-        if (!line && !char.trim()) continue
-        if (measure(line + char) > maxW) return null
-        line += char
-      }
+function wrapHorizontalToWidths(paragraphs: TextUnit[][], widths: number[], measure: (value: string) => number): string[] | null {
+  const items: LayoutItem[] = []
+  for (const units of paragraphs) {
+    if (!units.length) {
+      items.push({ gap: '', word: '', width: 0, gapWidth: 0, newPara: true, forcedOwnLine: true })
+      continue
     }
-    lines.push(line.trimEnd())
-    lineIdx++
+    units.forEach((unit, idx) => {
+      items.push({
+        gap: idx > 0 ? unit.gap : '',
+        word: unit.word,
+        width: safeMeasure(measure, unit.word),
+        gapWidth: idx > 0 && unit.gap ? safeMeasure(measure, unit.gap) : 0,
+        newPara: idx === 0,
+        forcedOwnLine: false,
+      })
+    })
   }
-  return lines.length <= widths.length ? lines : null
+  const lines = balanceVariableCapacities(items, widths)
+  if (!lines || lines.length > widths.length) return null
+  const startRow = Math.floor((widths.length - lines.length) / 2)
+  for (let i = 0; i < lines.length; i++) {
+    if (safeMeasure(measure, lines[i]!) > widths[startRow + i]! + 1e-3) return null
+  }
+  return lines
 }
 
 function attemptContourLayout(
@@ -225,7 +423,7 @@ function attemptContourLayout(
   polyPx: TranslationPoint[],
   centerPx: { x: number; y: number },
   text: string,
-  preSegmented: string[][][] | null,
+  preHorizontalUnits: TextUnit[][] | null,
   measureCached: (value: string) => number,
   size: number,
   vertical: boolean,
@@ -285,7 +483,7 @@ function attemptContourLayout(
   const leading = size * lineHeight
   const pad = Math.max(2, pageWidth * 0.0025)
   const maxLines = Math.min(24, Math.floor((maxY - minY) / leading))
-  const segs = preSegmented || text.replace(/\r/g, '').split('\n').map(segmentParagraph)
+  const paragraphs = preHorizontalUnits || text.replace(/\r\n?/g, '\n').split('\n').map(splitHorizontalUnits)
   for (let k = 1; k <= maxLines; k++) {
     const top0 = centerPx.y - (k * leading) / 2
     const spans: { left: number; right: number; width: number; y: number }[] = []
@@ -297,7 +495,7 @@ function attemptContourLayout(
       spans.push({ ...span, y: yTop + leading / 2 })
     }
     if (!valid) continue
-    const lines = wrapHorizontalToWidths(segs, spans.map(s => s.width), measureCached)
+    const lines = wrapHorizontalToWidths(paragraphs, spans.map(s => s.width), measureCached)
     if (!lines || lines.length > k) continue
     const startRow = Math.floor((k - lines.length) / 2)
     const slots = lines.map((lineText, idx) => {
@@ -358,6 +556,8 @@ export function planTypesetting(
     const minimum = Math.max(1, width * .008)
     const maximum = Math.max(minimum, Math.min(width * .045, (vertical ? polyBoxW : polyBoxH) / lineHeight))
 
+    const preHorizontalUnits = vertical ? null : text.replace(/\r\n?/g, '\n').split('\n').map(splitHorizontalUnits)
+
     const attemptRect = (size: number, measureCached: (v: string) => number) => {
       if (vertical) {
         const colAdvance = size * lineHeight
@@ -369,13 +569,12 @@ export function planTypesetting(
         return { size, lines: cols, rect, contourFitted: false as const }
       }
       ctx.font = resolveTypesettingFont(fontFamily, fontWeight, size)
-      const lines = wrapDialogue(text, w, measureCached)
+      const lines = wrapHorizontalParagraphs(preHorizontalUnits!, w, measureCached)
       return lines.length * size * lineHeight <= h && lines.every(line => measureCached(line) <= w)
         ? { size, lines, rect, contourFitted: false as const }
         : null
     }
 
-    const preSegmented = vertical ? null : text.replace(/\r/g, '').split('\n').map(segmentParagraph)
     const widthMemo = new Map<string, number>()
     const attempt = (size: number): { size: number; lines: string[]; rect: TranslationRect; slots?: TypesettingSlot[]; contourFitted: boolean } | null => {
       const fontSpec = resolveTypesettingFont(fontFamily, fontWeight, size)
@@ -390,7 +589,7 @@ export function planTypesetting(
         return cached
       }
       if (polyPx) {
-        const contourFit = attemptContourLayout(ctx, polyPx, centerPx, text, preSegmented, measureCached, size, vertical, width, height, fontFamily, fontWeight, lineHeight)
+        const contourFit = attemptContourLayout(ctx, polyPx, centerPx, text, preHorizontalUnits, measureCached, size, vertical, width, height, fontFamily, fontWeight, lineHeight)
         if (contourFit) return { size, lines: contourFit.lines, rect: contourFit.rect, slots: contourFit.slots, contourFitted: true }
       }
       return attemptRect(size, measureCached)

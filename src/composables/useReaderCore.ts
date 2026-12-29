@@ -59,22 +59,32 @@ export function useReaderCore(options: {
   let pinchDist = 0, pinchActive = false
   const pinchSpan = (touches: TouchList) => Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY)
 
+  function clampPan(nextTx: number, nextTy: number) {
+    const bound = Math.max(window.innerWidth || 1200, window.innerHeight || 900) * Math.max(1, scale.value)
+    return {
+      x: Math.max(-bound, Math.min(bound, nextTx)),
+      y: Math.max(-bound, Math.min(bound, nextTy)),
+    }
+  }
+
   function onDown(e: PointerEvent) {
     if (pinchActive) return
     sx = e.clientX; sy = e.clientY; stx = tx.value; sty = ty.value; sType = e.pointerType
-    if (scale.value > 1) { dragging.value = true; (e.target as HTMLElement).setPointerCapture(e.pointerId) }
+    if (scale.value > 1 || fit.value === 'actual') { dragging.value = true; (e.target as HTMLElement).setPointerCapture(e.pointerId) }
   }
   function onMove(e: PointerEvent) {
     if (!dragging.value || pinchActive) return
-    tx.value = stx + e.clientX - sx; ty.value = sty + e.clientY - sy
+    const clamped = clampPan(stx + e.clientX - sx, sty + e.clientY - sy)
+    tx.value = clamped.x; ty.value = clamped.y
   }
   function onUp(e?: PointerEvent) {
     if (dragging.value) { dragging.value = false; return }
     if (!e || (sType !== 'touch' && sType !== 'pen')) return
     const dx = e.clientX - sx, dy = e.clientY - sy
     if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-      if (dx < 0) options.onSwipeNext()
-      else options.onSwipePrev()
+      const swipeLeftIsNext = dir.value === 'ltr'
+      if (dx < 0) (swipeLeftIsNext ? options.onSwipeNext() : options.onSwipePrev())
+      else (swipeLeftIsNext ? options.onSwipePrev() : options.onSwipeNext())
     }
   }
   function onTouchStart(e: TouchEvent) {
@@ -91,7 +101,7 @@ export function useReaderCore(options: {
     if (readMode.value === 'webtoon') webtoonScale.value = clampReaderScale(webtoonScale.value * factor)
     else {
       scale.value = clampReaderScale(scale.value * factor)
-      if (scale.value === 1) { tx.value = 0; ty.value = 0 }
+      if (scale.value <= 1 && fit.value !== 'actual') { tx.value = 0; ty.value = 0 }
     }
   }
   function onTouchEnd(e: TouchEvent) {

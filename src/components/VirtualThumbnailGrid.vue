@@ -9,6 +9,7 @@ const scroller = ref<HTMLElement | null>(null)
 const width = ref(800)
 const scrollTop = ref(0)
 const viewportHeight = ref(600)
+const mounted = ref(false)
 const urls = reactive(new Map<number, string>())
 const loading = reactive(new Map<number, number>())
 const ROW_HEIGHT = 172
@@ -30,7 +31,6 @@ let controller = new AbortController()
 let ro: ResizeObserver | undefined
 let scrollRaf = 0
 let loadTimer: number | undefined
-let initialLoaded = false
 
 async function loadVisible() {
   const my = ++generation
@@ -45,22 +45,23 @@ async function loadVisible() {
   let next = 0
   await Promise.all(Array.from({ length: Math.min(3, pages.length) }, async () => {
     while (next < pages.length && !control.signal.aborted) {
-    const page = pages[next++]!
-    if (urls.has(page)) continue
-    loading.set(page, my)
-    try {
-      const url = await provider.get(page, control.signal)
-      if (my === generation && !control.signal.aborted) urls.set(page, url)
-    } catch (error: any) {
-      if (error?.name !== 'AbortError') console.warn('Thumbnail failed', page, error)
-    } finally {
-      if (loading.get(page) === my) loading.delete(page)
-    }
+      const page = pages[next++]!
+      if (urls.has(page)) continue
+      loading.set(page, my)
+      try {
+        const url = await provider.get(page, control.signal)
+        if (my === generation && !control.signal.aborted) urls.set(page, url)
+      } catch (error: any) {
+        if (error?.name !== 'AbortError') console.warn('Thumbnail failed', page, error)
+      } finally {
+        if (loading.get(page) === my) loading.delete(page)
+      }
     }
   }))
 }
 
 function scheduleLoadVisible(immediate = false) {
+  if (!mounted.value) return
   window.clearTimeout(loadTimer)
   loadTimer = undefined
   if (immediate) {
@@ -84,13 +85,9 @@ function onScroll() {
 }
 
 watch(visiblePages, () => {
-  if (!initialLoaded) {
-    initialLoaded = true
-    scheduleLoadVisible(true)
-  } else {
-    scheduleLoadVisible(false)
-  }
-}, { immediate: true })
+  scheduleLoadVisible(false)
+})
+
 // provider 换新(换书/文件重解析)时, 旧 provider 已 revoke 其 blob URL; 必须清空本地缓存,
 // 否则 loadVisible 见 key 已存在会跳过重取, 于是渲染出已失效的 blob URL -> 裂图。
 watch(
@@ -101,21 +98,27 @@ watch(
     scheduleLoadVisible(true)
   },
 )
+
 onMounted(async () => {
   await nextTick()
   const el = scroller.value
-  if (!el) return
-  width.value = el.clientWidth
-  viewportHeight.value = el.clientHeight
-  const currentRow = Math.floor(Math.max(0, props.current - 1) / columns.value)
-  el.scrollTop = Math.max(0, currentRow * ROW_HEIGHT - el.clientHeight / 3)
-  onScroll()
-  ro = new ResizeObserver(() => {
-    width.value = el.clientWidth
-    viewportHeight.value = el.clientHeight
-  })
-  ro.observe(el)
+  if (el) {
+    width.value = el.clientWidth || 800
+    viewportHeight.value = el.clientHeight || 600
+    const currentRow = Math.floor(Math.max(0, props.current - 1) / columns.value)
+    const targetTop = Math.max(0, currentRow * ROW_HEIGHT - viewportHeight.value / 3)
+    el.scrollTop = targetTop
+    scrollTop.value = targetTop
+    ro = new ResizeObserver(() => {
+      width.value = el.clientWidth || 800
+      viewportHeight.value = el.clientHeight || 600
+    })
+    ro.observe(el)
+  }
+  mounted.value = true
+  scheduleLoadVisible(true)
 })
+
 onBeforeUnmount(() => {
   generation++
   if (scrollRaf) cancelAnimationFrame(scrollRaf)
@@ -133,14 +136,16 @@ onBeforeUnmount(() => {
       <button
         v-for="pageIndex in visiblePages"
         :key="pageIndex"
-        class="group relative h-40 overflow-hidden border bg-[color:var(--surface-2)] text-[color:var(--text-dim)]"
-        :class="current === pageIndex + 1 ? 'border-[color:var(--accent)] ring-2 ring-[color:var(--accent)]/30' : 'border-[color:var(--line)]'"
+        type="button"
+        class="group relative h-40 overflow-hidden rounded-md border bg-[color:var(--surface-2)] text-[color:var(--text-dim)]"
+        :class="current === pageIndex + 1 ? 'border-[color:var(--accent)] ring-2 ring-[color:var(--accent)]/35' : 'border-[color:var(--line)]'"
         :aria-label="`跳转到第 ${pageIndex + 1} 页`"
+        :aria-current="current === pageIndex + 1 ? 'page' : undefined"
         @click="emit('jump', pageIndex + 1)"
       >
         <img v-if="urls.get(pageIndex)" :src="urls.get(pageIndex)" alt="" class="h-full w-full object-contain" />
         <span v-else class="grid h-full place-items-center text-xs">{{ loading.has(pageIndex) ? '生成中…' : '暂无预览' }}</span>
-        <span class="absolute bottom-1 right-1 bg-black/75 px-1.5 py-0.5 text-[11px] text-white">{{ pageIndex + 1 }}</span>
+        <span class="absolute bottom-1 right-1 rounded bg-[color:var(--scrim)] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-[color:var(--stage-text)]">{{ pageIndex + 1 }}</span>
       </button>
     </div>
     <div :style="{ height: `${bottomHeight}px` }" aria-hidden="true" />

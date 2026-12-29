@@ -8,12 +8,30 @@ import LibrarySidebar from './LibrarySidebar.vue'
 import SeriesCard from './SeriesCard.vue'
 import { useOverlayFocus } from '../composables/useOverlayFocus'
 import Icon from './Icon.vue'
-import { focusFirst, trapFocus, navigateMenu } from '../utils/focus'
-import { alertDialog, confirmDialog } from '../composables/useDialog'
+import UiSelect from './ui/UiSelect.vue'
+import UiDropdownMenu, { type DropdownMenuEntry } from './ui/UiDropdownMenu.vue'
+import { useToast } from '../composables/useToast'
+
+const toast = useToast()
+const sortOptions = [
+  { value: 'recent', label: '最近阅读' },
+  { value: 'imported', label: '最近导入' },
+  { value: 'title', label: '标题' },
+  { value: 'progress', label: '进度' },
+  { value: 'series', label: '系列顺序' },
+]
+const editMetaSourceOptions = [
+  { value: 'bangumi', label: 'Bangumi' },
+  { value: 'anilist', label: 'AniList' },
+]
+const seriesPickValue = ref('')
+import { focusFirst, trapFocus } from '../utils/focus'
+import { alertDialog, confirmDialog, useDialogState } from '../composables/useDialog'
 import { nativeAvailable, type NativeBookCandidate } from '../services/nativeFiles'
 import { clearNativeReaderCache, getNativeCacheStats, listenNativeSourceChanges, unwatchNativeLibraryRoot, watchNativeLibraryRoot, writeNativeComicInfo, type NativeCacheStats } from '../services/nativeReader'
 import { fetchMetadataCover, searchMangaMetadata, type MetadataCandidate, type MetadataSource } from '../services/metadata'
 const SeriesDetailDialog = defineAsyncComponent(() => import('./SeriesDetailDialog.vue').then(m => m.default))
+const CommandPalette = defineAsyncComponent(() => import('./CommandPalette.vue').then(m => m.default))
 defineOptions({ name: 'LibraryView' })
 import { pickNativeDirectory } from '../services/nativeFiles'
 import { sourceIssueLabel } from '../utils/library'
@@ -62,14 +80,25 @@ const fileInput = ref<HTMLInputElement>()
 const relinkFolderInput = ref<HTMLInputElement>()
 const relinkFileInput = ref<HTMLInputElement>()
 const relinkId = ref<string>()
-const archiveInput = ref<HTMLInputElement>()
 const batchInput = ref<HTMLInputElement>()
-const importOpen = ref(false)
-const manageOpen = ref(false)
 const importError = ref('')
 const importReport = ref<ImportResult | null>(null)
 const restoreInput = ref<HTMLInputElement>()
 const dragActive = ref(false)
+let dragDepth = 0
+function onDragEnter(event: DragEvent) {
+  if (!event.dataTransfer?.types?.includes('Files')) return
+  dragDepth++
+  dragActive.value = true
+}
+function onDragLeave() {
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) dragActive.value = false
+}
+function resetDrag() {
+  dragDepth = 0
+  dragActive.value = false
+}
 const healthOpen = ref(false)
 const cacheStats = ref<NativeCacheStats>({ bytes: 0, files: 0, limitBytes: 0 })
 function loadWatchedRoots(): string[] {
@@ -168,10 +197,16 @@ const selected = ref<Set<string>>(new Set())
 const lastSelectedId = ref<string | null>(null)
 const multiChapterSeries = computed(() => seriesGroups.value.filter((g) => g.count > 1))
 
-function toggleSeriesSelection(event: Event) {
-  const select = event.target as HTMLSelectElement
-  const name = select.value
-  select.value = ''
+const seriesPickOptions = computed(() => [
+  { value: '', label: '按合集勾选…' },
+  ...multiChapterSeries.value.map((g) => ({
+    value: g.series,
+    label: `${g.comics.every((c) => selected.value.has(c.id)) ? '✓ ' : ''}${g.series}（${g.count} 话）`,
+  })),
+])
+
+function toggleSeriesSelection(name: string) {
+  seriesPickValue.value = ''
   if (!name) return
   const group = multiChapterSeries.value.find((g) => g.series === name)
   if (!group) return
@@ -570,22 +605,6 @@ async function onFiles(e: Event) {
   }
 }
 
-async function onArchive(e: Event) {
-  const fl = (e.target as HTMLInputElement).files
-  if (!fl || !fl.length) return
-  importing.value = true
-  try {
-    importError.value = ''
-    acceptImportResult(await lib.importArchive(fl[0]), true)
-  } catch (err) {
-    console.error(err)
-    importError.value = '压缩包无法读取，请确认文件未损坏且格式受支持。'
-  } finally {
-    importing.value = false
-    ;(e.target as HTMLInputElement).value = ''
-  }
-}
-
 async function onBatch(e: Event) {
   const fl = (e.target as HTMLInputElement).files
   if (!fl || !fl.length) return
@@ -603,7 +622,7 @@ async function onBatch(e: Event) {
 }
 
 async function onDrop(event: DragEvent) {
-  dragActive.value = false
+  resetDrag()
   const files = event.dataTransfer?.files
   if (!files?.length) return
   importing.value = true
@@ -765,7 +784,9 @@ async function applyBatchEdit() {
   batchEditOpen.value = false
   batchAddTags.value = ''
   batchSeries.value = ''
+  toast.success(`已更新 ${ids.length} 本漫画的元数据`)
 }
+const commandOpen = ref(false)
 const sidebarOpen = ref(false)
 const sidebarRoot = ref<HTMLElement>()
 const sidebarMedia = window.matchMedia('(min-width: 1024px)')
@@ -775,8 +796,39 @@ function updateSidebar(event: MediaQueryListEvent) {
   wideSidebar.value = event.matches
   if (event.matches) sidebarOpen.value = false
 }
-onMounted(() => sidebarMedia.addEventListener('change', updateSidebar))
-onBeforeUnmount(() => sidebarMedia.removeEventListener('change', updateSidebar))
+const dialogState = useDialogState()
+const searchField = ref<HTMLInputElement>()
+function onLibraryKey(e: KeyboardEvent) {
+  const target = e.target as HTMLElement | null
+  const typing = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+    if (dialogState.visible) return
+    e.preventDefault()
+    commandOpen.value = !commandOpen.value
+    return
+  }
+  if (!typing && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '/' && !libraryModalOpen.value && !dialogState.visible) {
+    e.preventDefault()
+    searchField.value?.focus()
+    return
+  }
+  if (e.key === 'Escape' && selecting.value && !libraryModalOpen.value && !dialogState.visible && !sidebarOpen.value) {
+    e.preventDefault()
+    clearSelection()
+  }
+}
+onMounted(() => {
+  sidebarMedia.addEventListener('change', updateSidebar)
+  window.addEventListener('keydown', onLibraryKey)
+  window.addEventListener('blur', resetDrag)
+  window.addEventListener('dragend', resetDrag)
+})
+onBeforeUnmount(() => {
+  sidebarMedia.removeEventListener('change', updateSidebar)
+  window.removeEventListener('keydown', onLibraryKey)
+  window.removeEventListener('blur', resetDrag)
+  window.removeEventListener('dragend', resetDrag)
+})
 const shelfNames = { all: '全部漫画', unread: '未开始', reading: '阅读中', completed: '已完成', favorite: '收藏', 'source-issues': '来源异常' }
 const shelfTitle = computed(() => shelfNames[lib.shelfFilter])
 const seriesPanelId = (series: string) => `series-${encodeURIComponent(series)}`
@@ -787,21 +839,125 @@ function collapseSeries(series: string) {
   nextTick(() => trigger?.focus())
 }
 const manageTrigger = ref<HTMLButtonElement>()
-const importMenu = ref<HTMLElement>()
-const manageMenu = ref<HTMLElement>()
-useOverlayFocus(importOpen, importMenu)
-useOverlayFocus(manageOpen, manageMenu)
+const importMenuItems = computed<DropdownMenuEntry[]>(() => {
+  if (nativeSupported) {
+    return [
+      { type: 'label', label: '导入到书架' },
+      {
+        type: 'item',
+        icon: 'file-text',
+        label: '导入漫画文件',
+        description: 'PDF · CBZ / CBR / 7z · EPUB · 图片',
+        action: () => { void onNativeFiles() },
+      },
+      {
+        type: 'item',
+        icon: 'folder-open',
+        label: '导入文件夹 / 批量扫描',
+        description: '单话图片目录或递归扫描整套漫画目录',
+        action: () => { void onNativeDirectory() },
+      },
+      { type: 'separator' },
+      {
+        type: 'item',
+        icon: 'scan-line',
+        label: '管理自动监听书库目录',
+        description: '配置常驻书库路径与来源体检',
+        action: () => { void openHealthCenter() },
+      },
+      { type: 'hint', text: '提示：也可直接拖拽文件或文件夹到书架导入' },
+    ]
+  }
+  return [
+    { type: 'label', label: '导入到书架' },
+    {
+      type: 'item',
+      icon: 'file-text',
+      label: '导入漫画文件',
+      description: 'PDF · CBZ / CBR / ZIP · 图片',
+      action: () => fileInput.value?.click(),
+    },
+    {
+      type: 'item',
+      icon: 'folder-open',
+      label: '导入图片文件夹',
+      description: '选择漫画图片所在目录',
+      action: () => { if (fsaSupported) void onFsaDir(); else folderInput.value?.click() },
+    },
+    {
+      type: 'item',
+      icon: 'layers',
+      label: '批量扫描目录',
+      description: '递归扫描目录中的全部漫画',
+      action: () => { if (fsaSupported) void onScan(); else batchInput.value?.click() },
+    },
+    { type: 'hint', text: '提示：也可直接拖拽文件或压缩包到书架导入' },
+  ]
+})
+
+const manageMenuItems = computed<DropdownMenuEntry[]>(() => {
+  const items: DropdownMenuEntry[] = [
+    {
+      type: 'item',
+      icon: 'list-checks',
+      label: '批量管理',
+      disabled: !lib.comics.length,
+      action: () => { selecting.value = true },
+    },
+    { type: 'separator' },
+    {
+      type: 'item',
+      icon: 'download',
+      label: '备份书库数据',
+      disabled: !lib.comics.length,
+      action: () => { void exportBackup() },
+    },
+    {
+      type: 'item',
+      icon: 'upload',
+      label: '恢复书库数据',
+      action: () => restoreInput.value?.click(),
+    },
+    { type: 'separator' },
+  ]
+  if (nativeSupported) {
+    items.push({
+      type: 'item',
+      icon: 'scan-line',
+      label: '来源健康中心',
+      action: () => { void openHealthCenter() },
+    })
+  }
+  items.push(
+    {
+      type: 'item',
+      icon: 'bar-chart',
+      label: '阅读统计',
+      action: () => { void openStats() },
+    },
+    { type: 'separator' },
+    {
+      type: 'item',
+      icon: 'trash-2',
+      label: '清空书架',
+      danger: true,
+      disabled: !lib.comics.length,
+      action: () => { void clearShelf() },
+    },
+  )
+  return items
+})
 const healthDialog = ref<HTMLElement>()
 const editDialog = ref<HTMLElement>()
 const statsDialog = ref<HTMLElement>()
 const batchEditDialog = ref<HTMLElement>()
-const libraryModalOpen = computed(() => bookmarksOpen.value || healthOpen.value || editOpen.value || statsOpen.value || batchEditOpen.value || seriesDetailOpen.value || translationJobs.open)
+const libraryModalOpen = computed(() => commandOpen.value || bookmarksOpen.value || healthOpen.value || editOpen.value || statsOpen.value || batchEditOpen.value || seriesDetailOpen.value || translationJobs.open || dialogState.visible)
 for (const [visible, root] of [[bookmarksOpen, bookmarkDialog], [healthOpen, healthDialog], [editOpen, editDialog], [statsOpen, statsDialog], [batchEditOpen, batchEditDialog]] as const) {
   let opener: HTMLElement | null = null
   watch(visible, async (open) => {
     if (open) {
       const active = document.activeElement as HTMLElement | null
-      opener = active?.closest('[role="menu"]') ? manageTrigger.value || null : active
+      opener = active?.closest('.library-toolbar [role="menu"]') ? manageTrigger.value || null : active
       await nextTick()
       if (visible.value) focusFirst(root.value)
     } else {
@@ -832,88 +988,51 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
     <header class="library-toolbar">
       <button class="icon-button sidebar-toggle" aria-label="打开侧栏" :aria-expanded="sidebarOpen" @click="sidebarOpen = true"><Icon name="columns-2" :size="20" /></button>
       <h1>{{ shelfTitle }}</h1>
-      <label class="search-field library-search" for="library-search"><Icon name="search" :size="17" /><input id="library-search" :value="searchInput" type="search" aria-label="搜索漫画" placeholder="搜索书名…" @input="onSearchInput" /></label>
+      <label class="search-field library-search" for="library-search">
+        <Icon name="search" :size="17" />
+        <input id="library-search" ref="searchField" :value="searchInput" type="search" aria-label="搜索书名、系列、作者或标签" placeholder="搜索书名、系列、作者或标签…" @input="onSearchInput" />
+        <button type="button" class="library-search-kbd" title="打开命令面板 (Ctrl+K)" aria-label="打开命令面板" @click.stop.prevent="commandOpen = true">Ctrl K</button>
+      </label>
       <nav class="library-actions" aria-label="书库操作">
-        <div class="relative">
-          <button type="button" class="comic-btn comic-btn--accent" aria-haspopup="menu" :aria-expanded="importOpen" @click="importOpen = !importOpen; manageOpen = false"><Icon name="plus" :size="17" />导入<Icon name="chevron-down" :size="14" /></button>
-          <Transition name="library-menu"><div v-if="importOpen" class="import-menu absolute right-0 top-full z-50 mt-2 w-64" role="menu" ref="importMenu" @keydown="navigateMenu($event, importMenu)" @keydown.esc.stop.prevent="importOpen = false">
-            <button v-if="nativeSupported" class="import-menu__item" role="menuitem" @click="importOpen = false; onNativeFiles()">
-              <Icon name="file-text" :size="18" /> 选择本机文件
-            </button>
-            <button v-if="nativeSupported" class="import-menu__item" role="menuitem" @click="importOpen = false; onNativeDirectory()">
-              <Icon name="image" :size="18" /> 导入图片文件夹
-            </button>
-            <div v-if="nativeSupported" class="my-1 border-t border-[color:var(--line)]" />
-            <button v-else class="import-menu__item" role="menuitem" @click="importOpen = false; folderInput?.click()">
-              <Icon name="image" :size="18" /> 导入图片文件夹
-            </button>
-            <button class="import-menu__item" role="menuitem" @click="importOpen = false; fileInput?.click()">
-              <Icon name="file-text" :size="18" /> 导入 PDF 或图片
-            </button>
-            <button class="import-menu__item" role="menuitem" @click="importOpen = false; archiveInput?.click()">
-              <Icon name="file-archive" :size="18" /> 导入 CBZ / CBR
-            </button>
-            <button v-if="!nativeSupported" class="import-menu__item" role="menuitem" @click="importOpen = false; batchInput?.click()">
-              <Icon name="layers" :size="18" /> 批量导入文件夹
-            </button>
-            <div v-if="fsaSupported && !nativeSupported" class="my-1 border-t border-[color:var(--line)]" />
-            <button v-if="fsaSupported && !nativeSupported" class="import-menu__item" role="menuitem" @click="importOpen = false; onScan()">
-              <Icon name="scan-line" :size="18" /> 扫描目录建库
-            </button>
-            <button v-if="fsaSupported && !nativeSupported" class="import-menu__item" role="menuitem" @click="importOpen = false; onFsaDir()">
-              <Icon name="folder-up" :size="18" /> 系统目录导入
-            </button>
-          </div></Transition>
-        </div>
-        <div class="relative">
-          <button ref="manageTrigger" type="button" class="icon-button" title="书库管理" aria-label="书库管理" aria-haspopup="menu" :aria-expanded="manageOpen" @click="manageOpen = !manageOpen; importOpen = false"><Icon name="more-horizontal" :size="20" /></button>
-          <Transition name="library-menu"><div v-if="manageOpen" class="import-menu absolute right-0 top-full z-50 mt-2 w-52" role="menu" ref="manageMenu" @keydown="navigateMenu($event, manageMenu)" @keydown.esc.stop.prevent="manageOpen = false">
-            <button class="import-menu__item" role="menuitem" :disabled="!lib.comics.length" @click="manageOpen = false; selecting = true">
-              <Icon name="list-checks" :size="18" /> 批量管理
-            </button>
-            <button class="import-menu__item" role="menuitem" :disabled="!lib.comics.length" @click="manageOpen = false; exportBackup()">
-              <Icon name="download" :size="18" /> 备份书库数据
-            </button>
-            <button class="import-menu__item" role="menuitem" @click="manageOpen = false; restoreInput?.click()">
-              <Icon name="upload" :size="18" /> 恢复书库数据
-            </button>
-            <button v-if="nativeSupported" class="import-menu__item" role="menuitem" @click="manageOpen = false; openHealthCenter()">
-              <Icon name="scan-line" :size="18" /> 来源健康中心
-            </button>
-            <button class="import-menu__item" role="menuitem" @click="manageOpen = false; openStats()">
-              <Icon name="bar-chart" :size="18" /> 阅读统计
-            </button>
-            <button class="import-menu__item text-[color:var(--danger)]" role="menuitem" :disabled="!lib.comics.length" @click="manageOpen = false; clearShelf()">
-              <Icon name="trash-2" :size="18" /> 清空书架
-            </button>
-          </div></Transition>
-        </div>
+        <UiDropdownMenu :items="importMenuItems" content-class="w-72">
+          <button type="button" class="comic-btn comic-btn--accent" aria-label="导入漫画">
+            <Icon name="plus" :size="17" />导入<Icon name="chevron-down" :size="14" trigger="none" />
+          </button>
+        </UiDropdownMenu>
+        <UiDropdownMenu :items="manageMenuItems" content-class="w-52">
+          <button ref="manageTrigger" type="button" class="icon-button" title="书库管理" aria-label="书库管理">
+            <Icon name="more-horizontal" :size="20" />
+          </button>
+        </UiDropdownMenu>
       </nav>
     </header>
       <div v-if="selecting" class="selection-bar">
         <div class="selection-bar__inner">
-          <strong class="mr-auto text-sm text-[color:var(--text)]">已选 {{ selected.size }} 本 <span class="ml-1.5 text-xs font-normal text-[color:var(--text-dim)]">支持 Shift 连选</span></strong>
-          <select v-if="multiChapterSeries.length" aria-label="按合集勾选或取消" class="translation-input !w-auto !max-w-[180px] !min-h-9 !py-1 text-xs" @change="toggleSeriesSelection">
-            <option value="">按合集勾选…</option>
-            <option v-for="g in multiChapterSeries" :key="g.series" :value="g.series">{{ g.comics.every(c => selected.has(c.id)) ? '✓ ' : '' }}{{ g.series }}（{{ g.count }} 话）</option>
-          </select>
-          <button class="comic-btn comic-btn--ghost" @click="selectAll">全选当前结果</button>
-          <button class="comic-btn comic-btn--ghost" :disabled="!selected.size" @click="batchEditOpen = true">
-            <Icon name="tag" :size="18" /> 批量标签
+          <strong class="mr-auto text-sm text-[color:var(--text)]">已选 {{ selected.size }} 本 <span class="ml-1.5 text-xs font-normal text-[color:var(--text-dim)]">支持 Shift 连选 · Esc 退出</span></strong>
+          <UiSelect
+            v-if="multiChapterSeries.length"
+            v-model="seriesPickValue"
+            :options="seriesPickOptions"
+            size="sm"
+            aria-label="按合集勾选或取消"
+            trigger-class="!w-auto !max-w-[190px]"
+            @update:model-value="toggleSeriesSelection"
+          />
+          <button type="button" class="comic-btn comic-btn--ghost" @click="selectAll">全选当前结果</button>
+          <button v-if="selected.size" type="button" class="comic-btn comic-btn--ghost" @click="selected.clear()">取消全选</button>
+          <button type="button" class="comic-btn comic-btn--ghost" :disabled="!selected.size" @click="batchEditOpen = true">
+            <Icon name="tag" :size="15" /> 批量编辑
           </button>
-          <button class="comic-btn comic-btn--danger" :disabled="!selected.size" @click="deleteSelected">
-            <Icon name="trash-2" :size="18" /> 删除选中
+          <button type="button" class="comic-btn comic-btn--danger" :disabled="!selected.size" @click="deleteSelected">
+            <Icon name="trash-2" :size="15" /> 删除选中
           </button>
-          <button class="comic-btn comic-btn--ghost" @click="clearSelection">完成</button>
+          <button type="button" class="comic-btn comic-btn--ghost" @click="clearSelection">完成</button>
         </div>
       </div>
-    <div v-if="importOpen || manageOpen" class="fixed inset-0 z-40" @click="importOpen = false; manageOpen = false" />
-
     <input ref="folderInput" type="file" webkitdirectory hidden @change="onFolder" />
     <input ref="fileInput" type="file" multiple accept=".pdf,image/*,.cbz,.cbr,.zip,.rar,.cb7,.7z,.epub" hidden @change="onFiles" />
     <input ref="relinkFolderInput" type="file" webkitdirectory hidden @change="onRelinkSelection" />
     <input ref="relinkFileInput" type="file" multiple accept=".pdf,image/*,.cbz,.cbr,.zip,.rar,.cb7,.7z,.epub" hidden @change="onRelinkSelection" />
-    <input ref="archiveInput" type="file" accept=".cbz,.cbr,.zip,.rar" hidden @change="onArchive" />
     <input ref="batchInput" type="file" webkitdirectory hidden @change="onBatch" />
     <input ref="restoreInput" type="file" accept="application/json,.json" hidden @change="restoreBackup" />
 
@@ -921,12 +1040,12 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
       ref="libraryScroller"
       class="library-content relative flex-1 overflow-y-auto"
       tabindex="-1"
-      @dragenter.prevent="dragActive = true"
-      @dragover.prevent="dragActive = true"
-      @dragleave.self="dragActive = false"
+      @dragenter.prevent="onDragEnter"
+      @dragover.prevent
+      @dragleave.prevent="onDragLeave"
       @drop.prevent="onDrop"
     >
-      <div v-if="dragActive" class="pointer-events-none fixed inset-4 z-50 grid place-items-center rounded-2xl border-2 border-dashed border-[color:var(--accent)] bg-[color:var(--surface)]/90 text-center backdrop-blur-sm">
+      <div v-if="dragActive" class="pointer-events-none fixed inset-4 z-50 grid place-items-center rounded-2xl border-2 border-dashed border-[color:var(--accent)] text-center backdrop-blur-sm" style="background: color-mix(in srgb, var(--surface-1) 88%, transparent)">
         <div><Icon name="upload" :size="34" /><p class="mt-3 font-semibold text-[color:var(--text)]">松开即可导入</p><p class="mt-1 text-sm text-[color:var(--text-dim)]">支持图片、PDF、CBZ/ZIP、CBR/RAR{{ nativeSupported ? '、CB7/7z' : '' }}</p></div>
       </div>
       <div class="library-content-inner">
@@ -971,7 +1090,7 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
           <section aria-labelledby="library-heading">
             <div class="library-section-heading catalog-heading">
               <div class="catalog-title"><h2 id="library-heading" class="section-title">{{ hasFilters ? '筛选结果' : '书架' }}</h2><span class="library-section-note">{{ lib.filtered.length }} 本</span></div>
-              <label class="library-sort">排序<select v-model="lib.sortMode" aria-label="书库排序"><option value="recent">最近阅读</option><option value="imported">最近导入</option><option value="title">标题</option><option value="progress">进度</option><option value="series">系列顺序</option></select></label>
+              <div class="library-sort"><span>排序</span><UiSelect v-model="lib.sortMode" :options="sortOptions" size="sm" variant="ghost" aria-label="书库排序" trigger-class="!min-w-[96px]" /></div>
             </div>
             <div v-if="hasFilters" class="library-filter-summary" aria-label="当前筛选">
               <span v-if="lib.query">搜索：{{ lib.query }}</span><button v-if="lib.activeTag" class="chip chip--active" @click="lib.activeTag = null">{{ tagLabel(lib.activeTag) }}<Icon name="x" :size="13" /></button><span v-if="lib.shelfFilter !== 'all'">{{ shelfTitle }}</span><button class="comic-btn comic-btn--ghost" @click="clearFilters">清除筛选</button>
@@ -997,7 +1116,7 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
                   <Transition name="series-unfold"><div v-if="expanded.has(g.series)" :id="seriesPanelId(g.series)" class="series-unfold">
                   <div class="series-detail">
                     <div class="series-detail__inner">
-                    <div class="series-detail-heading"><h3>{{ g.series }}<span>{{ g.count }} 话</span></h3><div class="flex flex-wrap items-center gap-2"><button type="button" class="comic-btn comic-btn--ghost" @click="openSeriesDetail(g.series)"><Icon name="globe" :size="14" />系列详情与刮削</button><button type="button" class="comic-btn comic-btn--ghost text-[color:var(--danger)]" :aria-label="`删除 ${g.series} 合集`" @click="confirmRemoveSeries(g.series, g.comics)"><Icon name="trash-2" :size="14" />删除合集</button><button class="comic-btn comic-btn--ghost" :aria-label="`收起 ${g.series}`" @click="collapseSeries(g.series)">收起<Icon name="chevron-up" :size="15" /></button></div></div>
+                    <div class="series-detail-heading"><h3>{{ g.series }}<span>{{ g.count }} 话</span></h3><div class="flex flex-wrap items-center gap-2"><button type="button" class="comic-btn comic-btn--ghost" @click="openSeriesDetail(g.series)"><Icon name="globe" :size="14" />系列详情与刮削</button><button type="button" class="comic-btn comic-btn--ghost text-[color:var(--danger)]" :aria-label="`移出 ${g.series} 合集`" @click="confirmRemoveSeries(g.series, g.comics)"><Icon name="trash-2" :size="14" />移出合集</button><button type="button" class="comic-btn comic-btn--ghost" :aria-label="`收起 ${g.series}`" @click="collapseSeries(g.series)">收起<Icon name="chevron-up" :size="15" /></button></div></div>
                     <div class="library-grid series-grid">
                     <ComicCard v-for="(c, issueIndex) in visibleSeriesComics(g.series, g.comics)" :key="c.id" :comic="c" :index="((seriesPages[g.series] || 1) - 1) * PAGE_SIZE + issueIndex + 1" @open="emit('open', $event)" @edit="openEdit" @reset="confirmReset" @favorite="lib.toggleFavorite" @rescan="rescanComic" @relink="relinkComic" @delete-source="deleteSource" @remove="confirmRemove" />
                     <nav v-if="g.count > PAGE_SIZE" class="col-span-full flex items-center justify-center gap-3 py-3" :aria-label="`${g.series} 分页`">
@@ -1032,11 +1151,11 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
           <div class="library-empty max-w-lg">
             <div class="empty-library-icon"><Icon name="book-open" :size="44" :stroke-width="1.4" /></div>
                         <h2 class="mt-2 text-2xl font-bold tracking-tight text-[color:var(--text)]">把第一本漫画放上书架</h2>
-            <p class="mx-auto mt-3 max-w-md text-sm leading-6 text-[color:var(--text-dim)]">支持图片文件夹、PDF、CBZ 与 CBR。所有书目和阅读进度都保存在本机。</p>
+            <p class="mx-auto mt-3 max-w-md text-sm leading-6 text-[color:var(--text-dim)]">支持图片文件夹、PDF、CBZ/ZIP 与 CBR/RAR{{ nativeSupported ? '、CB7/7z' : '' }}。所有书目和阅读进度都保存在本机。</p>
             <div class="mt-6 flex items-center justify-center gap-3">
-              <button class="comic-btn comic-btn--accent" @click="importOpen = true"><Icon name="plus" :size="18" /> 选择文件导入</button>
-              <button v-if="nativeSupported" class="comic-btn comic-btn--ghost" @click="onNativeDirectory"><Icon name="scan-line" :size="18" /> 扫描目录</button>
-              <button v-else-if="fsaSupported" class="comic-btn comic-btn--ghost" @click="onScan"><Icon name="scan-line" :size="18" /> 扫描目录</button>
+              <button type="button" class="comic-btn comic-btn--accent" @click="nativeSupported ? onNativeFiles() : fileInput?.click()"><Icon name="plus" :size="18" /> 选择文件导入</button>
+              <button v-if="nativeSupported" type="button" class="comic-btn comic-btn--ghost" @click="onNativeDirectory"><Icon name="scan-line" :size="18" /> 导入文件夹</button>
+              <button v-else-if="fsaSupported" type="button" class="comic-btn comic-btn--ghost" @click="onScan"><Icon name="scan-line" :size="18" /> 扫描目录</button>
             </div>
           </div>
         </section>
@@ -1053,12 +1172,12 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
               <div class="panel-row"><div><p class="panel-row__label">阅读缓存</p><p class="mt-1 text-xs text-[color:var(--text-dim)]">{{ cacheStats.files }} 个文件 · {{ formatBytes(cacheStats.bytes) }} / {{ formatBytes(cacheStats.limitBytes) }}</p></div><button class="comic-btn comic-btn--ghost" @click="clearCache">清理缓存</button></div>
             </section>
             <section>
-              <div class="mb-2 flex items-center justify-between gap-2"><h3 class="mr-auto font-semibold text-[color:var(--text)]">受监控目录</h3><button v-if="watchedRoots.length" class="comic-btn comic-btn--ghost" @click="scanWatchedRoots">扫描并导入</button><button class="comic-btn comic-btn--ghost" @click="addWatchedRoot"><Icon name="plus" :size="16" /> 添加目录</button></div>
+              <div class="mb-2 flex items-center justify-between gap-2"><h3 class="mr-auto font-semibold text-[color:var(--text)]">受监控目录</h3><button v-if="watchedRoots.length" type="button" class="comic-btn comic-btn--ghost" :disabled="importing" @click="scanWatchedRoots">{{ importing ? '扫描中…' : '扫描并导入' }}</button><button type="button" class="comic-btn comic-btn--ghost" :disabled="importing" @click="addWatchedRoot"><Icon name="plus" :size="16" /> 添加目录</button></div>
               <p v-if="!watchedRoots.length" class="border border-dashed border-[color:var(--line)] p-4 text-sm text-[color:var(--text-dim)]">尚未监控目录。目录变化只会标记待处理状态，不会自动删除书目。</p>
-              <ul v-else class="panel-section"><li v-for="root in watchedRoots" :key="root" class="panel-row"><span class="min-w-0 truncate text-sm" :title="root">{{ root }}</span><button class="icon-button" aria-label="停止监控目录" @click="removeWatchedRoot(root)"><Icon name="x" :size="16" /></button></li></ul>
+              <ul v-else class="panel-section"><li v-for="root in watchedRoots" :key="root" class="panel-row"><span class="min-w-0 truncate text-sm" :title="root">{{ root }}</span><button type="button" class="icon-button" aria-label="停止监控目录" @click="removeWatchedRoot(root)"><Icon name="x" :size="16" /></button></li></ul>
             </section>
             <section>
-              <div class="mb-2 flex items-center justify-between"><h3 class="font-semibold text-[color:var(--text)]">待处理来源 · {{ sourceIssues.length }}</h3><button v-if="sourceIssues.some((comic) => comic.source.type === 'native-dir')" class="comic-btn comic-btn--ghost" @click="rescanChangedSources">批量扫描变更</button></div>
+              <div class="mb-2 flex items-center justify-between"><h3 class="font-semibold text-[color:var(--text)]">待处理来源 · {{ sourceIssues.length }}</h3><button v-if="sourceIssues.some((comic) => comic.source.type === 'native-dir')" type="button" class="comic-btn comic-btn--ghost" :disabled="importing" @click="rescanChangedSources">{{ importing ? '扫描中…' : '批量扫描变更' }}</button></div>
               <p v-if="!sourceIssues.length" class="border border-[color:var(--line)] p-4 text-sm text-[color:var(--text-dim)]">所有已知来源状态正常。</p>
               <ul v-else class="panel-section"><li v-for="comic in sourceIssues" :key="comic.id" class="panel-row"><div class="min-w-0"><p class="truncate font-semibold">{{ comic.title }}</p><p class="mt-1 text-xs text-[color:var(--danger)]">{{ sourceIssueLabel(comic.source) }}</p></div><div class="flex gap-1"><button v-if="comic.source.type === 'native-dir'" class="comic-btn comic-btn--ghost" @click="rescanComic(comic.id)">扫描</button><button class="comic-btn comic-btn--ghost" @click="relinkComic(comic.id)">{{ comic.source.type === 'input' || comic.source.type === 'web-cache' ? '重新导入' : comic.source.type === 'fsa-dir' || comic.source.type === 'fsa-file' ? '重新授权' : '关联' }}</button></div></li></ul>
             </section>
@@ -1078,21 +1197,24 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
           </div>
           <label class="block text-sm font-medium text-[color:var(--text)]">标签<input v-model="editTags" class="mt-1.5 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--surface)] px-3 py-2.5" placeholder="用逗号分隔" /></label>
           <label class="block text-sm font-medium text-[color:var(--text)]">简介<textarea v-model="editSummary" rows="2" class="mt-1.5 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--surface)] px-3 py-2 text-sm" placeholder="可选（支持从 ComicInfo.xml 自动读取）" /></label>
-          <label class="block text-sm font-medium text-[color:var(--text)]">自定义封面<input type="file" accept="image/*" class="mt-1.5 block w-full text-sm text-[color:var(--text-dim)]" @change="onCoverFile" /></label>
+          <div class="space-y-2">
+            <label class="block text-sm font-medium text-[color:var(--text)]">自定义封面<input type="file" accept="image/*" class="mt-1.5 block w-full text-sm text-[color:var(--text-dim)]" @change="onCoverFile" /></label>
+            <div v-if="editCover" class="flex items-center gap-3">
+              <img :src="editCover" alt="自定义封面预览" class="h-16 w-12 rounded border border-[color:var(--line)] object-cover" />
+              <button type="button" class="translation-link is-danger text-xs" @click="editCover = undefined">移除封面</button>
+            </div>
+          </div>
           <div v-if="nativeSupported" class="rounded-lg border border-[color:var(--line)] bg-[color:var(--surface-2)] p-3 space-y-2">
             <div class="flex flex-wrap items-center gap-2">
-              <select v-model="editMetaSource" class="translation-input !w-24 !min-h-8 text-xs">
-                <option value="bangumi">Bangumi</option>
-                <option value="anilist">AniList</option>
-              </select>
-              <button type="button" class="comic-btn !py-1 text-xs" :disabled="editMetaSearching" @click="searchEditMetadata">{{ editMetaSearching ? '搜索中…' : '在线刮削元数据' }}</button>
-              <button type="button" class="comic-btn !py-1 text-xs" @click="saveComicInfoXml">写入 ComicInfo.xml</button>
+              <UiSelect v-model="editMetaSource" :options="editMetaSourceOptions" size="sm" aria-label="元数据来源" trigger-class="!w-28" />
+              <button type="button" class="comic-btn !min-h-8 !py-1 text-xs" :disabled="editMetaSearching" @click="searchEditMetadata">{{ editMetaSearching ? '搜索中…' : '在线刮削元数据' }}</button>
+              <button type="button" class="comic-btn !min-h-8 !py-1 text-xs" @click="saveComicInfoXml">写入 ComicInfo.xml</button>
             </div>
-            <p v-if="editMetaMsg" class="text-xs text-[color:var(--accent)]">{{ editMetaMsg }}</p>
+            <p v-if="editMetaMsg" class="text-xs text-[color:var(--accent-text)]" role="status">{{ editMetaMsg }}</p>
             <ul v-if="editMetaResults.length" class="max-h-32 space-y-1.5 overflow-y-auto text-xs">
               <li v-for="cand in editMetaResults" :key="`${cand.source}:${cand.id}`" class="flex items-center justify-between gap-2 rounded border border-[color:var(--line)] bg-[color:var(--surface)] px-2 py-1.5">
                 <span class="truncate">{{ cand.title }}<span v-if="cand.year" class="text-[color:var(--text-dim)]"> ({{ cand.year }})</span></span>
-                <button type="button" class="comic-btn !py-0.5 !px-2 text-xs shrink-0" @click="applyEditMetadata(cand)">填充</button>
+                <button type="button" class="comic-btn !min-h-7 !py-0.5 !px-2 text-xs shrink-0" @click="applyEditMetadata(cand)">填充</button>
               </li>
             </ul>
           </div>
@@ -1115,13 +1237,13 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
           </div>
           <ul v-else class="flex-1 space-y-1.5 overflow-y-auto pr-1">
             <li v-for="b in bookmarkList" :key="b.id" class="flex items-center gap-2 rounded-lg p-1.5 hover:bg-[color:var(--wash)]">
-              <button class="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-sm text-[color:var(--text)]" @click="openBookmark(b)">
+              <button type="button" class="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-sm text-[color:var(--text)]" @click="openBookmark(b)">
                 <Icon name="bookmark" :size="16" />
-                <span class="min-w-0"><span class="block truncate">{{ comicTitle(b.comicId) }}</span><span v-if="b.label" class="block truncate text-xs text-[color:var(--text-dim)]">{{ b.label }}</span></span>
-                <span class="ml-auto shrink-0 text-xs text-[color:var(--text-dim)]">第 {{ Math.round(b.position) }} 页</span>
+                <span class="min-w-0 truncate">{{ comicTitle(b.comicId) }}</span>
+                <span class="ml-auto shrink-0 tabular-nums text-xs text-[color:var(--text-dim)]">第 {{ Math.round(b.position) }} 页</span>
               </button>
-              <input :value="b.label" class="w-24 rounded-md border border-[color:var(--line)] bg-[color:var(--surface)] px-2 py-1.5 text-xs" placeholder="备注" :aria-label="`${comicTitle(b.comicId)} 的书签备注`" @change="lib.updateBookmark(b.id, ($event.target as HTMLInputElement).value)" />
-              <button class="icon-button text-[color:var(--text-dim)] hover:text-[color:var(--danger)]" :aria-label="`删除 ${comicTitle(b.comicId)} 的书签`" title="删除书签" @click="lib.removeBookmark(b.id)"><Icon name="trash-2" :size="16" /></button>
+              <input :value="b.label" class="w-24 rounded-md border border-[color:var(--line)] bg-[color:var(--canvas)] px-2 py-1.5 text-xs" placeholder="备注" :aria-label="`${comicTitle(b.comicId)} 的书签备注`" @change="lib.updateBookmark(b.id, ($event.target as HTMLInputElement).value)" />
+              <button type="button" class="icon-button !h-9 !w-9 !basis-9 text-[color:var(--text-dim)] hover:text-[color:var(--danger)]" :aria-label="`删除 ${comicTitle(b.comicId)} 的书签`" title="删除书签" @click="lib.removeBookmark(b.id)"><Icon name="trash-2" :size="16" /></button>
             </li>
           </ul>
         </section>
@@ -1147,7 +1269,7 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
               <p class="mb-2 text-sm font-semibold text-[color:var(--text)]">最近 7 天</p>
               <div class="flex items-end gap-2" style="height: 128px">
                 <div v-for="d in stats.daily" :key="d.dayKey" class="flex flex-1 flex-col items-center justify-end gap-1">
-                  <span class="text-[10px] tabular-nums text-[color:var(--text-dim)]">{{ d.ms ? Math.round(d.ms / 60000) + 'm' : '' }}</span>
+                  <span class="text-[10px] tabular-nums text-[color:var(--text-dim)]">{{ d.ms ? Math.max(1, Math.round(d.ms / 60000)) + '分' : '' }}</span>
                   <div class="stat-bar" :class="{ 'stat-bar--empty': !d.ms }" :style="{ height: Math.max(2, Math.round((d.ms / statsMaxMs) * 84)) + 'px' }" />
                   <span class="text-[10px] text-[color:var(--text-dim)]">{{ d.label }}</span>
                 </div>
@@ -1195,19 +1317,32 @@ async function openSidebarDialog(kind: 'bookmarks' | 'jobs') {
     <!-- 批量标签 / 系列 -->
     <Transition name="view">
       <div v-if="batchEditOpen" class="library-dialog-scrim" @keydown="trapFocus($event, batchEditDialog)" @click.self="batchEditOpen = false" @keydown.esc.stop.prevent="batchEditOpen = false">
-        <section ref="batchEditDialog" class="card w-[420px] max-w-full space-y-4 p-5" role="dialog" aria-modal="true" aria-labelledby="batch-edit-title">
+        <form ref="batchEditDialog" class="card w-[420px] max-w-full space-y-4 p-5" role="dialog" aria-modal="true" aria-labelledby="batch-edit-title" @submit.prevent="applyBatchEdit">
           <div class="flex items-center justify-between">
             <h2 id="batch-edit-title" class="text-xl font-bold text-[color:var(--text)]">批量编辑 · {{ selected.size }} 本</h2>
-            <button class="icon-button" aria-label="关闭批量编辑" title="关闭" @click="batchEditOpen = false"><Icon name="x" :size="19" /></button>
+            <button type="button" class="icon-button" aria-label="关闭批量编辑" title="关闭" @click="batchEditOpen = false"><Icon name="x" :size="19" /></button>
           </div>
-          <label class="block text-sm font-medium text-[color:var(--text)]">添加标签<input v-model="batchAddTags" class="mt-1.5 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--surface)] px-3 py-2.5" placeholder="用逗号分隔，如：已读, 收藏" /></label>
-          <label class="block text-sm font-medium text-[color:var(--text)]">统一系列（留空不改动）<input v-model="batchSeries" class="mt-1.5 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--surface)] px-3 py-2.5" placeholder="如：海贼王" /></label>
+          <label class="block text-sm font-medium text-[color:var(--text)]">添加标签<input v-model="batchAddTags" class="mt-1.5 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--canvas)] px-3 py-2.5" placeholder="用逗号分隔，如：已读, 收藏" /></label>
+          <label class="block text-sm font-medium text-[color:var(--text)]">统一系列（留空不改动）<input v-model="batchSeries" class="mt-1.5 w-full rounded-lg border border-[color:var(--line)] bg-[color:var(--canvas)] px-3 py-2.5" placeholder="如：海贼王" /></label>
           <div class="flex justify-end gap-3 pt-2">
-            <button class="comic-btn comic-btn--ghost" @click="batchEditOpen = false">取消</button>
-            <button class="comic-btn comic-btn--accent" @click="applyBatchEdit">应用</button>
+            <button type="button" class="comic-btn comic-btn--ghost" @click="batchEditOpen = false">取消</button>
+            <button type="submit" class="comic-btn comic-btn--accent" :disabled="!batchAddTags.trim() && !batchSeries.trim()">应用</button>
           </div>
-        </section>
+        </form>
       </div>
     </Transition>
+    <CommandPalette
+      v-model="commandOpen"
+      :comics="lib.comics"
+      :native-supported="nativeSupported"
+      @open-comic="emit('open', $event)"
+      @import-files="nativeSupported ? onNativeFiles() : fileInput?.click()"
+      @import-folder="nativeSupported ? onNativeDirectory() : folderInput?.click()"
+      @open-bookmarks="toggleBookmarks()"
+      @open-jobs="translationJobs.open = true"
+      @open-stats="openStats()"
+      @open-health="openHealthCenter()"
+      @toggle-select="selecting = !selecting"
+    />
   </div>
 </template>

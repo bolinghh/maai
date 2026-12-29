@@ -1,20 +1,30 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-palette="washi">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/logo.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#eeede9" />
+    <meta name="theme-color" content="#faf9f6" />
     <title>Maai · 间合</title>
     <script>
-      // Apply theme before paint to avoid flash (default: warm gray / light)
+      // Apply theme & palette before paint to avoid flash (default: Washi & Vermilion / light)
       (function () {
         try {
           var t = localStorage.getItem('lumina.theme') || 'light'
+          var p = localStorage.getItem('lumina.palette') || 'washi'
+          var valid = { washi: 1, indigo: 1, celadon: 1, monochrome: 1 }
+          if (!valid[p]) p = 'washi'
           var dark = t === 'dark' || (t === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
           document.documentElement.classList.toggle('dark', dark)
+          document.documentElement.setAttribute('data-palette', p)
+          var canvas = {
+            washi: { light: '#faf9f6', dark: '#111214' },
+            indigo: { light: '#f7f8fa', dark: '#0e1117' },
+            celadon: { light: '#f8f9f7', dark: '#101514' },
+            monochrome: { light: '#fafafa', dark: '#0c0c0e' },
+          }
           var meta = document.querySelector('meta[name="theme-color"]')
-          if (meta) meta.setAttribute('content', dark ? '#191a1b' : '#eeede9')
+          if (meta) meta.setAttribute('content', dark ? canvas[p].dark : canvas[p].light)
         } catch (e) {}
       })()
     </script>

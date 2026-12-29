@@ -100,3 +100,51 @@ def inpaint_roi_lama(rgb, mask, patch_bounds=None, session=None):
         rx1, ry1, rx2, ry2 = patch_bounds
         return np.ascontiguousarray(composited[ry1 - wy1:ry2 - wy1, rx1 - wx1:rx2 - wx1])
     return composited
+
+
+def clean_white_balloon_residue(image, mask, polygons):
+    """Remove isolated LaMa artifacts inside masked text polygons on uniformly white paper."""
+    if image is None or mask is None or not polygons:
+        return image
+    height, width = image.shape[:2]
+    if height < 7 or width < 7 or mask.shape[:2] != (height, width):
+        return image
+
+    mask_bin = mask > 0
+    ring_kernel = np.ones((7, 7), dtype=np.uint8)
+    for points in polygons:
+        pts = np.round(np.asarray(points, dtype=np.float32)).astype(np.int32)
+        if pts.ndim != 2 or pts.shape[0] < 3:
+            continue
+        x, y, w, h = cv2.boundingRect(pts)
+        if w < 1 or h < 1 or x < 3 or y < 3 or x + w + 3 > width or y + h + 3 > height:
+            continue
+        rect = np.s_[y - 3:y + h + 3, x - 3:x + w + 3]
+        tile = image[rect]
+        inside = np.zeros(tile.shape[:2], dtype=np.uint8)
+        cv2.fillPoly(inside, [pts - np.array([x - 3, y - 3], dtype=np.int32)], 1)
+        if not np.any(inside):
+            continue
+        ring = cv2.dilate(inside, ring_kernel) > inside
+        if not np.any(ring):
+            continue
+        color = np.median(tile[ring], axis=0)
+        if float(np.min(color)) < 245.0:
+            continue
+        low = np.clip(color - 8.0, 0.0, 255.0)
+        high = np.clip(color + 8.0, 0.0, 255.0)
+        flat = cv2.inRange(tile, low, high) != 0
+        if float(flat[ring].mean()) < 0.98 or float(flat[inside != 0].mean()) < 0.85:
+            continue
+
+        # Preserve connected artwork and every pixel outside the replacement mask.
+        if not np.any((inside != 0) & ~flat):
+            continue
+        _, labels, stats, _ = cv2.connectedComponentsWithStats((~flat).astype(np.uint8))
+        limit = min(w, h)
+        small = (stats[:, cv2.CC_STAT_WIDTH] <= limit) & (stats[:, cv2.CC_STAT_HEIGHT] <= limit)
+        small[0] = False
+        small[labels[(inside == 0) | (~mask_bin[rect])]] = False
+        if np.any(small):
+            tile[small[labels]] = np.clip(np.round(color), 0, 255).astype(np.uint8)
+    return image

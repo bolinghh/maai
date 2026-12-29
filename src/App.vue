@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { defineAsyncComponent, onBeforeUnmount, onMounted } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
+import { TooltipProvider } from 'reka-ui'
+import { Toaster } from 'vue-sonner'
 import { useLibrary } from './stores/library'
+import { useTheme } from './composables/useTheme'
 import LibraryView from './components/LibraryView.vue'
 import AppDialog from './components/AppDialog.vue'
+import WindowTitlebar from './components/WindowTitlebar.vue'
 import { useTranslationJobs } from './stores/translationJobs'
 import ErrorBoundary from './components/ErrorBoundary.vue'
 import { listenNativeDrops } from './services/nativeFiles'
@@ -15,6 +19,7 @@ const TranslationJobsDialog = defineAsyncComponent(() => import('./components/Tr
 
 const lib = useLibrary()
 const translationJobs = useTranslationJobs()
+const { isDark } = useTheme()
 const { view, activeComic, activeFiles, activeTargetPage, openComic, back } = useReaderSession(comic => lib.resolveFiles(comic))
 
 function findExistingByPath(targetPath: string) {
@@ -67,29 +72,36 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="relative h-full w-full overflow-hidden">
-    <div class="app-backdrop" />
+  <TooltipProvider :delay-duration="280" :skip-delay-duration="120">
+    <div class="app-shell">
+      <WindowTitlebar :title="view === 'reader' ? activeComic?.title : undefined" :is-reader="view === 'reader'" />
 
-    <!-- 顶层错误边界: 组件异常时降级为可恢复界面, 而不是白屏 -->
-    <ErrorBoundary>
-      <Transition name="view" mode="out-in">
-        <KeepAlive include="LibraryView">
-          <LibraryView v-if="view === 'library'" @open="openComic" />
-          <ReaderView
-            v-else
-            :key="activeComic!.id"
-            :comic="activeComic!"
-            :files="activeFiles"
-            :initial-page="activeTargetPage"
-            @back="back"
-            @open="openComic"
-          />
-        </KeepAlive>
-      </Transition>
-    </ErrorBoundary>
+      <div class="app-shell__main">
+        <div class="app-backdrop" />
 
-    <!-- 应用内主题化对话框(替代原生 confirm/alert) -->
-    <AppDialog />
-    <TranslationJobsDialog v-if="translationJobs.open" />
-  </div>
+        <!-- 顶层错误边界: 组件异常时降级为可恢复界面, 而不是白屏 -->
+        <ErrorBoundary>
+          <Transition name="view" mode="out-in">
+            <KeepAlive include="LibraryView">
+              <LibraryView v-if="view === 'library'" @open="openComic" />
+              <ReaderView
+                v-else
+                :key="activeComic!.id"
+                :comic="activeComic!"
+                :files="activeFiles"
+                :initial-page="activeTargetPage"
+                @back="back"
+                @open="openComic"
+              />
+            </KeepAlive>
+          </Transition>
+        </ErrorBoundary>
+
+        <!-- 应用内主题化对话框(替代原生 confirm/alert) -->
+        <AppDialog />
+        <TranslationJobsDialog v-if="translationJobs.open" />
+        <Toaster position="bottom-right" :theme="isDark ? 'dark' : 'light'" :duration="2800" close-button />
+      </div>
+    </div>
+  </TooltipProvider>
 </template>

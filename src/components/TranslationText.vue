@@ -1,17 +1,39 @@
 <script setup lang="ts">
-import { ref, useId, watch } from 'vue'
+import { onBeforeUnmount, ref, useId, watch } from 'vue'
 import type { TranslationBlock } from '../types/translation'
+import { useToast } from '../composables/useToast'
 import Icon from './Icon.vue'
+
 const props = defineProps<{ block: TranslationBlock; busy: boolean }>()
 const emit = defineEmits<{ (e: 'correct', source: string): void }>()
+const toast = useToast()
 const inputId = useId()
 const editing = ref(false), draft = ref(props.block.source), copied = ref(false), copyError = ref(false)
+let copyTimer: number | undefined
+
+function clearCopyTimer() {
+  if (copyTimer !== undefined) {
+    window.clearTimeout(copyTimer)
+    copyTimer = undefined
+  }
+}
+
 watch(() => props.block.source, (source) => { draft.value = source; editing.value = false })
-watch(() => props.block.id, () => { draft.value = props.block.source; editing.value = false; copied.value = false; copyError.value = false })
-watch(() => props.block.translation, () => { copied.value = false; copyError.value = false })
+watch(() => props.block.id, () => { clearCopyTimer(); draft.value = props.block.source; editing.value = false; copied.value = false; copyError.value = false })
+watch(() => props.block.translation, () => { clearCopyTimer(); copied.value = false; copyError.value = false })
+onBeforeUnmount(clearCopyTimer)
+
 async function copy() {
-  try { await navigator.clipboard.writeText(props.block.translation); copied.value = true; copyError.value = false }
-  catch { copyError.value = true }
+  clearCopyTimer()
+  try {
+    await navigator.clipboard.writeText(props.block.translation)
+    copied.value = true
+    copyError.value = false
+    toast.success('已复制译文到剪贴板')
+    copyTimer = window.setTimeout(() => { copied.value = false; copyTimer = undefined }, 2200)
+  } catch {
+    copyError.value = true
+  }
 }
 function correct() { if (draft.value.trim()) emit('correct', draft.value) }
 </script>
@@ -35,6 +57,7 @@ function correct() { if (draft.value.trim()) emit('correct', draft.value) }
       </form>
     </details>
     <button type="button" class="translation-link" @click="copy"><Icon :name="copied ? 'check' : 'copy'" :size="14" />{{ copied ? '已复制' : '复制译文' }}</button>
+    <span class="sr-only" role="status" aria-live="polite">{{ copied ? '已复制译文到剪贴板' : '' }}</span>
     <span v-if="copyError" role="status" class="translation-muted">无法自动复制，请选择译文后复制。</span>
   </div>
 </template>

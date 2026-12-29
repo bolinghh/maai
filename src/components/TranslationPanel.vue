@@ -5,6 +5,17 @@ import { TYPESETTING_FONTS } from '../services/typesettingRenderer'
 import Icon from './Icon.vue'
 import TranslationText from './TranslationText.vue'
 import TypesettingEditor from './TypesettingEditor.vue'
+import UiSelect from './ui/UiSelect.vue'
+import UiTooltip from './ui/UiTooltip.vue'
+
+const sourceLanguageOptions = translationLanguages.map((l) => ({ value: l.value, label: l.label }))
+const targetLanguageOptions = translationLanguages.filter((l) => l.value !== 'auto').map((l) => ({ value: l.value, label: l.label }))
+const typesetFontOptions = TYPESETTING_FONTS.map((f) => ({ value: f.key, label: f.label }))
+const exportFormatOptions = [
+  { value: 'webp', label: 'WebP（推荐，体积小）' },
+  { value: 'jpeg', label: 'JPEG（通用兼容）' },
+  { value: 'png', label: 'PNG（无损）' },
+]
 
 const settings = useTranslationSettings()
 const props = defineProps<{
@@ -68,8 +79,12 @@ function updateRectField(pageIndex: number, block: TranslationBlock, field: keyo
     <header class="translation-panel-header">
       <div><h2 id="translation-panel-title" class="text-lg">译文对照 <span class="translation-muted text-xs">第 {{ pageIndex + 1 }} 页</span></h2></div>
       <div class="translation-row">
-        <button type="button" class="icon-button" title="翻译服务设置" aria-label="翻译服务设置" @click="emit('settings')"><Icon name="settings" :size="17" /></button>
-        <button type="button" class="icon-button" title="收起对照侧栏" aria-label="收起对照侧栏" @click="emit('close')"><Icon name="x" :size="17" /></button>
+        <UiTooltip text="翻译服务设置" side="bottom">
+          <button type="button" class="icon-button" aria-label="翻译服务设置" @click="emit('settings')"><Icon name="settings" :size="17" /></button>
+        </UiTooltip>
+        <UiTooltip text="收起对照侧栏" shortcut="T" side="bottom">
+          <button type="button" class="icon-button" aria-label="收起对照侧栏" @click="emit('close')"><Icon name="x" :size="17" /></button>
+        </UiTooltip>
       </div>
     </header>
     <div class="translation-panel-body">
@@ -79,9 +94,15 @@ function updateRectField(pageIndex: number, block: TranslationBlock, field: keyo
           <button type="button" class="translation-segmented__btn" :class="{ 'is-active': displayMode === 'typeset' }" :aria-pressed="displayMode === 'typeset'" @click="emit('display-mode', 'typeset')">嵌字</button>
         </div>
         <div class="translation-language-row">
-          <label>原文<select :value="sourceLanguage" :disabled="busy" class="translation-input" @change="emit('update:sourceLanguage', ($event.target as HTMLSelectElement).value)"><option v-for="language in translationLanguages" :key="language.value" :value="language.value">{{ language.label }}</option></select></label>
-          <Icon name="arrow-right" :size="16" />
-          <label>译文<select :value="targetLanguage" :disabled="busy" class="translation-input" @change="emit('update:targetLanguage', ($event.target as HTMLSelectElement).value)"><option v-for="language in translationLanguages.filter((l) => l.value !== 'auto')" :key="language.value" :value="language.value">{{ language.label }}</option></select></label>
+          <div class="min-w-0 flex-1 text-xs font-semibold">
+            <span class="block mb-1">原文</span>
+            <UiSelect :model-value="sourceLanguage" :options="sourceLanguageOptions" :disabled="busy" size="sm" aria-label="原文语言" @update:model-value="emit('update:sourceLanguage', $event)" />
+          </div>
+          <Icon name="arrow-right" :size="15" trigger="none" class="mb-2 shrink-0 text-[color:var(--text-dim)]" />
+          <div class="min-w-0 flex-1 text-xs font-semibold">
+            <span class="block mb-1">译文</span>
+            <UiSelect :model-value="targetLanguage" :options="targetLanguageOptions" :disabled="busy" size="sm" aria-label="译文语言" @update:model-value="emit('update:targetLanguage', $event)" />
+          </div>
         </div>
         <div class="translation-row mt-3">
           <button type="button" class="comic-btn comic-btn--accent flex-1" :disabled="busy" @click="ready ? emit('translate', false) : emit('settings')"><Icon name="languages" :size="16" />{{ ready ? '翻译当前页' : '配置翻译服务' }}</button>
@@ -113,30 +134,37 @@ function updateRectField(pageIndex: number, block: TranslationBlock, field: keyo
               <span class="text-[11px] text-[color:var(--text-dim)]">按住 Alt 看原图</span>
             </div>
             <div class="translation-btn-grid">
-              <button type="button" class="comic-btn translation-tool-btn" title="按住对比原图（快捷键 Alt）" @pointerdown="emit('peek-original', true)" @pointerup="emit('peek-original', false)" @pointerleave="emit('peek-original', false)" @pointercancel="emit('peek-original', false)"><Icon name="eye" :size="14" />按住看原图</button>
+              <button
+                type="button"
+                class="comic-btn translation-tool-btn"
+                title="按住对比原图（快捷键 Alt）"
+                @pointerdown="emit('peek-original', true)"
+                @pointerup="emit('peek-original', false)"
+                @pointerleave="emit('peek-original', false)"
+                @pointercancel="emit('peek-original', false)"
+                @keydown.space.prevent="emit('peek-original', true)"
+                @keydown.enter.prevent="emit('peek-original', true)"
+                @keyup.space="emit('peek-original', false)"
+                @keyup.enter="emit('peek-original', false)"
+                @blur="emit('peek-original', false)"
+              ><Icon name="eye" :size="14" />按住看原图</button>
               <button type="button" class="comic-btn translation-tool-btn" :class="{ 'is-active': !!editingTypeset }" :aria-pressed="!!editingTypeset" @click="emit('toggle-edit-typeset')"><Icon name="edit" :size="14" />{{ editingTypeset ? '完成调框' : '全局调框' }}</button>
             </div>
             <button type="button" class="comic-btn translation-tool-btn w-full" :disabled="busy || exporting" @click="emit('geometry')"><Icon name="sparkles" :size="14" />补充气泡边界</button>
-            <label class="translation-field-row">
+            <div class="translation-field-row">
               <span>默认字体</span>
-              <select v-model="settings.defaultTypesetFont" class="translation-input">
-                <option v-for="font in TYPESETTING_FONTS" :key="font.key" :value="font.key">{{ font.label }}</option>
-              </select>
-            </label>
+              <UiSelect v-model="settings.defaultTypesetFont" :options="typesetFontOptions" size="sm" aria-label="默认嵌字字体" />
+            </div>
           </section>
 
           <section class="translation-tool-group" aria-label="嵌字导出">
             <div class="translation-tool-group__head">
               <span class="translation-group-title">导出成品</span>
             </div>
-            <label class="translation-field-row">
-              <span>导出格式</span>
-              <select v-model="settings.exportFormat" class="translation-input">
-                <option value="webp">WebP（推荐，体积小）</option>
-                <option value="jpeg">JPEG（通用兼容）</option>
-                <option value="png">PNG（无损）</option>
-              </select>
-            </label>
+            <div class="translation-field-row">
+              <span>CBZ 格式</span>
+              <UiSelect v-model="settings.exportFormat" :options="exportFormatOptions" size="sm" aria-label="CBZ 导出格式" />
+            </div>
             <div class="translation-btn-grid">
               <button type="button" class="comic-btn translation-tool-btn" :disabled="busy || exporting" @click="emit('export-page')"><Icon name="image" :size="14" />导出本页 PNG</button>
               <button type="button" class="comic-btn translation-tool-btn" :disabled="busy || exporting" @click="emit('export-book')"><Icon name="file-archive" :size="14" />导出整本 CBZ</button>
@@ -236,6 +264,6 @@ function updateRectField(pageIndex: number, block: TranslationBlock, field: keyo
         <div v-else class="translation-empty"><Icon name="languages" :size="30" /><p class="mt-3 font-semibold">读懂每一段对白</p><p class="translation-muted mt-2">翻译当前页后，点击漫画中的编号查看译文。漏掉的文字可以框选补译。</p></div>
       </div>
     </div>
-    <footer class="translation-panel-footer"><button type="button" class="translation-link" :disabled="busy || !ready" @click="emit('translate', true)"><Icon name="refresh" :size="14" />重新识别本页</button><button type="button" class="translation-link" :disabled="busy" @click="emit('clear')">清除此书缓存</button></footer>
+    <footer class="translation-panel-footer"><button type="button" class="translation-link" :disabled="busy || !ready" @click="emit('translate', true)"><Icon name="refresh" :size="14" />重新识别本页</button><button type="button" class="translation-link is-danger" :disabled="busy" @click="emit('clear')">清除此书缓存</button></footer>
   </aside>
 </template>

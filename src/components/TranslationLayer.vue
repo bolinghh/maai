@@ -49,6 +49,21 @@ function isBlockEditable(blockId: string) {
 // 画布拖拽/缩放排版框状态
 type HandleMode = 'move' | 'nw' | 'ne' | 'sw' | 'se'
 const dragState = ref<{ blockId: string; mode: HandleMode; pointerId: number; originPoint: { x: number; y: number }; originRect: TranslationRect; rect: TranslationRect } | null>(null)
+const effectivePageEdits = computed(() => {
+  const base = props.state?.edits?.[props.pageIndex]
+  const drag = dragState.value
+  if (!drag || props.state?.displayMode !== 'typeset') return base
+  const block = blocks.value.find(b => b.id === drag.blockId)
+  if (!block) return base
+  const existing = base?.[drag.blockId]
+  return {
+    ...base,
+    [drag.blockId]: {
+      ...(existing || { key: drag.blockId, comicId: '', recordKey: '', pageIndex: props.pageIndex, blockId: drag.blockId, source: block.source }),
+      layoutRect: drag.rect,
+    },
+  }
+})
 
 function effectiveRect(block: typeof blocks.value[number]): TranslationRect {
   if (dragState.value?.blockId === block.id) return dragState.value.rect
@@ -144,7 +159,7 @@ function activate(event: MouseEvent, block: typeof blocks.value[number]) {
 <template>
   <div v-if="state?.enabled" ref="surface" class="translation-layer" :class="{ 'is-selecting': state.selecting, 'is-peeking': state.peekingOriginal, 'is-editing-typeset': hasEditableBoxes }" :data-translation-page="pageIndex"
     @pointerdown.stop="down" @pointermove.stop="move" @pointerup.stop="up" @pointercancel.stop="reset" @lostpointercapture="reset" @touchstart.stop @touchmove.stop @touchend.stop @click.stop>
-    <TypesettingLayer v-if="state.displayMode === 'typeset'" :blocks="blocks" :edits="state.edits?.[pageIndex]" :target-language="state.targetLanguage" :default-font-family="state.defaultFontFamily" :width="dimensions.width" :height="dimensions.height" />
+    <TypesettingLayer v-if="state.displayMode === 'typeset'" :blocks="blocks" :edits="effectivePageEdits" :target-language="state.targetLanguage" :default-font-family="state.defaultFontFamily" :width="dimensions.width" :height="dimensions.height" />
     <template v-for="(block, index) in blocks" :key="block.id">
       <div
         v-if="isBlockEditable(block.id)"
@@ -160,7 +175,7 @@ function activate(event: MouseEvent, block: typeof blocks.value[number]) {
         <span class="translation-region-number" :style="{ transform: `rotate(${-rotation}deg)` }">{{ index + 1 }}</span>
         <div
           class="typeset-box-actions"
-          :style="effectiveRect(block).y < 0.06 ? { top: '2px', right: '2px' } : undefined"
+          :style="[effectiveRect(block).y < 0.06 ? { top: '2px', right: '2px' } : undefined, rotation ? { transform: `rotate(${-rotation}deg)` } : undefined]"
           @pointerdown.stop
           @click.stop
         >

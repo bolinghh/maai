@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import type { Comic } from '../types'
 import ComicCover from './ComicCover.vue'
 import Icon from './Icon.vue'
+import UiContextMenu, { type ContextMenuEntry } from './ui/UiContextMenu.vue'
 import { focusFirst, navigateMenu } from '../utils/focus'
 
 const props = defineProps<{
@@ -25,6 +26,31 @@ const menuOpen = ref(false)
 const menuTrigger = ref<HTMLButtonElement>()
 const menuEl = ref<HTMLElement>()
 const menuStyle = ref<Record<string, string>>({})
+
+const contextMenuItems = computed<ContextMenuEntry[]>(() => {
+  const items: ContextMenuEntry[] = [
+    { type: 'item', label: props.expanded ? '收起章节' : '展开章节', icon: 'layers', action: () => emit('toggle') },
+    { type: 'item', label: '系列详情与刮削', icon: 'globe', action: () => emit('detail') },
+    { type: 'separator' },
+  ]
+  if (props.hasNativeSource) {
+    items.push({
+      type: 'item',
+      label: `删除源文件${props.nativeCount && props.nativeCount < props.count ? `（${props.nativeCount} 话）` : ''}`,
+      icon: 'trash-2',
+      danger: true,
+      action: () => emit('delete-series-source'),
+    })
+  }
+  items.push({
+    type: 'item',
+    label: `移出合集（${props.count} 话）`,
+    icon: 'trash-2',
+    danger: true,
+    action: () => emit('remove-series'),
+  })
+  return items
+})
 
 function positionMenu() {
   const trigger = menuTrigger.value
@@ -86,6 +112,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <UiContextMenu :items="contextMenuItems">
   <article class="series-card-wrap group relative">
     <button
       type="button"
@@ -118,6 +145,7 @@ onBeforeUnmount(() => {
       <Icon name="more-horizontal" :size="17" />
     </button>
   </article>
+  </UiContextMenu>
 
   <Teleport to="body">
     <Transition name="library-menu">
@@ -130,23 +158,25 @@ onBeforeUnmount(() => {
         @keydown="navigateMenu($event, menuEl)"
         @keydown.esc.stop.prevent="closeMenu(true)"
       >
-        <button class="import-menu__item" role="menuitem" @click="closeMenu(); emit('detail')">
+        <button type="button" class="import-menu__item" role="menuitem" @click="closeMenu(false); emit('detail')">
           <Icon name="globe" :size="16" /> 系列详情与刮削
         </button>
         <button
           v-if="hasNativeSource"
-          class="import-menu__item text-[color:var(--danger)]"
+          type="button"
+          class="import-menu__item is-danger"
           role="menuitem"
           @click="closeMenu(); emit('delete-series-source')"
         >
           <Icon name="trash-2" :size="16" /> 删除源文件{{ nativeCount && nativeCount < count ? `（${nativeCount} 话）` : '' }}
         </button>
         <button
-          class="import-menu__item text-[color:var(--danger)]"
+          type="button"
+          class="import-menu__item is-danger"
           role="menuitem"
           @click="closeMenu(); emit('remove-series')"
         >
-          <Icon name="trash-2" :size="16" /> 删除合集（{{ count }} 话）
+          <Icon name="trash-2" :size="16" /> 移出合集（{{ count }} 话）
         </button>
       </div>
     </Transition>

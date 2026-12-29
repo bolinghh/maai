@@ -5,10 +5,13 @@ export interface DialogOptions {
   title?: string
   message: string
   confirmText?: string
+  secondaryText?: string
   cancelText?: string
   /** 危险操作(删除等): 确认按钮用强调/危险色 */
   danger?: boolean
 }
+
+export type DialogChoice = 'confirm' | 'secondary' | 'cancel'
 
 export interface PromptOptions {
   signal?: AbortSignal
@@ -29,11 +32,13 @@ export interface PromptResult {
 }
 
 interface DialogState {
-  kind: 'confirm' | 'alert' | 'prompt'
+  kind: 'confirm' | 'alert' | 'prompt' | 'choice'
   visible: boolean
+  generation: number
   title: string
   message: string
   confirmText: string
+  secondaryText: string
   cancelText: string
   danger: boolean
   inputType: 'text' | 'password'
@@ -41,7 +46,7 @@ interface DialogState {
   placeholder: string
   checkboxLabel: string
   checked: boolean
-  resolve: ((value: boolean) => void) | null
+  resolve: ((value: DialogChoice) => void) | null
 }
 
 // 单例: 全应用共享一个对话框实例, 由 <AppDialog> 渲染。原生 confirm()/alert() 无法主题化且会阻塞,
@@ -49,9 +54,11 @@ interface DialogState {
 const state = reactive<DialogState>({
   kind: 'alert',
   visible: false,
+  generation: 0,
   title: '',
   message: '',
   confirmText: '',
+  secondaryText: '',
   cancelText: '',
   danger: false,
   inputType: 'text',
@@ -62,14 +69,16 @@ const state = reactive<DialogState>({
   resolve: null,
 })
 
-function open(kind: 'confirm' | 'alert' | 'prompt', opts: DialogOptions & Partial<PromptOptions>): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    if (opts.signal?.aborted) { resolve(false); return }
-    if (state.resolve) settle(false, 'preempted')
+function open(kind: DialogState['kind'], opts: DialogOptions & Partial<PromptOptions>): Promise<DialogChoice> {
+  return new Promise<DialogChoice>((resolve) => {
+    if (opts.signal?.aborted) { resolve('cancel'); return }
+    if (state.resolve) settle('cancel', 'preempted')
     state.kind = kind
-    state.title = opts.title || (kind === 'prompt' ? '请输入' : kind === 'confirm' ? '请确认' : '提示')
+    state.generation++
+    state.title = opts.title || (kind === 'prompt' ? '请输入' : kind === 'confirm' || kind === 'choice' ? '请确认' : '提示')
     state.message = opts.message
-    state.confirmText = opts.confirmText || (kind === 'confirm' || kind === 'prompt' ? '确定' : '好的')
+    state.confirmText = opts.confirmText || (kind === 'alert' ? '好的' : '确定')
+    state.secondaryText = opts.secondaryText || ''
     state.cancelText = opts.cancelText || '取消'
     state.danger = !!opts.danger
     state.inputType = opts.inputType || 'text'
@@ -77,8 +86,8 @@ function open(kind: 'confirm' | 'alert' | 'prompt', opts: DialogOptions & Partia
     state.placeholder = opts.placeholder || ''
     state.checkboxLabel = opts.checkboxLabel || ''
     state.checked = !!opts.defaultChecked
-    const abort = () => { if (state.resolve === complete) settle(false, 'dismiss') }
-    const complete = (value: boolean) => { opts.signal?.removeEventListener('abort', abort); resolve(value) }
+    const abort = () => { if (state.resolve === complete) settle('cancel', 'dismiss') }
+    const complete = (value: DialogChoice) => { opts.signal?.removeEventListener('abort', abort); resolve(value) }
     state.resolve = complete
     opts.signal?.addEventListener('abort', abort, { once: true })
     state.visible = true
@@ -86,7 +95,7 @@ function open(kind: 'confirm' | 'alert' | 'prompt', opts: DialogOptions & Partia
 }
 
 /** 结算当前对话框: 清空 resolver 后回调, 保证幂等(重复调用不会二次 resolve) */
-function settle(value: boolean, reason: DialogCloseReason) {
+function settle(value: DialogChoice, reason: DialogCloseReason) {
   const resolver = state.resolve
   state.resolve = null
   state.visible = false
@@ -99,8 +108,13 @@ export function useDialogState() {
 }
 
 /** 替代 window.confirm —— 返回 Promise<boolean> */
-export function confirmDialog(opts: DialogOptions | string): Promise<boolean> {
-  return open('confirm', typeof opts === 'string' ? { message: opts } : opts)
+export async function confirmDialog(opts: DialogOptions | string): Promise<boolean> {
+  return (await open('confirm', typeof opts === 'string' ? { message: opts } : opts)) === 'confirm'
+}
+
+/** 三态选择弹窗（确认 / 次要操作 / 取消），点击关闭/遮罩/Esc 始终返回 'cancel' */
+export function choiceDialog(opts: DialogOptions & { secondaryText: string }): Promise<DialogChoice> {
+  return open('choice', opts)
 }
 
 /** 替代 window.alert —— 返回 Promise<void> */
@@ -110,12 +124,12 @@ export async function alertDialog(opts: DialogOptions | string): Promise<void> {
 
 /** 主题化输入弹窗（支持密码输入与可选记住复选框） */
 export async function promptDialog(opts: PromptOptions): Promise<PromptResult | null> {
-  const ok = await open('prompt', opts)
-  return ok ? { value: state.inputValue, checked: state.checked } : null
+  const result = await open('prompt', opts)
+  return result === 'confirm' ? { value: state.inputValue, checked: state.checked } : null
 }
 
-/** 对话框关闭原因: confirm/cancel 为用户操作, dismiss 为点击遮罩/Esc, preempted 为被新对话框顶替 */
-export type DialogCloseReason = 'confirm' | 'cancel' | 'dismiss' | 'preempted'
+/** 对话框关闭原因: confirm/secondary/cancel 为用户操作, dismiss 为点击遮罩/Esc, preempted 为被新对话框顶替 */
+export type DialogCloseReason = 'confirm' | 'secondary' | 'cancel' | 'dismiss' | 'preempted'
 
 let lastCloseReason: DialogCloseReason = 'cancel'
 
@@ -125,11 +139,12 @@ export function lastDialogCloseReason(): DialogCloseReason {
 }
 
 /** 由 <AppDialog> 调用以结算当前对话框 */
-export function resolveDialog(value: boolean) {
-  settle(value, value ? 'confirm' : 'cancel')
+export function resolveDialog(value: boolean | DialogChoice) {
+  const choice: DialogChoice = typeof value === 'boolean' ? (value ? 'confirm' : 'cancel') : value
+  settle(choice, choice)
 }
 
-/** 点击遮罩 / 按 Esc 关闭: 同「取消」结果, 但记录原因便于区分 */
+/** 点击遮罩 / 按 Esc / 点右上角关闭: 同「取消」结果, 但记录原因便于区分 */
 export function dismissDialog() {
-  settle(false, 'dismiss')
+  settle('cancel', 'dismiss')
 }

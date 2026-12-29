@@ -7,6 +7,7 @@ import ReaderTopBar from './ReaderTopBar.vue'
 import ReaderControlDock from './ReaderControlDock.vue'
 import Icon from './Icon.vue'
 import { useOverlayFocus } from '../composables/useOverlayFocus'
+import { confirmDialog, useDialogState } from '../composables/useDialog'
 import { bookmarkPageOf, isSameBookmarkPage } from '../utils/readerState'
 import { createThumbnailProvider } from '../services/thumbnailProvider'
 import { useTranslation } from '../composables/useTranslation'
@@ -60,6 +61,9 @@ let readingSessionGeneration = 0
 const readerReady = ref(false)
 const locked = ref(false)
 const show = ref(true)
+const fullscreen = ref(!!document.fullscreenElement)
+const chapterEndDismissed = ref(false)
+const dialogState = useDialogState()
 const readerUi = ref<ReaderUiState>({
   readMode: props.comic.readMode ?? 'page',
   pageMode: props.comic.pageMode ?? 'single',
@@ -73,6 +77,15 @@ const typesettingExport = reactive(useTypesettingExport(() => props.comic, () =>
 const translationJobs = useTranslationJobs()
 function batchTranslation() { translationJobs.configure(props.comic.id, total.value, Math.max(1, Math.floor(position.value)), translation.sourceLanguage, translation.targetLanguage, readerUi.value.pageDir) }
 function toggleTranslation() { translation.toggle(); show.value = true; clearHide() }
+async function confirmClearTranslationCache() {
+  const ok = await confirmDialog({
+    title: '清除此书缓存',
+    message: `确定要清除《${props.comic.title}》的全部本地译文、原文识别与嵌字调整吗？此操作无法撤销。`,
+    confirmText: '确认清除',
+    danger: true,
+  })
+  if (ok) await translation.clearCache()
+}
 async function locateTranslation(pageIndex: number, block: TranslationBlock) {
   if (!readerRef.value?.visiblePages().includes(pageIndex)) {
     readerRef.value?.goTo(pageIndex + 1)
@@ -188,6 +201,7 @@ function goTo() {
 // 应用内跳转输入(替代原生 prompt, 不阻塞、可主题化)
 const jumpOpen = ref(false)
 const jumpValue = ref('')
+const jumpError = ref('')
 const helpOpen = ref(false)
 const bookmarksOpen = ref(false)
 const thumbnailsOpen = ref(false)
@@ -196,24 +210,31 @@ const jumpDialog = ref<HTMLElement>()
 const readerBookmarkDialog = ref<HTMLElement>()
 const thumbnailDialog = ref<HTMLElement>()
 
-// 三个浮层统一走 useOverlayFocus: 内建 opener 记录 + 关闭回填 + Tab 陷阱
-const helpOverlay = useOverlayFocus(helpOpen, helpDialog)
-const jumpOverlay = useOverlayFocus(jumpOpen, jumpDialog)
-const bookmarkOverlay = useOverlayFocus(bookmarksOpen, readerBookmarkDialog)
-const thumbnailOverlay = useOverlayFocus(thumbnailsOpen, thumbnailDialog)
+// 浮层统一走 useOverlayFocus: 内建 opener 记录 + 关闭回填 + Tab 陷阱
+const helpOverlay = useOverlayFocus(helpOpen, helpDialog, scheduleHide)
+const jumpOverlay = useOverlayFocus(jumpOpen, jumpDialog, scheduleHide)
+const bookmarkOverlay = useOverlayFocus(bookmarksOpen, readerBookmarkDialog, scheduleHide)
+const thumbnailOverlay = useOverlayFocus(thumbnailsOpen, thumbnailDialog, scheduleHide)
 
 function openJump() {
   jumpValue.value = String(position.value)
+  jumpError.value = ''
   jumpOverlay.open()
   show.value = true
   clearHide()
 }
 function submitJump() {
   const n = Number(jumpValue.value)
-  if (Number.isFinite(n) && n >= 1 && n <= total.value) readerRef.value?.goTo(n)
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1 || n > total.value) {
+    jumpError.value = `请输入 1 到 ${total.value} 之间的整数页码。`
+    return
+  }
+  jumpError.value = ''
+  readerRef.value?.goTo(n)
   jumpOverlay.close()
 }
 function closeJump() {
+  jumpError.value = ''
   jumpOverlay.close()
 }
 // 书签按钮支持二次点击删除: 当前页已有书签则移除, 否则新增(避免同页堆叠多个书签)
@@ -275,6 +296,15 @@ const currentChapterIndex = computed(() => siblingChapters.value.findIndex((comi
 const previousChapter = computed(() => siblingChapters.value[currentChapterIndex.value - 1])
 const nextChapter = computed(() => siblingChapters.value[currentChapterIndex.value + 1])
 const completed = computed(() => readerReady.value && total.value > 0 && position.value >= total.value)
+watch([position, () => props.comic.id], () => {
+  chapterEndDismissed.value = false
+})
+watch(settingsOpen, (open) => {
+  if (!open) scheduleHide()
+})
+function onFullscreenChange() {
+  fullscreen.value = !!document.fullscreenElement
+}
 async function openChapter(comic: Comic) {
   await Promise.all([
     lib.setReadMode(comic.id, readerUi.value.readMode),
@@ -310,9 +340,13 @@ function onWindowBlur() {
   if (loupeHeld.value) loupeHeld.value = false
 }
 function onKey(e: KeyboardEvent) {
-  // Esc: 优先关闭浮层(帮助/书签/跳转), 否则返回书架
+  if (dialogState.visible) return
+  // Esc: 优先关闭浮层(任务/设置/翻译设置/术语表/帮助/书签/跳转/缩略图), 否则返回书架
   if (e.key === 'Escape') {
+    if (translationJobs.open) { translationJobs.open = false; translationJobs.draft = null; return }
+    if (settingsOpen.value) { settingsOpen.value = false; return }
     if (translation.configOpen) { translation.configOpen = false; return }
+    if (translation.glossaryOpen) { translation.glossaryOpen = false; return }
     if (helpOpen.value) {
       closeHelp()
       return
@@ -336,26 +370,47 @@ function onKey(e: KeyboardEvent) {
   // 焦点在输入/滑块上时, 方向键等应交给控件本身, 不要翻页/切模式(避免调参时页面乱跳)
   if (isTypingTarget(e.target)) return
   const k = e.key
-  // 任一浮层(帮助/跳转/书签/缩略图/设置)打开时, 除上面的 Esc 外不应触发阅读器操作,
+  const noMod = !e.ctrlKey && !e.metaKey && !e.altKey
+  // 任一浮层打开时, 除上面的 Esc 外不应触发阅读器操作,
   // 否则方向键/空格会在弹窗背后偷偷翻页。例外: 帮助面板仍允许用 ? 再次关闭。
   const overlayOpen = helpOpen.value || jumpOpen.value || bookmarksOpen.value || thumbnailsOpen.value || settingsOpen.value || translation.configOpen || translation.glossaryOpen || translationJobs.open
-  if (overlayOpen && !(helpOpen.value && k === '?')) return
+  if (overlayOpen && !(helpOpen.value && k === '?' && noMod)) return
   if (k === 'Alt' && translation.enabled && translation.displayMode === 'typeset') {
     e.preventDefault(); translation.setPeekingOriginal(true); return
   }
-  if ((k === 'z' || k === 'Z') && !e.ctrlKey && !e.metaKey && !e.altKey && isSupported.value) {
+  if (e.ctrlKey && e.shiftKey && !e.altKey && (k === 'f' || k === 'F')) {
+    e.preventDefault()
+    toggleFullscreen()
+    return
+  }
+  if (!noMod) return
+  if ((k === 'z' || k === 'Z') && isSupported.value) {
     loupeHeld.value = true; return
   }
-  if ((k === 't' || k === 'T') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+  if (k === 't' || k === 'T') {
     e.preventDefault(); toggleTranslation()
   } else if (translation.selecting) {
     return
-  } else if (k === 'ArrowRight' || k === ' ' || k === 'PageDown') {
+  } else if (k === ' ' || k === 'PageDown') {
     e.preventDefault()
     next()
-  } else if (k === 'ArrowLeft' || k === 'PageUp') {
+  } else if (k === 'PageUp') {
     e.preventDefault()
     prev()
+  } else if (k === 'ArrowRight') {
+    e.preventDefault()
+    if (isPagedFormat() && !isWebtoon.value && readerUi.value.pageDir === 'rtl') prev()
+    else next()
+  } else if (k === 'ArrowLeft') {
+    e.preventDefault()
+    if (isPagedFormat() && !isWebtoon.value && readerUi.value.pageDir === 'rtl') next()
+    else prev()
+  } else if (k === '+' || k === '=') {
+    e.preventDefault(); zoom(0.2)
+  } else if (k === '-') {
+    e.preventDefault(); zoom(-0.2)
+  } else if (k === '0') {
+    e.preventDefault(); zoom(1 - readerUi.value.zoom)
   } else if (k === 'b' || k === 'B') {
     if (isPagedFormat()) toggleBookmark()
   } else if (k === 'h' || k === 'H') {
@@ -372,9 +427,6 @@ function onKey(e: KeyboardEvent) {
     if (isPagedFormat()) readerRef.value?.setDir('ltr')
   } else if (k === 'r' || k === 'R') {
     if (isPagedFormat()) readerRef.value?.setDir('rtl')
-  } else if (e.ctrlKey && e.shiftKey && (k === 'f' || k === 'F')) {
-    e.preventDefault()
-    toggleFullscreen()
   } else if (k === 'f' || k === 'F') {
     if (isPagedFormat()) readerRef.value?.cycleFit()
   } else if (k === 'g' || k === 'G') {
@@ -395,7 +447,8 @@ function zone(dir: 'prev' | 'next') {
 // wheel paging for paged formats
 let wheelLock = false
 function onWheel(e: WheelEvent) {
-  if (translation.selecting || translation.configOpen || translation.glossaryOpen || translationJobs.open || thumbnailsOpen.value || bookmarksOpen.value || jumpOpen.value || helpOpen.value || settingsOpen.value) return
+  if (e.ctrlKey || e.metaKey || readerUi.value.zoom > 1) return
+  if (dialogState.visible || translation.selecting || translation.configOpen || translation.glossaryOpen || translationJobs.open || thumbnailsOpen.value || bookmarksOpen.value || jumpOpen.value || helpOpen.value || settingsOpen.value) return
   if (isWebtoon.value) return // 滚动模式交给原生滚动
   if (Math.abs(e.deltaY) < 8) return
   if (wheelLock) return
@@ -408,6 +461,7 @@ onMounted(() => {
   window.addEventListener('keydown', onKey)
   window.addEventListener('keyup', onKeyUp)
   window.addEventListener('blur', onWindowBlur)
+  document.addEventListener('fullscreenchange', onFullscreenChange)
   if (!sessionStorage.getItem('mangareader.readerHintSeen')) {
     introHint.value = true
     sessionStorage.setItem('mangareader.readerHintSeen', '1')
@@ -426,6 +480,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('keyup', onKeyUp)
   window.removeEventListener('blur', onWindowBlur)
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
   clearTimeout(hideTimer)
   clearTimeout(introTimer)
   clearTimeout(saveTimer)
@@ -456,7 +511,6 @@ onBeforeUnmount(() => {
       ref="readerStage"
       class="reader-stage absolute inset-0 z-0"
       :class="{ 'has-translation-panel': translation.enabled && translation.sidebarOpen }"
-      :style="stageFilter ? { filter: stageFilter } : undefined"
     >
       <component
         v-if="isSupported"
@@ -468,6 +522,8 @@ onBeforeUnmount(() => {
         :initial-page="initialPage"
         :translation="translation.layer"
         :loupe-active="loupeActive"
+        :stage-filter="stageFilter"
+        :topbar-visible="show"
         @progress="onProgress"
         @ui-state="onUiState"
         @translation-select="translation.select"
@@ -478,25 +534,25 @@ onBeforeUnmount(() => {
       />
       <div v-else class="grid h-full place-items-center px-6 text-center">
         <div>
-          <p class="mb-1 font-extrabold text-[color:var(--accent)]">该漫画格式已不再支持</p>
+          <p class="mb-1 font-extrabold text-[color:var(--accent-text)]">该漫画格式已不再支持</p>
           <p class="text-sm text-[color:var(--text-dim)]">应用已移除 EPUB / MOBI 阅读支持，请从书架删除此条目后重新导入支持的格式（图片 / 压缩包 / PDF）。</p>
         </div>
       </div>
     </div>
 
-    <!-- click zones (滚动模式下隐藏, 让位于原生滚动) -->
-    <div v-if="!isWebtoon && !translation.enabled" class="pointer-events-none absolute inset-0 z-20">
+    <!-- click zones (滚动模式、放大拖拽、局部放大镜或翻译模式下隐藏, 让位于原生交互) -->
+    <div v-if="!isWebtoon && !translation.enabled && readerUi.zoom <= 1 && !loupeActive" class="pointer-events-none absolute inset-0 z-20">
       <button
         type="button"
         tabindex="-1"
-        class="pointer-events-auto absolute inset-y-24 left-0 w-[12%] cursor-w-resize bg-transparent"
+        class="pointer-events-auto absolute inset-y-24 left-0 w-[12%] cursor-pointer bg-transparent"
         :aria-label="readerUi.pageDir === 'rtl' ? '下一页' : '上一页'"
         @click="zone(readerUi.pageDir === 'rtl' ? 'next' : 'prev')"
       />
       <button
         type="button"
         tabindex="-1"
-        class="pointer-events-auto absolute inset-y-24 right-0 w-[12%] cursor-e-resize bg-transparent"
+        class="pointer-events-auto absolute inset-y-24 right-0 w-[12%] cursor-pointer bg-transparent"
         :aria-label="readerUi.pageDir === 'rtl' ? '上一页' : '下一页'"
         @click="zone(readerUi.pageDir === 'rtl' ? 'prev' : 'next')"
       />
@@ -509,6 +565,8 @@ onBeforeUnmount(() => {
         class="pointer-events-none absolute inset-x-0 top-0 z-30 flex justify-center px-4 pt-4"
         @mouseenter="clearHide"
         @mouseleave="scheduleHide"
+        @focusin="clearHide"
+        @focusout="scheduleHide"
       >
         <ReaderTopBar
           :title="comic.title"
@@ -516,6 +574,7 @@ onBeforeUnmount(() => {
           :position="position"
           :total="total"
           :locked="locked"
+          :fullscreen="fullscreen"
           :bookmarked="bookmarked"
           :translation-enabled="translation.enabled"
           @back="emit('back')"
@@ -532,12 +591,19 @@ onBeforeUnmount(() => {
     </Transition>
 
     <Transition name="view">
-      <div v-if="completed" class="chapter-end-slip pointer-events-auto absolute bottom-24 left-1/2 z-30 w-[min(92vw,520px)] -translate-x-1/2 p-5 text-center shadow-xl">
-        <p class="font-semibold">本章已读完</p>
-        <div class="mt-3 flex flex-wrap justify-center gap-2">
-          <button v-if="previousChapter" class="comic-btn" @click="openChapter(previousChapter)">上一章</button>
-          <button class="comic-btn" @click="emit('back')">返回书库</button>
-          <button v-if="nextChapter" class="comic-btn comic-btn--accent" @click="openChapter(nextChapter)">下一章</button>
+      <div
+        v-if="completed && !chapterEndDismissed"
+        class="reader-dock-wrapper pointer-events-none absolute inset-x-0 bottom-24 z-30 flex justify-center px-4"
+        :class="{ 'has-translation-panel': translation.enabled && translation.sidebarOpen }"
+      >
+        <div class="chapter-end-slip pointer-events-auto relative w-[min(92vw,520px)] p-5 text-center shadow-xl">
+          <button type="button" class="icon-button !h-8 !w-8 !basis-8 absolute right-2 top-2" aria-label="收起本章已读完提示" title="收起" @click="chapterEndDismissed = true"><Icon name="x" :size="16" /></button>
+          <p class="font-semibold">本章已读完</p>
+          <div class="mt-3 flex flex-wrap justify-center gap-2">
+            <button v-if="previousChapter" type="button" class="comic-btn" @click="openChapter(previousChapter)">上一章</button>
+            <button type="button" class="comic-btn" @click="emit('back')">返回书架</button>
+            <button v-if="nextChapter" type="button" class="comic-btn comic-btn--accent" @click="openChapter(nextChapter)">下一章</button>
+          </div>
         </div>
       </div>
     </Transition>
@@ -550,6 +616,8 @@ onBeforeUnmount(() => {
         :class="{ 'has-translation-panel': translation.enabled && translation.sidebarOpen }"
         @mouseenter="clearHide"
         @mouseleave="scheduleHide"
+        @focusin="clearHide"
+        @focusout="scheduleHide"
       >
         <ReaderControlDock
           :state="readerUi"
@@ -568,9 +636,9 @@ onBeforeUnmount(() => {
     </Transition>
 
     <Transition name="view">
-      <div v-if="introHint" class="pointer-events-none absolute inset-x-0 bottom-24 z-30 flex justify-center px-4">
-        <div class="rounded-lg border border-white/15 bg-black/70 px-4 py-2 text-xs font-medium text-white shadow-lg backdrop-blur-sm">
-          移到上下边缘显示控制栏 · 按 <kbd class="ml-1 rounded bg-white/15 px-1.5 py-0.5 font-bold">?</kbd> 查看快捷键
+      <div v-if="introHint && !(completed && !chapterEndDismissed)" class="pointer-events-none absolute inset-x-0 bottom-24 z-30 flex justify-center px-4">
+        <div class="glass-bar rounded-lg px-4 py-2 text-xs font-medium text-[color:var(--text)]">
+          移到上下边缘显示控制栏 · 按 <kbd class="kbd ml-1">?</kbd> 查看快捷键
         </div>
       </div>
     </Transition>
@@ -585,14 +653,14 @@ onBeforeUnmount(() => {
       @toggle-edit-block="toggleEditBlockPosition" @move-block="translation.moveBlock" @reset-block-position="translation.resetBlockPosition" @delete-block="translation.deleteBlock" @undo-delete="translation.undoDeleteBlock"
       @export-page="typesettingExport.start('png')" @export-book="typesettingExport.start('cbz')" @cancel-export="typesettingExport.cancel"
       @close="translation.sidebarOpen = false" @settings="translation.configOpen = true" @translate="translation.translatePage" @region="translation.startSelection"
-      @cancel="translation.cancel" @retry="translation.retry" @clear="translation.clearCache" @locate="locateTranslation" @correct="translation.correctSource" @batch="batchTranslation" />
+      @cancel="translation.cancel" @retry="translation.retry" @clear="confirmClearTranslationCache" @locate="locateTranslation" @correct="translation.correctSource" @batch="batchTranslation" />
     <div v-if="translation.enabled && !translation.sidebarOpen && !translation.selecting" class="translation-mini-dock" :class="{ 'is-topbar-hidden': !show }" @wheel.stop>
       <button type="button" class="comic-btn" @click="translation.sidebarOpen = true"><Icon name="languages" :size="16" />显示译文</button>
-      <button v-if="translation.displayMode === 'typeset'" type="button" class="comic-btn" title="按住对比原图（Alt）" @pointerdown="translation.setPeekingOriginal(true)" @pointerup="translation.setPeekingOriginal(false)" @pointerleave="translation.setPeekingOriginal(false)" @pointercancel="translation.setPeekingOriginal(false)"><Icon name="eye" :size="16" />原图</button>
+      <button v-if="translation.displayMode === 'typeset'" type="button" class="comic-btn" title="按住对比原图（Alt）" @pointerdown="translation.setPeekingOriginal(true)" @pointerup="translation.setPeekingOriginal(false)" @pointerleave="translation.setPeekingOriginal(false)" @pointercancel="translation.setPeekingOriginal(false)" @keydown.space.prevent="translation.setPeekingOriginal(true)" @keyup.space="translation.setPeekingOriginal(false)" @blur="translation.setPeekingOriginal(false)"><Icon name="eye" :size="16" />原图</button>
       <button type="button" class="comic-btn" :disabled="translation.busy" @click="translation.startSelection"><Icon name="scan-line" :size="16" />框选</button>
     </div>
     <div v-if="translation.selecting" class="translation-selection-hint" role="status" @wheel.stop>拖拽框选需要翻译的文字 <button type="button" class="translation-link" @click="translation.selecting = false; translation.sidebarOpen = true">取消 · Esc</button></div>
-    <TranslationCard v-if="translation.active" :key="`${translation.active.pageIndex}:${translation.active.block.id}`" :active="translation.active" :busy="translation.busy"
+    <TranslationCard v-if="translation.active" :key="`${translation.active.pageIndex}:${translation.active.block.id}`" :active="translation.active" :busy="translation.busy" :error="translation.sidebarOpen ? '' : translation.error" :topbar-visible="show"
       @close="translation.closeCard" @correct="translation.correctSource(translation.active!.pageIndex, translation.active!.block.id, $event)"
       @edit-position="toggleEditBlockPosition(translation.active!.pageIndex, translation.active!.block.id)"
       @delete="translation.deleteBlock(translation.active!.pageIndex, translation.active!.block.id)" />
@@ -603,7 +671,7 @@ onBeforeUnmount(() => {
     <Transition name="view">
       <div
         v-if="helpOpen"
-        class="absolute inset-0 z-40 grid place-items-center bg-black/40 p-6 backdrop-blur-sm"
+        class="absolute inset-0 z-40 grid place-items-center bg-[color:var(--scrim)] p-6 backdrop-blur-sm"
         @click.self="closeHelp"
         @keydown.esc.stop.prevent="closeHelp"
         @keydown="helpOverlay.trap($event)"
@@ -611,24 +679,24 @@ onBeforeUnmount(() => {
         <section ref="helpDialog" class="card w-[420px] max-w-full p-5" role="dialog" aria-modal="true" aria-labelledby="shortcut-title">
           <div class="mb-3 flex items-center justify-between">
             <h2 id="shortcut-title" class="font-display text-lg font-bold text-[color:var(--text)]">快捷键</h2>
-            <button class="icon-button" aria-label="关闭快捷键" title="关闭" @click="closeHelp"><Icon name="x" :size="19" /></button>
+            <button type="button" class="icon-button" aria-label="关闭快捷键" title="关闭" @click="closeHelp"><Icon name="x" :size="19" /></button>
           </div>
-          <ul class="space-y-1.5 text-sm text-[color:var(--text)]">
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">翻页 / 下一页</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">→</kbd><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">空格</kbd><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">PgDn</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">上一页</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">←</kbd><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">PgUp</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">单页 / 双页</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">1</kbd><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">2</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">方向 左→右 / 右→左</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">L</kbd><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">R</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">适应 宽/高/原大</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">F</kbd></li>
-            <li v-if="isSupported" class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">局部放大镜（按住）</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">Z</kbd></li>
-            <li v-if="comic.format === 'images'" class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">分镜引导阅读</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">G</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">切换全屏</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">Ctrl ⇧ F</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">显示/隐藏菜单</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">H</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">添加书签</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">B</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">翻译模式</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">T</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">嵌字时对比原图（按住）</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">Alt</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">本帮助</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">?</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">返回书架</span><kbd class="rounded bg-[color:var(--wash)] px-1.5 py-0.5 text-xs font-semibold">Esc</kbd></li>
-            <li class="flex justify-between gap-3"><span class="text-[color:var(--text-dim)]">触屏翻页</span><span class="text-xs">滑动 / 点按左右</span></li>
+          <ul class="space-y-2 text-sm text-[color:var(--text)]">
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">翻页（跟随方向）</span><span class="flex items-center gap-1"><kbd class="kbd">←</kbd><kbd class="kbd">→</kbd><kbd class="kbd">空格</kbd><kbd class="kbd">PgUp/Dn</kbd></span></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">缩放 / 复位</span><span class="flex items-center gap-1"><kbd class="kbd">+</kbd><kbd class="kbd">-</kbd><kbd class="kbd">0</kbd></span></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">单页 / 双页</span><span class="flex items-center gap-1"><kbd class="kbd">1</kbd><kbd class="kbd">2</kbd></span></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">方向 左→右 / 右→左</span><span class="flex items-center gap-1"><kbd class="kbd">L</kbd><kbd class="kbd">R</kbd></span></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">适应 宽/高/原大</span><kbd class="kbd">F</kbd></li>
+            <li v-if="isSupported" class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">局部放大镜（按住）</span><kbd class="kbd">Z</kbd></li>
+            <li v-if="comic.format === 'images'" class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">分镜引导阅读</span><kbd class="kbd">G</kbd></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">切换全屏</span><kbd class="kbd">Ctrl ⇧ F</kbd></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">显示/隐藏菜单</span><kbd class="kbd">H</kbd></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">添加书签</span><kbd class="kbd">B</kbd></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">翻译模式</span><kbd class="kbd">T</kbd></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">嵌字时对比原图（按住）</span><kbd class="kbd">Alt</kbd></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">本帮助</span><kbd class="kbd">?</kbd></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">关闭浮层 / 返回书架</span><kbd class="kbd">Esc</kbd></li>
+            <li class="flex items-center justify-between gap-3"><span class="text-[color:var(--text-dim)]">触屏翻页</span><span class="text-xs text-[color:var(--text-dim)]">滑动 / 点按左右</span></li>
           </ul>
         </section>
       </div>
@@ -638,7 +706,7 @@ onBeforeUnmount(() => {
     <Transition name="view">
       <div
         v-if="jumpOpen"
-        class="absolute inset-0 z-40 grid place-items-center bg-black/40 p-6 backdrop-blur-sm"
+        class="absolute inset-0 z-40 grid place-items-center bg-[color:var(--scrim)] p-6 backdrop-blur-sm"
         @click.self="closeJump"
         @keydown.esc.stop.prevent="closeJump"
         @keydown="jumpOverlay.trap($event)"
@@ -646,25 +714,28 @@ onBeforeUnmount(() => {
         <section ref="jumpDialog" class="card flex w-80 max-w-full flex-col gap-4 p-5" role="dialog" aria-modal="true" aria-labelledby="jump-title">
           <div class="flex items-center justify-between">
             <h2 id="jump-title" class="font-display text-lg font-bold text-[color:var(--text)]">跳转页码</h2>
-            <button class="icon-button" aria-label="关闭页码跳转" title="关闭" @click="closeJump"><Icon name="x" :size="19" /></button>
+            <button type="button" class="icon-button" aria-label="关闭页码跳转" title="关闭" @click="closeJump"><Icon name="x" :size="19" /></button>
           </div>
           <div class="flex items-center gap-2">
             <label for="jump-page" class="text-sm font-semibold text-[color:var(--text)]">页码</label>
             <input
               id="jump-page"
               v-model="jumpValue"
+              data-autofocus
               type="number"
               min="1"
               :max="total"
               inputmode="numeric"
-              class="h-11 w-24 rounded-lg border border-[color:var(--line)] bg-[color:var(--bg-elev)] px-3 text-[color:var(--text)] outline-none focus:border-[color:var(--accent)]"
-              @keyup.enter="submitJump"
+              class="h-11 w-24 rounded-lg border border-[color:var(--line)] bg-[color:var(--canvas)] px-3 text-[color:var(--text)] outline-none focus:border-[color:var(--accent)]"
+              @input="jumpError = ''"
+              @keyup.enter="!$event.isComposing && submitJump()"
             />
             <span class="text-sm text-[color:var(--text-dim)]">/ {{ total }} 页</span>
           </div>
+          <p v-if="jumpError" class="text-xs text-[color:var(--danger)]" role="alert">{{ jumpError }}</p>
           <div class="flex justify-end gap-2">
-            <button class="btn btn--ghost" @click="closeJump">取消</button>
-            <button class="btn btn--primary" @click="submitJump">跳转</button>
+            <button type="button" class="btn btn--ghost" @click="closeJump">取消</button>
+            <button type="button" class="btn btn--primary" @click="submitJump">跳转</button>
           </div>
         </section>
       </div>
@@ -674,7 +745,7 @@ onBeforeUnmount(() => {
     <Transition name="view">
       <div
         v-if="bookmarksOpen"
-        class="absolute inset-0 z-40 grid place-items-center bg-black/40 p-6 backdrop-blur-sm"
+        class="absolute inset-0 z-40 grid place-items-center bg-[color:var(--scrim)] p-6 backdrop-blur-sm"
         @click.self="closeReaderBookmarks"
         @keydown.esc.stop.prevent="closeReaderBookmarks"
         @keydown="bookmarkOverlay.trap($event)"
@@ -682,7 +753,7 @@ onBeforeUnmount(() => {
         <section ref="readerBookmarkDialog" class="card flex max-h-[80vh] w-96 max-w-full flex-col gap-3 p-5" role="dialog" aria-modal="true" aria-labelledby="reader-bookmark-title">
           <div class="mb-1 flex items-center justify-between">
             <h2 id="reader-bookmark-title" class="font-display text-lg font-bold text-[color:var(--text)]">本书书签</h2>
-            <button class="icon-button" aria-label="关闭本书书签" title="关闭" @click="closeReaderBookmarks"><Icon name="x" :size="19" /></button>
+            <button type="button" class="icon-button" aria-label="关闭本书书签" title="关闭" @click="closeReaderBookmarks"><Icon name="x" :size="19" /></button>
           </div>
           <div v-if="!bookmarkList.length" class="py-6 text-center text-sm text-[color:var(--text-dim)]">
             还没有书签，按 <kbd class="kbd">B</kbd> 添加当前页
@@ -693,12 +764,13 @@ onBeforeUnmount(() => {
               :key="bm.id"
               class="group flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 transition hover:bg-[color:var(--wash)]"
             >
-              <button class="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-sm text-[color:var(--text)]" @click="jumpBookmark(bm.position)">
+              <button type="button" class="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-sm text-[color:var(--text)]" @click="jumpBookmark(bm.position)">
                 <Icon name="bookmark" :size="15" />
                 <span class="truncate tabular-nums">{{ '第 ' + Math.round(bm.position) + ' 页' }}</span>
               </button>
-              <input :value="bm.label" class="min-w-0 flex-1 rounded-md border border-[color:var(--line)] bg-[color:var(--surface)] px-2 py-1.5 text-xs" placeholder="添加备注" :aria-label="`第 ${Math.round(bm.position)} 页书签备注`" @change="updateBm(bm.id, $event)" />
+              <input :value="bm.label" class="min-w-0 flex-1 rounded-md border border-[color:var(--line)] bg-[color:var(--canvas)] px-2 py-1.5 text-xs" placeholder="添加备注" :aria-label="`第 ${Math.round(bm.position)} 页书签备注`" @change="updateBm(bm.id, $event)" />
               <button
+                type="button"
                 class="icon-button shrink-0 text-[color:var(--text-dim)] hover:text-[color:var(--danger)]"
                 :aria-label="`删除第 ${Math.round(bm.position)} 页书签`"
                 title="删除书签"
@@ -711,9 +783,9 @@ onBeforeUnmount(() => {
     </Transition>
 
     <Transition name="view">
-      <div v-if="thumbnailsOpen" class="absolute inset-0 z-40 bg-black/55 p-6 backdrop-blur-sm" @click.self="closeThumbnails" @keydown.esc.stop.prevent="closeThumbnails" @keydown="thumbnailOverlay.trap($event)">
+      <div v-if="thumbnailsOpen" class="absolute inset-0 z-40 bg-[color:var(--scrim)] p-6 backdrop-blur-sm" @click.self="closeThumbnails" @keydown.esc.stop.prevent="closeThumbnails" @keydown="thumbnailOverlay.trap($event)">
         <section ref="thumbnailDialog" class="card mx-auto flex h-full max-w-5xl flex-col p-5" role="dialog" aria-modal="true" aria-labelledby="thumbnail-title">
-          <div class="mb-4 flex items-center justify-between"><div><h2 id="thumbnail-title" class="text-xl font-bold text-[color:var(--text)]">页缩略图</h2></div><button class="icon-button" aria-label="关闭页缩略图" @click="closeThumbnails"><Icon name="x" :size="19" /></button></div>
+          <div class="mb-4 flex items-center justify-between"><div><h2 id="thumbnail-title" class="text-xl font-bold text-[color:var(--text)]">页缩略图</h2></div><button type="button" class="icon-button" aria-label="关闭页缩略图" @click="closeThumbnails"><Icon name="x" :size="19" /></button></div>
           <VirtualThumbnailGrid :total="total" :current="Math.round(position)" :provider="thumbnailProvider" @jump="jumpThumbnail" />
         </section>
       </div>

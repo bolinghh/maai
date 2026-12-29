@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
 import { useReadingSettings } from '../stores/settings'
-import { focusFirst, trapFocus } from '../utils/focus'
+import { useOverlayFocus } from '../composables/useOverlayFocus'
 import Icon from './Icon.vue'
+import ThemeToggle from './ThemeToggle.vue'
+import PalettePicker from './PalettePicker.vue'
 import type { Comic } from '../types'
 import { useLibrary } from '../stores/library'
 
@@ -11,7 +13,10 @@ const emit = defineEmits<{ (e: 'update:modelValue', value: boolean): void }>()
 const settings = useReadingSettings()
 const library = useLibrary()
 const panel = ref<HTMLElement>()
-let opener: HTMLElement | null = null
+const open = ref(props.modelValue)
+const overlay = useOverlayFocus(open, panel)
+
+watch(() => props.modelValue, (v) => { open.value = v }, { immediate: true })
 
 function close() {
   emit('update:modelValue', false)
@@ -21,20 +26,6 @@ function rotatePage() {
   const current = values.indexOf(props.comic.rotation || 0)
   void library.setRotation(props.comic.id, values[(current + 1) % values.length])
 }
-
-watch(
-  () => props.modelValue,
-  async (open) => {
-    if (open) {
-      opener = document.activeElement as HTMLElement | null
-      await nextTick()
-      focusFirst(panel.value)
-    } else {
-      opener?.focus()
-      opener = null
-    }
-  },
-)
 </script>
 
 <template>
@@ -44,9 +35,9 @@ watch(
       class="absolute inset-0 z-40 flex justify-end"
       @click.self="close"
       @keydown.esc.stop.prevent="close"
-      @keydown="trapFocus($event, panel)"
+      @keydown="overlay.trap($event)"
     >
-      <div class="pointer-events-none absolute inset-0 bg-black/40 backdrop-blur-sm" aria-hidden="true" />
+      <div class="pointer-events-none absolute inset-0 bg-[color:var(--scrim)] backdrop-blur-sm" aria-hidden="true" />
 
       <aside
         ref="panel"
@@ -59,7 +50,7 @@ watch(
           <div>
             <h2 id="settings-title" class="mt-1 text-xl font-bold tracking-tight text-[color:var(--text)]">阅读设置</h2>
           </div>
-          <button class="icon-button" title="关闭" aria-label="关闭阅读设置" @click="close">
+          <button type="button" class="icon-button" title="关闭" aria-label="关闭阅读设置" @click="close">
             <Icon name="x" :size="19" />
           </button>
         </header>
@@ -113,14 +104,16 @@ watch(
               <div class="panel-row items-start">
                 <div class="min-w-0 pr-3">
                   <span class="panel-row__label">夜间反色（黑底护眼）</span>
-                  <p class="mt-1.5 text-xs leading-5 text-[color:var(--text-dim)]">反转白底黑字漫画为黑底阅读，保留彩色色相。</p>
+                  <p id="invert-help" class="mt-1.5 text-xs leading-5 text-[color:var(--text-dim)]">反转白底黑字漫画为黑底阅读，保留彩色色相。</p>
                 </div>
                 <button
+                  type="button"
                   class="toggle mt-0.5"
                   :class="settings.invert ? 'is-on' : ''"
                   role="switch"
                   :aria-checked="settings.invert"
                   aria-label="夜间反色"
+                  aria-describedby="invert-help"
                   @click="settings.invert = !settings.invert"
                 />
               </div>
@@ -146,6 +139,7 @@ watch(
                   <p id="sharpen-help" class="mt-1.5 text-xs leading-5 text-[color:var(--text-dim)]">让扫描页的线条和文字更清晰；只处理当前可见页面。</p>
                 </div>
                 <button
+                  type="button"
                   class="toggle mt-0.5"
                   :class="settings.sharpen ? 'is-on' : ''"
                   role="switch"
@@ -187,25 +181,39 @@ watch(
             <h3 id="layout-settings-heading" class="mb-3 text-xs font-bold uppercase tracking-[0.1em] text-[color:var(--text-dim)]">页面校正</h3>
             <div class="panel-section">
               <div class="panel-row">
-                <div><span class="panel-row__label">封面单页偏移</span><p class="mt-1 text-xs text-[color:var(--text-dim)]">双页模式先单独显示封面，再从第 2 页配对。</p></div>
-                <button class="toggle" :class="comic.spreadOffset === 1 ? 'is-on' : ''" role="switch" :aria-checked="comic.spreadOffset === 1" aria-label="封面单页偏移" @click="library.setSpreadOffset(comic.id, comic.spreadOffset === 1 ? 0 : 1)" />
+                <div><span class="panel-row__label">封面单页偏移</span><p id="spread-offset-help" class="mt-1 text-xs text-[color:var(--text-dim)]">双页模式先单独显示封面，再从第 2 页配对。</p></div>
+                <button type="button" class="toggle" :class="comic.spreadOffset === 1 ? 'is-on' : ''" role="switch" :aria-checked="comic.spreadOffset === 1" aria-label="封面单页偏移" aria-describedby="spread-offset-help" @click="library.setSpreadOffset(comic.id, comic.spreadOffset === 1 ? 0 : 1)" />
               </div>
               <div v-if="comic.format === 'images'" class="panel-row">
-                <div><span class="panel-row__label">跨页大图自动合并</span><p class="mt-1 text-xs text-[color:var(--text-dim)]">双页模式下自动识别横向跨页图，让它单独占一屏，避免与相邻页错配。</p></div>
-                <button class="toggle" :class="comic.autoSpread ? 'is-on' : ''" role="switch" :aria-checked="!!comic.autoSpread" aria-label="跨页大图自动合并" @click="library.setAutoSpread(comic.id, !comic.autoSpread)" />
+                <div><span class="panel-row__label">跨页大图自动合并</span><p id="auto-spread-help" class="mt-1 text-xs text-[color:var(--text-dim)]">双页模式下自动识别横向跨页图，让它单独占一屏，避免与相邻页错配。</p></div>
+                <button type="button" class="toggle" :class="comic.autoSpread ? 'is-on' : ''" role="switch" :aria-checked="!!comic.autoSpread" aria-label="跨页大图自动合并" aria-describedby="auto-spread-help" @click="library.setAutoSpread(comic.id, !comic.autoSpread)" />
               </div>
               <div class="panel-row">
                 <div><span class="panel-row__label">页面旋转</span><p class="mt-1 text-xs text-[color:var(--text-dim)]">按本书保存，适合方向错误的扫描页。</p></div>
-                <button class="comic-btn comic-btn--ghost" @click="rotatePage">{{ comic.rotation || 0 }}°</button>
+                <button type="button" class="comic-btn comic-btn--ghost" :aria-label="`页面旋转，当前 ${comic.rotation || 0} 度，点击顺时针旋转 90 度`" @click="rotatePage">{{ comic.rotation || 0 }}°</button>
               </div>
               <div v-if="comic.format === 'images'" class="panel-row">
-                <div><span class="panel-row__label">自动裁除纯色页边</span><p class="mt-1 text-xs text-[color:var(--text-dim)]">仅在页面进入可视窗口时处理。</p></div>
-                <button class="toggle" :class="comic.autoCrop ? 'is-on' : ''" role="switch" :aria-checked="!!comic.autoCrop" aria-label="自动裁除纯色页边" @click="library.setAutoCrop(comic.id, !comic.autoCrop)" />
+                <div><span class="panel-row__label">自动裁除纯色页边</span><p id="auto-crop-help" class="mt-1 text-xs text-[color:var(--text-dim)]">仅在页面进入可视窗口时处理。</p></div>
+                <button type="button" class="toggle" :class="comic.autoCrop ? 'is-on' : ''" role="switch" :aria-checked="!!comic.autoCrop" aria-label="自动裁除纯色页边" aria-describedby="auto-crop-help" @click="library.setAutoCrop(comic.id, !comic.autoCrop)" />
               </div>
             </div>
           </section>
 
-          <button class="btn btn--ghost w-full text-sm" @click="settings.reset()">恢复默认阅读设置</button>
+          <section aria-labelledby="appearance-settings-heading">
+            <h3 id="appearance-settings-heading" class="mb-3 text-xs font-bold uppercase tracking-[0.1em] text-[color:var(--text-dim)]">外观与色板</h3>
+            <div class="panel-section">
+              <div class="panel-row">
+                <span class="panel-row__label">明暗主题</span>
+                <ThemeToggle />
+              </div>
+              <div class="px-4 py-4">
+                <p class="mb-2.5 text-xs font-semibold text-[color:var(--text-dim)]">主题色板</p>
+                <PalettePicker />
+              </div>
+            </div>
+          </section>
+
+          <button type="button" class="btn btn--ghost w-full text-sm" @click="settings.reset()">恢复默认阅读设置</button>
         </div>
       </aside>
     </div>

@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import type { Comic } from '../types'
 import { useLibrary } from '../stores/library'
 import Icon from './Icon.vue'
+import UiContextMenu, { type ContextMenuEntry } from './ui/UiContextMenu.vue'
 import { focusFirst, navigateMenu } from '../utils/focus'
 import { sourceIssueLabel } from '../utils/library'
 
@@ -35,6 +36,40 @@ const readingProgress = computed(() =>
     ? `，已读 ${props.comic.lastPosition} / ${props.comic.totalPages} 页，${progress.value}%`
     : ''
 )
+
+const contextMenuItems = computed<ContextMenuEntry[]>(() => {
+  const c = props.comic
+  const isNative = c.source.type === 'native-dir' || c.source.type === 'native-file'
+  const issue = sourceIssueLabel(c.source)
+  const items: ContextMenuEntry[] = [
+    { type: 'item', label: c.lastReadAt > 0 ? '继续阅读' : '开始阅读', icon: 'book-open', action: () => emit('open', c) },
+    { type: 'item', label: '编辑书目', icon: 'edit', action: () => emit('edit', c) },
+    { type: 'item', label: c.favorite ? '取消收藏' : '加入收藏', icon: 'star', filled: !!c.favorite, action: () => emit('favorite', c.id) },
+    { type: 'item', label: '重置阅读进度', icon: 'refresh', action: () => emit('reset', c.id) },
+  ]
+  if (c.source.type === 'native-dir' || isNative || issue) {
+    items.push({ type: 'separator' })
+    if (c.source.type === 'native-dir') {
+      items.push({ type: 'item', label: '重新扫描目录', icon: 'scan-line', action: () => emit('rescan', c.id) })
+    }
+    if (isNative) {
+      items.push({ type: 'item', label: '重新关联来源', icon: 'folder-up', action: () => emit('relink', c.id) })
+    } else if (issue) {
+      items.push({
+        type: 'item',
+        label: c.source.type === 'input' || c.source.type === 'web-cache' ? '重新导入' : '重新授权',
+        icon: 'folder-up',
+        action: () => emit('relink', c.id),
+      })
+    }
+  }
+  items.push({ type: 'separator' })
+  if (isNative) {
+    items.push({ type: 'item', label: '删除源文件', icon: 'trash-2', danger: true, action: () => emit('delete-source', c) })
+  }
+  items.push({ type: 'item', label: '移出书架', icon: 'trash-2', danger: true, action: () => emit('remove', c.id) })
+  return items
+})
 
 function activate(event: MouseEvent) {
   props.selectable ? emit('toggle', props.comic.id, event.shiftKey) : emit('open', props.comic)
@@ -115,12 +150,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <UiContextMenu :items="contextMenuItems" :disabled="selectable">
   <article class="comic-card group relative" :class="{ 'comic-card--compact': compact, 'is-selected': selected, 'has-progress': comic.lastReadAt > 0 && !!comic.totalPages }">
     <button type="button" class="comic-card__body" :aria-label="selectable ? `${selected ? '取消选择' : '选择'} ${comic.title}` : `打开 ${comic.title}${readingProgress}`" :aria-pressed="selectable ? !!selected : undefined" @click="activate">
       <div class="comic-card__cover">
         <img v-if="coverUrl" :src="coverUrl" :alt="`${comic.title} 封面`" loading="lazy" decoding="async" />
         <div v-else class="comic-card__placeholder"><Icon name="book-open" :size="compact ? 24 : 36" :stroke-width="1.4" /></div>
         <span v-if="selectable" class="comic-card__selection" :class="{ 'is-selected': selected }" aria-hidden="true"><Icon v-if="selected" name="check" :size="15" /></span>
+        <span v-else-if="comic.favorite && !compact" class="comic-card__fav" title="已收藏" aria-label="已收藏"><Icon name="star" :size="12" filled trigger="none" /></span>
         <span v-if="sourceIssueLabel(comic.source)" class="comic-card__source-issue"><Icon name="alert-triangle" :size="13" />{{ sourceIssueLabel(comic.source) }}</span>
       </div>
       <div class="comic-card__info">
@@ -134,6 +171,7 @@ onBeforeUnmount(() => {
     </button>
     <button v-if="!selectable" ref="menuTrigger" type="button" class="comic-card__menu" :aria-label="`${comic.title} 的管理菜单`" title="管理漫画" aria-haspopup="menu" :aria-expanded="menuOpen" @click.stop="toggleMenu"><Icon name="more-horizontal" :size="17" /></button>
   </article>
+  </UiContextMenu>
 
   <Teleport to="body">
     <Transition name="library-menu">
@@ -146,14 +184,14 @@ onBeforeUnmount(() => {
       @keydown="navigateMenu($event, menuEl)"
       @keydown.esc.stop.prevent="closeMenu(true)"
     >
-      <button class="import-menu__item" role="menuitem" @click="closeMenu(); emit('edit', comic)"><Icon name="edit" :size="16" /> 编辑书目</button>
-      <button class="import-menu__item" role="menuitem" @click="closeMenu(); emit('favorite', comic.id)"><Icon name="bookmark" :size="16" /> {{ comic.favorite ? '取消收藏' : '加入收藏' }}</button>
-      <button class="import-menu__item" role="menuitem" @click="closeMenu(); emit('reset', comic.id)"><Icon name="refresh" :size="16" /> 重置进度</button>
-      <button v-if="comic.source.type === 'native-dir'" class="import-menu__item" role="menuitem" @click="closeMenu(); emit('rescan', comic.id)"><Icon name="scan-line" :size="16" /> 重新扫描</button>
-      <button v-if="comic.source.type === 'native-dir' || comic.source.type === 'native-file'" class="import-menu__item" role="menuitem" @click="closeMenu(); emit('relink', comic.id)"><Icon name="folder-up" :size="16" /> 重新关联</button>
-      <button v-else-if="sourceIssueLabel(comic.source)" class="import-menu__item" role="menuitem" @click="closeMenu(); emit('relink', comic.id)"><Icon name="folder-up" :size="16" /> {{ comic.source.type === 'input' || comic.source.type === 'web-cache' ? '重新导入' : '重新授权' }}</button>
-      <button v-if="comic.source.type === 'native-dir' || comic.source.type === 'native-file'" class="import-menu__item text-[color:var(--danger)]" role="menuitem" @click="closeMenu(); emit('delete-source', comic)"><Icon name="trash-2" :size="16" /> 删除源文件</button>
-      <button class="import-menu__item text-[color:var(--danger)]" role="menuitem" @click="closeMenu(); emit('remove', comic.id)"><Icon name="trash-2" :size="16" /> 移出书架</button>
+      <button type="button" class="import-menu__item" role="menuitem" @click="closeMenu(false); emit('edit', comic)"><Icon name="edit" :size="16" /> 编辑书目</button>
+      <button type="button" class="import-menu__item" role="menuitem" @click="closeMenu(); emit('favorite', comic.id)"><Icon name="star" :size="16" /> {{ comic.favorite ? '取消收藏' : '加入收藏' }}</button>
+      <button type="button" class="import-menu__item" role="menuitem" @click="closeMenu(); emit('reset', comic.id)"><Icon name="refresh" :size="16" /> 重置进度</button>
+      <button v-if="comic.source.type === 'native-dir'" type="button" class="import-menu__item" role="menuitem" @click="closeMenu(); emit('rescan', comic.id)"><Icon name="scan-line" :size="16" /> 重新扫描</button>
+      <button v-if="comic.source.type === 'native-dir' || comic.source.type === 'native-file'" type="button" class="import-menu__item" role="menuitem" @click="closeMenu(); emit('relink', comic.id)"><Icon name="folder-up" :size="16" /> 重新关联</button>
+      <button v-else-if="sourceIssueLabel(comic.source)" type="button" class="import-menu__item" role="menuitem" @click="closeMenu(); emit('relink', comic.id)"><Icon name="folder-up" :size="16" /> {{ comic.source.type === 'input' || comic.source.type === 'web-cache' ? '重新导入' : '重新授权' }}</button>
+      <button v-if="comic.source.type === 'native-dir' || comic.source.type === 'native-file'" type="button" class="import-menu__item is-danger" role="menuitem" @click="closeMenu(); emit('delete-source', comic)"><Icon name="trash-2" :size="16" /> 删除源文件</button>
+      <button type="button" class="import-menu__item is-danger" role="menuitem" @click="closeMenu(); emit('remove', comic.id)"><Icon name="trash-2" :size="16" /> 移出书架</button>
     </div>
     </Transition>
   </Teleport>

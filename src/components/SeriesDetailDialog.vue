@@ -7,6 +7,29 @@ import { fetchMetadataCover, searchMangaMetadata, type MetadataCandidate, type M
 import { nativeAvailable } from '../services/nativeFiles'
 import ComicCover from './ComicCover.vue'
 import Icon from './Icon.vue'
+import UiSelect from './ui/UiSelect.vue'
+
+const readModeOptions = [
+  { value: 'page', label: '翻页阅读' },
+  { value: 'webtoon', label: '条漫滚动' },
+]
+const pageModeOptions = [
+  { value: 'single', label: '单页' },
+  { value: 'double', label: '双页' },
+]
+const pageDirOptions = [
+  { value: 'rtl', label: 'RTL（从右向左）' },
+  { value: 'ltr', label: 'LTR（从左向右）' },
+]
+const fitOptions = [
+  { value: 'width', label: '适应宽度' },
+  { value: 'height', label: '适应高度' },
+  { value: 'actual', label: '原始尺寸' },
+]
+const metaSourceOptions = [
+  { value: 'bangumi', label: 'Bangumi' },
+  { value: 'anilist', label: 'AniList' },
+]
 
 const props = defineProps<{ modelValue: boolean; series: string; comics: Comic[] }>()
 const emit = defineEmits<{
@@ -136,7 +159,7 @@ async function applyCandidate(cand: MetadataCandidate) {
             <p class="mt-1 text-xs text-[color:var(--text-dim)]">共 {{ comics.length }} 话 · 已读完 {{ completedCount }} 话（{{ progressPct }}%）<span v-if="author"> · 作者：{{ author }}</span></p>
           </div>
           <div class="flex items-center gap-2 shrink-0">
-            <button v-if="comics.length" type="button" class="comic-btn comic-btn--ghost !py-1.5 text-xs text-[color:var(--danger)]" @click="emit('remove-series')"><Icon name="trash-2" :size="14" />删除合集</button>
+            <button v-if="comics.length" type="button" class="comic-btn comic-btn--ghost !min-h-8 !py-1.5 text-xs text-[color:var(--danger)]" @click="emit('remove-series')"><Icon name="trash-2" :size="14" />移出合集</button>
             <button type="button" class="icon-button" aria-label="关闭系列详情" @click="close"><Icon name="x" :size="19" /></button>
           </div>
         </header>
@@ -144,7 +167,7 @@ async function applyCandidate(cand: MetadataCandidate) {
         <div class="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
           <!-- 概览 -->
           <div class="flex flex-col gap-4 sm:flex-row">
-            <div v-if="primary" class="w-28 shrink-0 overflow-hidden rounded-lg border border-[color:var(--line)]">
+            <div v-if="primary" class="aspect-[3/4] w-28 shrink-0 self-start overflow-hidden rounded-lg border border-[color:var(--line)] bg-[color:var(--surface-2)]">
               <ComicCover :comic="primary" :alt="`${series} 封面`" />
             </div>
             <div class="min-w-0 flex-1 space-y-2">
@@ -163,44 +186,31 @@ async function applyCandidate(cand: MetadataCandidate) {
           <section class="rounded-xl border border-[color:var(--line)] bg-[color:var(--surface-2)] p-3.5 space-y-3">
             <div class="flex items-center justify-between gap-2">
               <h3 class="text-sm font-semibold text-[color:var(--text)]">系列默认阅读预设</h3>
-              <button type="button" class="comic-btn comic-btn--accent !py-1.5 text-xs" @click="saveAndApplyPreset">应用到本系列全部章节</button>
+              <button type="button" class="comic-btn comic-btn--accent !min-h-8 !py-1.5 text-xs" @click="saveAndApplyPreset">应用到本系列全部章节</button>
             </div>
             <div class="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-4">
-              <label class="space-y-1">
-                <span class="text-[color:var(--text-dim)]">阅读模式</span>
-                <select v-model="presetReadMode" class="translation-input !min-h-8 !py-1 text-xs">
-                  <option value="page">翻页阅读</option>
-                  <option value="webtoon">条漫滚动</option>
-                </select>
-              </label>
-              <label class="space-y-1">
-                <span class="text-[color:var(--text-dim)]">单/双页</span>
-                <select v-model="presetPageMode" class="translation-input !min-h-8 !py-1 text-xs">
-                  <option value="single">单页</option>
-                  <option value="double">双页</option>
-                </select>
-              </label>
-              <label class="space-y-1">
-                <span class="text-[color:var(--text-dim)]">阅读方向</span>
-                <select v-model="presetPageDir" class="translation-input !min-h-8 !py-1 text-xs">
-                  <option value="rtl">RTL（从右向左）</option>
-                  <option value="ltr">LTR（从左向右）</option>
-                </select>
-              </label>
-              <label class="space-y-1">
-                <span class="text-[color:var(--text-dim)]">适应方式</span>
-                <select v-model="presetFit" class="translation-input !min-h-8 !py-1 text-xs">
-                  <option value="width">适应宽度</option>
-                  <option value="height">适应高度</option>
-                  <option value="actual">原始尺寸</option>
-                </select>
-              </label>
+              <div class="space-y-1">
+                <span class="block text-[color:var(--text-dim)]">阅读模式</span>
+                <UiSelect v-model="presetReadMode" :options="readModeOptions" size="sm" aria-label="阅读模式" />
+              </div>
+              <div class="space-y-1">
+                <span class="block text-[color:var(--text-dim)]">单/双页</span>
+                <UiSelect v-model="presetPageMode" :options="pageModeOptions" size="sm" aria-label="单双页" />
+              </div>
+              <div class="space-y-1">
+                <span class="block text-[color:var(--text-dim)]">阅读方向</span>
+                <UiSelect v-model="presetPageDir" :options="pageDirOptions" size="sm" aria-label="阅读方向" />
+              </div>
+              <div class="space-y-1">
+                <span class="block text-[color:var(--text-dim)]">适应方式</span>
+                <UiSelect v-model="presetFit" :options="fitOptions" size="sm" aria-label="适应方式" />
+              </div>
             </div>
             <div class="flex flex-wrap gap-4 text-xs">
               <label class="flex items-center gap-1.5 cursor-pointer"><input v-model="presetAutoCrop" type="checkbox" /><span>自动裁去白边</span></label>
               <label class="flex items-center gap-1.5 cursor-pointer"><input v-model="presetAutoSpread" type="checkbox" /><span>双页宽图自动独占</span></label>
             </div>
-            <p v-if="presetStatus" class="text-xs text-[color:var(--accent)]" role="status">{{ presetStatus }}</p>
+            <p v-if="presetStatus" class="text-xs text-[color:var(--accent-text)]" role="status">{{ presetStatus }}</p>
           </section>
 
           <!-- 在线元数据刮削 -->
@@ -210,15 +220,12 @@ async function applyCandidate(cand: MetadataCandidate) {
               <label class="flex items-center gap-1.5 text-xs text-[color:var(--text-dim)] cursor-pointer"><input v-model="writeSidecar" type="checkbox" /><span>同步写入本地 ComicInfo.xml</span></label>
             </div>
             <form class="flex flex-wrap gap-2" @submit.prevent="runSearch">
-              <select v-model="metaSource" class="translation-input !w-28 !min-h-9 text-xs">
-                <option value="bangumi">Bangumi</option>
-                <option value="anilist">AniList</option>
-              </select>
-              <input v-model="searchQuery" class="translation-input flex-1 !min-h-9 text-sm" placeholder="输入系列名称搜索…" />
-              <button type="submit" class="comic-btn comic-btn--accent !py-1.5 text-xs" :disabled="searching">{{ searching ? '搜索中…' : '搜索' }}</button>
+              <UiSelect v-model="metaSource" :options="metaSourceOptions" size="sm" aria-label="元数据来源" trigger-class="!w-28 !min-h-9" />
+              <input v-model="searchQuery" aria-label="搜索系列元数据关键词" class="translation-input flex-1 !min-h-9 text-sm" placeholder="输入系列名称搜索…" />
+              <button type="submit" class="comic-btn comic-btn--accent !min-h-9 !py-1.5 text-xs" :disabled="searching">{{ searching ? '搜索中…' : '搜索' }}</button>
             </form>
             <p v-if="metaError" class="text-xs text-[color:var(--danger)]" role="alert">{{ metaError }}</p>
-            <p v-else-if="metaStatus" class="text-xs text-[color:var(--accent)]" role="status">{{ metaStatus }}</p>
+            <p v-else-if="metaStatus" class="text-xs text-[color:var(--accent-text)]" role="status">{{ metaStatus }}</p>
             <ul v-if="candidates.length" class="max-h-56 space-y-2 overflow-y-auto pr-1">
               <li v-for="cand in candidates" :key="`${cand.source}:${cand.id}`" class="flex items-start justify-between gap-3 rounded-lg border border-[color:var(--line)] bg-[color:var(--surface)] p-2.5 text-xs">
                 <div class="min-w-0 flex-1">
@@ -229,7 +236,7 @@ async function applyCandidate(cand: MetadataCandidate) {
                   <p v-if="cand.author" class="mt-0.5 text-[color:var(--text-dim)]">作者：{{ cand.author }}</p>
                   <p v-if="cand.summary" class="mt-1 line-clamp-2 text-[color:var(--text-dim)]">{{ cand.summary }}</p>
                 </div>
-                <button type="button" class="comic-btn shrink-0 !py-1 text-xs" :disabled="applying" @click="applyCandidate(cand)">{{ applying ? '应用中…' : '应用' }}</button>
+                <button type="button" class="comic-btn shrink-0 !min-h-8 !py-1 text-xs" :disabled="applying" @click="applyCandidate(cand)">{{ applying ? '应用中…' : '应用' }}</button>
               </li>
             </ul>
           </section>
@@ -241,7 +248,7 @@ async function applyCandidate(cand: MetadataCandidate) {
               <li v-for="c in comics" :key="c.id">
                 <button type="button" class="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition hover:bg-[color:var(--wash)]" @click="close(); emit('open', c)">
                   <span class="truncate font-medium text-[color:var(--text)]">{{ c.title }}</span>
-                  <span class="shrink-0 tabular-nums text-[color:var(--text-dim)]">{{ c.lastPosition > 0 ? `${Math.round(c.lastPosition)} / ${c.totalPages || '?'} 页` : `共 ${c.totalPages || '?'} 页` }}</span>
+                  <span class="shrink-0 tabular-nums text-[color:var(--text-dim)]">{{ c.lastReadAt > 0 ? `${Math.round(c.lastPosition)} / ${c.totalPages || '?'} 页` : `共 ${c.totalPages || '?'} 页` }}</span>
                 </button>
               </li>
             </ul>

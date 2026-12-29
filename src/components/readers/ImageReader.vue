@@ -13,7 +13,7 @@ import SharpenCanvas from './SharpenCanvas.vue'
 import type { TranslationActivation, TranslationLayerState, TranslationRect, TranslationSelection } from '../../types/translation'
 import { encodeTranslationFrame, frameFromBlob, normalizeRect, throwIfAborted } from '../../utils/translationImage'
 
-const props = defineProps<{ comic: Comic; files: ReaderFile[]; initialPage?: number | null; translation?: TranslationLayerState; loupeActive?: boolean }>()
+const props = defineProps<{ comic: Comic; files: ReaderFile[]; initialPage?: number | null; translation?: TranslationLayerState; loupeActive?: boolean; stageFilter?: string; topbarVisible?: boolean }>()
 const emit = defineEmits<{
   (e: 'progress', p: { position: number; total: number }): void
   (e: 'ui-state', state: ReaderUiState): void
@@ -207,11 +207,14 @@ function syncPanelUiState() {
   })
 }
 
+const panelStatus = ref<'loading' | 'empty' | 'error' | ''>('')
+
 async function loadPanelsForCurrentPage(jumpToLast = false) {
   panelAbort?.abort()
   if (!panelGuide.value || readMode.value !== 'page' || mode.value !== 'single') {
     currentPanels.value = []
     panelIndex.value = 0
+    panelStatus.value = ''
     syncPanelUiState()
     return
   }
@@ -221,11 +224,13 @@ async function loadPanelsForCurrentPage(jumpToLast = false) {
   if (cached) {
     currentPanels.value = cached
     panelIndex.value = jumpToLast && cached.length ? cached.length - 1 : 0
+    panelStatus.value = cached.length ? '' : 'empty'
     syncPanelUiState()
     return
   }
   const control = new AbortController()
   panelAbort = control
+  panelStatus.value = 'loading'
   try {
     const frame = await capturePage(page, control.signal)
     if (control.signal.aborted || disposed || idx.value !== page || !panelGuide.value) return
@@ -234,11 +239,13 @@ async function loadPanelsForCurrentPage(jumpToLast = false) {
     panelCache.set(cacheKey, panels)
     currentPanels.value = panels
     panelIndex.value = jumpToLast && panels.length ? panels.length - 1 : 0
+    panelStatus.value = panels.length ? '' : 'empty'
     syncPanelUiState()
   } catch {
     if (!control.signal.aborted) {
       currentPanels.value = []
       panelIndex.value = 0
+      panelStatus.value = 'error'
       syncPanelUiState()
     }
   }
@@ -261,6 +268,7 @@ function togglePanelGuide() {
     panelAbort?.abort()
     currentPanels.value = []
     panelIndex.value = 0
+    panelStatus.value = ''
   }
   syncPanelUiState()
 }
@@ -268,6 +276,14 @@ function togglePanelGuide() {
 const activePanelRect = computed<TranslationRect | null>(() => {
   if (!panelGuide.value || readMode.value !== 'page' || mode.value !== 'single' || !currentPanels.value.length) return null
   return currentPanels.value[Math.min(panelIndex.value, currentPanels.value.length - 1)] || null
+})
+
+const spreadTransformStyle = computed(() => {
+  if (panelGuide.value && activePanelRect.value && scale.value === 1) return undefined
+  return {
+    transform: `translate(${tx.value}px, ${ty.value}px) scale(${scale.value})`,
+    transition: dragging.value ? 'none' : 'transform .25s cubic-bezier(.16,1,.3,1)',
+  }
 })
 
 function pageTransformStyle(pageIndex: number) {
@@ -287,10 +303,7 @@ function pageTransformStyle(pageIndex: number) {
       }
     }
   }
-  return {
-    transform: `translate(${tx.value}px, ${ty.value}px) scale(${scale.value}) rotate(${rotation.value}deg)`,
-    transition: dragging.value ? 'none' : 'transform .25s cubic-bezier(.16,1,.3,1)',
-  }
+  return rotation.value ? { transform: `rotate(${rotation.value}deg)` } : undefined
 }
 
 // ---- 导航(两种模式统一出口) ----
@@ -305,12 +318,19 @@ function next() {
     return
   }
   pendingPanelTail = false
-  if (mode.value === 'double' && autoSpread.value) {
-    idx.value = alignDouble(Math.min(idx.value + 2, total - 1))
+  if (mode.value === 'double') {
+    if (autoSpread.value) {
+      const maxShown = Math.max(...visibleIdx.value)
+      if (maxShown >= total - 1) return
+      idx.value = alignDouble(Math.min(maxShown + 1, total - 1))
+    } else if (spreadOffset.value === 1 && idx.value === 0) {
+      idx.value = Math.min(1, total - 1)
+    } else {
+      const lastBase = alignDouble(total - 1)
+      idx.value = Math.min(idx.value + 2, lastBase)
+    }
   } else {
-    idx.value = mode.value === 'double' && spreadOffset.value === 1 && idx.value === 0
-      ? Math.min(1, total - 1)
-      : Math.min(idx.value + (mode.value === 'double' ? 2 : 1), total - 1)
+    idx.value = Math.min(idx.value + 1, total - 1)
   }
   currentIndex.value = idx.value
   resetZoom()
@@ -329,12 +349,18 @@ function prev() {
     return
   }
   pendingPanelTail = panelGuide.value && idx.value > 0
-  if (mode.value === 'double' && autoSpread.value) {
-    idx.value = alignDouble(Math.max(0, idx.value - 2))
+  if (mode.value === 'double') {
+    if (autoSpread.value) {
+      const minShown = Math.min(...visibleIdx.value)
+      if (minShown <= 0) return
+      idx.value = alignDouble(Math.max(0, minShown - 1))
+    } else if (spreadOffset.value === 1 && idx.value <= 1) {
+      idx.value = 0
+    } else {
+      idx.value = Math.max(idx.value - 2, 0)
+    }
   } else {
-    idx.value = mode.value === 'double' && spreadOffset.value === 1 && idx.value <= 1
-      ? 0
-      : Math.max(idx.value - (mode.value === 'double' ? 2 : 1), 0)
+    idx.value = Math.max(idx.value - 1, 0)
   }
   currentIndex.value = idx.value
   resetZoom()
@@ -965,7 +991,8 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
       >
       <div
         class="flex max-h-full max-w-full items-center justify-center gap-1 select-none"
-        :class="dragging ? 'cursor-grabbing' : scale > 1 ? 'cursor-grab' : ''"
+        :class="dragging ? 'cursor-grabbing' : (scale > 1 || fit === 'actual') ? 'cursor-grab' : ''"
+        :style="[spreadTransformStyle, stageFilter ? { filter: stageFilter } : undefined]"
         @pointerdown="onDown"
         @pointermove="onMove"
         @pointerup="onUp"
@@ -1023,9 +1050,12 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
         </div>
       </div>
       </div>
-      <div v-if="pageLoading && !pageBuffers[activeBuffer]?.length" class="absolute inset-0 grid place-items-center text-sm text-white/70" role="status">正在加载页面…</div>
-      <div v-else-if="pageLoading && loadingHint" class="pointer-events-none absolute bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-lg bg-[color:var(--surface-1)] px-3 py-2 text-sm text-[color:var(--text)]" role="status">正在加载页面…</div>
-      <div v-if="pageError" class="absolute inset-x-4 bottom-4 z-10 rounded-lg bg-[color:var(--surface-1)] p-3 text-center text-sm text-[color:var(--text)]" role="alert">{{ pageError }}</div>
+      <div v-if="pageLoading && !pageBuffers[activeBuffer]?.length" class="absolute inset-0 grid place-items-center text-sm text-[color:var(--stage-text-dim)]" role="status">正在加载页面…</div>
+      <div v-else-if="pageLoading && loadingHint" class="pointer-events-none absolute bottom-20 left-1/2 z-10 -translate-x-1/2 rounded-lg border border-[color:var(--line)] bg-[color:var(--surface-1)] px-3 py-2 text-sm text-[color:var(--text)] shadow-md" role="status">正在加载页面…</div>
+      <div v-if="panelGuide && panelStatus" class="pointer-events-none absolute bottom-20 left-1/2 z-10 -translate-x-1/2 rounded-lg border border-[color:var(--line)] bg-[color:var(--surface-1)] px-3 py-1.5 text-xs text-[color:var(--text)] shadow-md" :role="panelStatus === 'error' ? 'alert' : 'status'">
+        {{ panelStatus === 'loading' ? '正在识别当前页分镜…' : panelStatus === 'empty' ? '当前页未检测到分镜，已按整页显示' : '分镜识别失败，请检查本地 OCR 服务是否已启动' }}
+      </div>
+      <div v-if="pageError" class="absolute inset-x-4 bottom-20 z-10 rounded-lg border border-[color:var(--danger)]/35 bg-[color:var(--surface-1)] p-3 text-center text-sm text-[color:var(--danger)] shadow-md" role="alert">{{ pageError }}</div>
     </div>
 
     <!-- Webtoon 滚动模式: 滑动窗口, 仅渲染当前页±10的 img, 其余用占位维持滚动 -->
@@ -1033,6 +1063,7 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
       v-else
       ref="scrollEl"
       class="webtoon-scroll h-full w-full"
+      :style="stageFilter ? { filter: stageFilter } : undefined"
       @scroll="onScroll"
       @pointerdown="onDown"
       @pointermove="onMove"
@@ -1060,7 +1091,7 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
           />
           <div
             v-else-if="failedPages.has(i)"
-            class="absolute inset-0 grid place-items-center text-sm text-white/60"
+            class="absolute inset-0 grid place-items-center text-sm text-[color:var(--stage-text-dim)]"
             role="status"
           >
             此页加载失败
@@ -1098,12 +1129,13 @@ defineExpose({ next, prev, goTo, zoom, toggleReadMode, setMode, setDir, cycleFit
       <div
         v-if="loupeActive && loupe"
         aria-hidden="true"
-        class="reader-loupe pointer-events-none fixed z-50 rounded-full border-2 border-white/75 shadow-2xl"
+        class="reader-loupe pointer-events-none fixed z-50 rounded-full border-2 border-white/85 ring-1 ring-black/45 shadow-2xl"
         :style="{
           width: `${LOUPE_SIZE}px`,
           height: `${LOUPE_SIZE}px`,
           left: `${loupe.left}px`,
           top: `${loupe.top}px`,
+          filter: stageFilter,
           backgroundImage: `url(&quot;${loupe.src}&quot;)`,
           backgroundRepeat: 'no-repeat',
           backgroundSize: `${loupe.bgW}px ${loupe.bgH}px`,

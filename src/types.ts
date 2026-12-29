@@ -139,6 +139,7 @@ export type ResolvedReaderSource =
   | { kind: 'pdf'; files: ReaderFile[]; path?: string }
 
 export type ThemeMode = 'light' | 'dark' | 'system'
+export type ThemePalette = 'washi' | 'indigo' | 'celadon' | 'monochrome'
 
 export interface ReaderUiState {
   readMode: 'page' | 'webtoon'
