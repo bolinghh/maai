@@ -24,6 +24,7 @@ import {
 } from "./src/theme";
 import { groupIntoSeries, resolvedSeriesOf } from "./src/series";
 import { MaaiIcon, type IconName } from "./src/Icons";
+import { appLocale, applyAppLocale, normalizeLocale, tr } from "./src/i18n";
 import { LibraryView } from "./src/LibraryView";
 import { ReaderView } from "./src/ReaderView";
 
@@ -73,9 +74,11 @@ function App() {
   const showToast = (msg: string, tone?: ToastTone) => {
     const inferred: ToastTone =
       tone ??
-      (/失败|错误|无效/.test(msg)
+      (/失败|错误|无效|failed|error|invalid|couldn't|失敗|エラー/i.test(msg)
         ? "danger"
-        : /已保存|已完成|已开启|已导入|已恢复|已写回|已添加|扫描完成|刮削完成|整理完成|已还原|已撤销|已设为/.test(msg)
+        : /已保存|已完成|已开启|已导入|已恢复|已写回|已添加|扫描完成|刮削完成|整理完成|已还原|已撤销|已设为|saved|imported|restored|wrote|added|complete|enabled|undid|updated|set page|保存|完了|インポート|復元|追加|設定|オン|取り込み|更新しました/i.test(
+            msg
+          )
         ? "success"
         : "default");
     toastText.set(msg);
@@ -105,12 +108,17 @@ function App() {
     libraryPrefs.set({ ...DEFAULT_LIBRARY_PREFS, ...(res.libraryPrefs ?? {}) });
     themeDark.set(res.themeDark);
     themePalette.set(res.themePalette || "washi");
+    if (res.locale) {
+      applyAppLocale(normalizeLocale(res.locale), false);
+    } else {
+      applyAppLocale(appLocale(), false);
+    }
     lan.set(res.lan);
   };
 
   void callNative<BootstrapResponse>("bootstrap")
     .then(hydrateBootstrap)
-    .catch((err) => showToast(`初始化失败：${String(err)}`, "danger"));
+    .catch((err) => showToast(tr("app.initFailed", { err: String(err) }), "danger"));
 
   // Poll watched folder background auto-imports when on library screen
   let watchPollTimer: number | undefined;
@@ -121,7 +129,7 @@ function App() {
       void callNative<{ dirty: boolean }>("poll_watch_events")
         .then((res) => {
           if (res.dirty) {
-            void refreshLibrary().then(() => showToast("监听目录发现新漫画，已自动更新书架", "success"));
+            void refreshLibrary().then(() => showToast(tr("app.watchFoundNew"), "success"));
           }
         })
         .catch(() => {});
@@ -196,12 +204,12 @@ function App() {
         siblings: findSiblingsFor(res.book),
       });
     } catch (err) {
-      showToast(`打开失败：${String(err)}`, "danger");
+      showToast(tr("app.openFailed", { err: String(err) }), "danger");
     }
   };
 
   const openRemoteBook = async (sourceId: string, path: string) => {
-    showToast("正在连接远端漫画...");
+    showToast(tr("app.remoteConnecting"));
     try {
       const res = await callNative<{
         title: string;
@@ -227,10 +235,10 @@ function App() {
           bookmarks: [],
         });
       } else {
-        showToast("远端书目返回数据不完整，无法打开", "danger");
+        showToast(tr("app.remoteIncomplete"), "danger");
       }
     } catch (err) {
-      showToast(`远端打开失败：${String(err)}`, "danger");
+      showToast(tr("app.remoteOpenFailed", { err: String(err) }), "danger");
     }
   };
 
@@ -246,11 +254,11 @@ function App() {
         if (res.imported.length === 1) {
           void openBook(res.imported[0]!);
         } else if (res.imported.length > 1) {
-          showToast(`已导入 ${res.imported.length} 本漫画`, "success");
+          showToast(tr("app.importedCount", { count: res.imported.length }), "success");
         }
       }
     } catch (err) {
-      showToast(`导入失败：${String(err)}`, "danger");
+      showToast(tr("app.importFailed", { err: String(err) }), "danger");
     } finally {
       importing.set(false);
     }
@@ -259,17 +267,17 @@ function App() {
   const importFolder = async () => {
     if (importing()) return;
     importing.set(true);
-    showToast("正在后台扫描漫画目录...");
+    showToast(tr("app.scanningFolder"));
     try {
       const res = await callNative<{ cancelled: boolean; imported: BookRecord[] }>(
         "pick_and_import_folder"
       );
       if (!res.cancelled) {
         await refreshLibrary();
-        showToast(`扫描完成，共导入 ${res.imported.length} 本漫画`, "success");
+        showToast(tr("app.scanImported", { count: res.imported.length }), "success");
       }
     } catch (err) {
-      showToast(`目录导入失败：${String(err)}`, "danger");
+      showToast(tr("app.folderImportFailed", { err: String(err) }), "danger");
     } finally {
       importing.set(false);
     }
@@ -278,19 +286,19 @@ function App() {
   const importPaths = async (paths: string[]) => {
     if (importing() || paths.length === 0) return;
     importing.set(true);
-    showToast(`正在导入拖入的 ${paths.length} 个项目...`);
+    showToast(tr("app.dropImporting", { count: paths.length }));
     try {
       const res = await callNative<{ imported: BookRecord[] }>("import_paths", { paths });
       await refreshLibrary();
       if (res.imported.length === 0) {
-        showToast("未发现支持的漫画文件或图片目录");
+        showToast(tr("app.dropNoneFound"));
       } else if (res.imported.length === 1) {
-        showToast(`已导入《${res.imported[0]!.title}》`, "success");
+        showToast(tr("app.dropImportedOne", { title: res.imported[0]!.title }), "success");
       } else {
-        showToast(`拖拽导入完成，共导入 ${res.imported.length} 本漫画`, "success");
+        showToast(tr("app.dropImportedMany", { count: res.imported.length }), "success");
       }
     } catch (err) {
-      showToast(`拖拽导入失败：${String(err)}`, "danger");
+      showToast(tr("app.dropFailed", { err: String(err) }), "danger");
     } finally {
       importing.set(false);
     }
@@ -300,9 +308,12 @@ function App() {
     try {
       const res = await callNative<LanStatus>("toggle_lan_share", { enable });
       lan.set(res);
-      showToast(res.running ? `局域网共享已开启（端口 ${res.port}）` : "已关闭局域网共享", res.running ? "success" : "default");
+      showToast(
+        res.running ? tr("app.lanEnabled", { port: res.port ?? 17890 }) : tr("app.lanDisabled"),
+        res.running ? "success" : "default"
+      );
     } catch (err) {
-      showToast(`局域网服务启动失败：${String(err)}`, "danger");
+      showToast(tr("app.lanFailed", { err: String(err) }), "danger");
     }
   };
 
@@ -351,9 +362,9 @@ function App() {
       {
         key: "act-import-file",
         kind: "action",
-        title: "导入漫画文件",
-        subtitle: "选择本地 CBZ / RAR / 7z / EPUB / PDF",
-        meta: "操作",
+        title: tr("cmd.importFile.title"),
+        subtitle: tr("cmd.importFile.sub"),
+        meta: tr("cmd.meta.action"),
         icon: "plus",
         run: () => {
           cmdOpen.set(false);
@@ -363,9 +374,9 @@ function App() {
       {
         key: "act-import-folder",
         kind: "action",
-        title: "导入本地文件夹",
-        subtitle: "批量扫描目录中的漫画压缩包与图片集",
-        meta: "操作",
+        title: tr("cmd.importFolder.title"),
+        subtitle: tr("cmd.importFolder.sub"),
+        meta: tr("cmd.meta.action"),
         icon: "folder-plus",
         run: () => {
           cmdOpen.set(false);
@@ -375,9 +386,9 @@ function App() {
       {
         key: "act-theme",
         kind: "action",
-        title: themeDark() ? "切换至日间和纸模式" : "切换至暗色护眼模式",
-        subtitle: "切换全局界面明暗主题",
-        meta: "外观",
+        title: themeDark() ? tr("cmd.toggleTheme.toLight") : tr("cmd.toggleTheme.toDark"),
+        subtitle: tr("cmd.toggleTheme.sub"),
+        meta: tr("cmd.meta.appearance"),
         icon: themeDark() ? "sun" : "moon",
         run: () => {
           setTheme(!themeDark(), themePalette());
@@ -387,9 +398,11 @@ function App() {
       {
         key: "act-lan",
         kind: "action",
-        title: lan().running ? "关闭局域网共享" : "开启局域网共享",
-        subtitle: lan().running ? `正在广播（端口 ${lan().port}）` : "允许手机 / 平板在同一 Wi-Fi 下直连书库",
-        meta: "网络",
+        title: lan().running ? tr("cmd.lan.off") : tr("cmd.lan.on"),
+        subtitle: lan().running
+          ? tr("cmd.lan.subOn", { port: lan().port ?? 17890 })
+          : tr("cmd.lan.subOff"),
+        meta: tr("cmd.meta.network"),
         icon: "wifi",
         run: () => {
           cmdOpen.set(false);
@@ -586,7 +599,7 @@ function App() {
                     const target = cmdEntries()[cmdSelectedIdx()];
                     if (target) target.run();
                   }}
-                  placeholder="搜索书名、系列、作者或快捷操作"
+                  placeholder={tr("cmd.placeholder")}
                   style={{
                     flex: 1,
                     height: 36,
@@ -607,7 +620,7 @@ function App() {
                   <View style={{ paddingTop: 48, paddingBottom: 48, alignItems: "center", gap: 8 }}>
                     <MaaiIcon name="search" size={24} color={theme().textMuted} />
                     <Text style={{ fontSize: 13, color: theme().textSecondary, fontFamily: FONT_SANS }}>
-                      {`未找到与「${cmdQuery().trim()}」匹配的书目或操作`}
+                      {tr("cmd.empty", { query: cmdQuery().trim() })}
                     </Text>
                   </View>
                 </If>
@@ -698,9 +711,9 @@ function App() {
               }}
             >
               <View style={{ flexDirection: "row", alignItems: "center", gap: 16 }}>
-                <KeycapHint theme={theme} keys="↑↓" label="选择" />
-                <KeycapHint theme={theme} keys="Enter" label="打开" />
-                <KeycapHint theme={theme} keys="Esc" label="关闭" />
+                <KeycapHint theme={theme} keys="↑↓" label={tr("cmd.hint.select")} />
+                <KeycapHint theme={theme} keys="Enter" label={tr("cmd.hint.open")} />
+                <KeycapHint theme={theme} keys="Esc" label={tr("cmd.hint.close")} />
               </View>
               <Text
                 style={{
@@ -710,7 +723,7 @@ function App() {
                   fontVariant: TABULAR_NUMS,
                 }}
               >
-                {`${cmdEntries().length} 项`}
+                {tr("common.itemsCount", { count: cmdEntries().length })}
               </Text>
             </View>
           </View>

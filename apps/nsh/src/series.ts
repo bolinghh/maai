@@ -1,4 +1,5 @@
 import type { BookRecord, SeriesGroup, SortBy } from "./types";
+import { appLocale } from "./i18n";
 import {
   extractChapterNumber,
   extractVolumeNumber,
@@ -58,7 +59,7 @@ function compareChapters(a: BookRecord, b: BookRecord): number {
     if (cb < 0) return -1;
     return ca - cb;
   }
-  return a.title.localeCompare(b.title, "zh-CN", { numeric: true, sensitivity: "base" });
+  return a.title.localeCompare(b.title, appLocale(), { numeric: true, sensitivity: "base" });
 }
 
 export function groupIntoSeries(books: BookRecord[], sortBy: SortBy): SeriesGroup[] {
@@ -105,7 +106,7 @@ export function groupIntoSeries(books: BookRecord[], sortBy: SortBy): SeriesGrou
   }
 
   if (sortBy === "title") {
-    groups.sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true, sensitivity: "base" }));
+    groups.sort((a, b) => a.name.localeCompare(b.name, appLocale(), { numeric: true, sensitivity: "base" }));
   } else if (sortBy === "added") {
     groups.sort((a, b) => b.latestAddedAt - a.latestAddedAt);
   } else {

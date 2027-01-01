@@ -30,6 +30,7 @@ import { groupIntoSeries } from "./series";
 import { MaaiIcon, type IconName } from "./Icons";
 import { BatchEditModal, OrganizeLibraryModal } from "./LibraryModals";
 import { WindowControls } from "./WindowControls";
+import { appLocale, applyAppLocale, LOCALE_OPTIONS, tr } from "./i18n";
 
 export interface LibraryViewProps {
   theme: () => ThemeTokens;
@@ -344,7 +345,7 @@ export function LibraryView(props: LibraryViewProps) {
     });
     editBook.set(null);
     await props.onRefresh();
-    props.onToast("书目信息已保存");
+    props.onToast(tr("toast.metaSaved"));
   };
 
   const writeComicInfo = async () => {
@@ -365,22 +366,22 @@ export function LibraryView(props: LibraryViewProps) {
       });
       const res = await callNative<{ path: string }>("write_comic_info", { bookId: b.id });
       await props.onRefresh();
-      props.onToast(`已写回 ComicInfo.xml：${res.path}`);
+      props.onToast(tr("toast.comicInfoWritten", { path: res.path }));
     } catch (err) {
-      props.onToast(`写回 ComicInfo.xml 失败：${String(err)}`);
+      props.onToast(tr("toast.comicInfoFailed", { err: String(err) }));
     }
   };
 
   const doScrape = async (source: "bangumi" | "anilist") => {
     const q = scrapeQuery().trim();
     if (!q) return;
-    scrapeStatus.set(`正在从 ${source === "bangumi" ? "Bangumi" : "AniList"} 检索...`);
+    scrapeStatus.set(tr("toast.scrapingSource", { source: source === "bangumi" ? "Bangumi" : "AniList" }));
     try {
       const res = await callNative<MetadataCandidate[]>("scrape_metadata", { query: q, source });
       scrapeResults.set(res.slice(0, 6));
-      scrapeStatus.set(`找到 ${res.length} 条匹配`);
+      scrapeStatus.set(tr("toast.scrapeFound", { count: res.length }));
     } catch (err) {
-      scrapeStatus.set(`检索失败：${String(err)}`);
+      scrapeStatus.set(tr("toast.scrapeFailed", { err: String(err) }));
     }
   };
 
@@ -390,7 +391,7 @@ export function LibraryView(props: LibraryViewProps) {
     if (c.author) editAuthor.set(c.author);
     if (c.summary) editSummary.set(c.summary);
     if (c.tags.length) editTags.set(c.tags.join(", "));
-    scrapeStatus.set("已填入元数据（点击保存生效）");
+    scrapeStatus.set(tr("toast.metaFilled"));
     const b = editBook();
     if (b && c.coverUrl) {
       void callNative("save_metadata_cover", { url: c.coverUrl, bookId: b.id })
@@ -406,19 +407,19 @@ export function LibraryView(props: LibraryViewProps) {
       .filter((g) => !g.rep.coverId)
       .map((g) => ({ name: g.name, bookIds: g.books.map((b) => b.id) }));
     if (missing.length === 0) {
-      props.onToast("所有合集均已有封面");
+      props.onToast(tr("toast.allCoversExist"));
       return;
     }
     scrapingCovers.set(true);
-    props.onToast(`正在后台为 ${missing.length} 个合集获取封面...`);
+    props.onToast(tr("toast.scrapingCoversBg", { count: missing.length }));
     try {
       const res = await callNative<{ matched: number; total: number }>("scrape_missing_covers", {
         groups: missing,
       });
       await props.onRefresh();
-      props.onToast(`封面获取完成：匹配 ${res.matched} / ${res.total} 个合集`);
+      props.onToast(tr("toast.coversDone", { matched: res.matched, total: res.total }));
     } catch (err) {
-      props.onToast(`批量获取封面失败：${String(err)}`);
+      props.onToast(tr("toast.coversFailed", { err: String(err) }));
     } finally {
       scrapingCovers.set(false);
     }
@@ -431,7 +432,7 @@ export function LibraryView(props: LibraryViewProps) {
       remotePath.set(path || "/");
       remoteFiles.set(list);
     } catch (err) {
-      props.onToast(`连接远端失败：${String(err)}`);
+      props.onToast(tr("toast.remoteConnectFailed", { err: String(err) }));
     }
   };
 
@@ -439,7 +440,7 @@ export function LibraryView(props: LibraryViewProps) {
     const name = newRemoteName().trim();
     const url = newRemoteUrl().trim();
     if (!name || !url) {
-      props.onToast("请填写名称和地址");
+      props.onToast(tr("toast.remoteNeedFields"));
       return;
     }
     const id = `rm-${Date.now().toString(36)}`;
@@ -475,18 +476,18 @@ export function LibraryView(props: LibraryViewProps) {
       newRemoteName.set("");
       newRemoteUrl.set("");
       newRemotePass.set("");
-      props.onToast(`已添加远程书源：${name}`);
+      props.onToast(tr("toast.remoteAdded", { name }));
     } catch (err) {
-      props.onToast(`保存失败：${String(err)}`);
+      props.onToast(tr("toast.saveFailed", { err: String(err) }));
     }
   };
 
   const doBackup = async () => {
     try {
       const r = await callNative<{ cancelled: boolean; path?: string }>("export_backup");
-      if (!r.cancelled) props.onToast(`书库备份已导出：${r.path}`);
+      if (!r.cancelled) props.onToast(tr("toast.backupExported", { path: r.path ?? "" }));
     } catch (err) {
-      props.onToast(`备份失败：${String(err)}`);
+      props.onToast(tr("toast.backupFailed", { err: String(err) }));
     }
   };
 
@@ -497,30 +498,30 @@ export function LibraryView(props: LibraryViewProps) {
       );
       if (!r.cancelled) {
         await props.onReloadAll();
-        props.onToast(`已恢复 ${r.books ?? 0} 本书目与 ${r.bookmarks ?? 0} 条书签`);
+        props.onToast(tr("toast.backupRestored", { books: r.books ?? 0, bookmarks: r.bookmarks ?? 0 }));
       }
     } catch (err) {
-      props.onToast(`恢复备份失败：${String(err)}`);
+      props.onToast(tr("toast.restoreFailed", { err: String(err) }));
     }
   };
 
   const doClearCache = async () => {
     await callNative("clear_cache");
-    props.onToast("页面磁盘与内存缓存已清理");
+    props.onToast(tr("toast.cacheCleared"));
   };
 
   const doClearShelf = async () => {
     clearConfirmOpen.set(false);
     await callNative("clear_all_books");
     await props.onRefresh();
-    props.onToast("已清空书架（本地原文件不受影响）");
+    props.onToast(tr("toast.shelfCleared"));
   };
 
   const doReveal = async (path: string) => {
     try {
       await callNative("reveal_in_explorer", { path });
     } catch (err) {
-      props.onToast(`定位失败：${String(err)}`);
+      props.onToast(tr("toast.revealFailed", { err: String(err) }));
     }
   };
 
@@ -532,10 +533,10 @@ export function LibraryView(props: LibraryViewProps) {
       if (!res.cancelled) {
         if (res.folders) props.onWatchedFoldersChanged(res.folders);
         await props.onRefresh();
-        props.onToast(`已添加监听目录，首次扫描入库 ${res.importedCount ?? 0} 本漫画`);
+        props.onToast(tr("toast.watchAdded", { count: res.importedCount ?? 0 }));
       }
     } catch (err) {
-      props.onToast(`添加监听目录失败：${String(err)}`);
+      props.onToast(tr("toast.watchAddFailed", { err: String(err) }));
     }
   };
 
@@ -543,20 +544,20 @@ export function LibraryView(props: LibraryViewProps) {
     try {
       const res = await callNative<{ folders: string[] }>("remove_watched_folder", { path });
       props.onWatchedFoldersChanged(res.folders);
-      props.onToast("已移除监听目录");
+      props.onToast(tr("toast.watchRemoved"));
     } catch (err) {
-      props.onToast(`移除失败：${String(err)}`);
+      props.onToast(tr("toast.removeFailed", { err: String(err) }));
     }
   };
 
   const doRescanWatched = async () => {
-    props.onToast("正在扫描所有监听目录...");
+    props.onToast(tr("toast.watchScanning"));
     try {
       const res = await callNative<{ importedCount: number }>("rescan_watched_folders");
       await props.onRefresh();
-      props.onToast(`扫描完成，更新 ${res.importedCount} 本书目`);
+      props.onToast(tr("toast.watchScanDone", { count: res.importedCount }));
     } catch (err) {
-      props.onToast(`扫描失败：${String(err)}`);
+      props.onToast(tr("toast.scanFailed", { err: String(err) }));
     }
   };
 
@@ -572,13 +573,13 @@ export function LibraryView(props: LibraryViewProps) {
       await callNative("reset_progress", { bookId: b.id });
     }
     await props.onRefresh();
-    props.onToast("已重置阅读进度");
+    props.onToast(tr("toast.progressReset"));
   };
 
   const deleteBooksFromShelf = async (list: BookRecord[]) => {
     await callNative("batch_delete_books", { ids: list.map((b) => b.id) });
     await props.onRefresh();
-    props.onToast(list.length > 1 ? `已将合集（${list.length} 卷）移出书架` : "已移出书架");
+    props.onToast(list.length > 1 ? tr("toast.removedSeries", { count: list.length }) : tr("toast.removedBook"));
   };
 
   const batchRemoveSelected = async () => {
@@ -588,7 +589,7 @@ export function LibraryView(props: LibraryViewProps) {
     selectedIds.set([]);
     selectMode.set(false);
     await props.onRefresh();
-    props.onToast(`已将 ${ids.length} 本漫画移出书架（原文件保留）`);
+    props.onToast(tr("toast.batchRemoved", { count: ids.length }));
   };
 
   const cycleDensity = () => {
@@ -599,7 +600,11 @@ export function LibraryView(props: LibraryViewProps) {
   };
 
   const densityLabel = computed(() =>
-    prefs().gridDensity === "compact" ? "紧凑" : prefs().gridDensity === "spacious" ? "宽松" : "舒适"
+    prefs().gridDensity === "compact"
+      ? tr("lib.density.compact")
+      : prefs().gridDensity === "spacious"
+      ? tr("lib.density.spacious")
+      : tr("lib.density.comfortable")
   );
 
   const isBookshelfView = computed(() => shelf() !== "remote" && shelf() !== "bookmarks");
@@ -663,7 +668,9 @@ export function LibraryView(props: LibraryViewProps) {
               <Text style={{ fontSize: 15, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
                 Maai
               </Text>
-              <Text style={{ fontSize: 11, color: t().textMuted, fontFamily: FONT_SANS }}>间合</Text>
+              <Text style={{ fontSize: 11, color: t().textMuted, fontFamily: FONT_SANS }}>
+                {tr("brand.subtitle")}
+              </Text>
             </View>
           </View>
         </TitleBar>
@@ -681,12 +688,12 @@ export function LibraryView(props: LibraryViewProps) {
                 paddingBottom: 8,
               }}
             >
-              书架
+              {tr("lib.section.shelf")}
             </Text>
           <SidebarRow
             theme={t}
             icon="grid"
-            label="全部漫画"
+            label={tr("lib.shelf.all")}
             count={counts().all}
             active={shelf() === "all" && !activeTag()}
             onPress={() => {
@@ -698,7 +705,7 @@ export function LibraryView(props: LibraryViewProps) {
           <SidebarRow
             theme={t}
             icon="clock"
-            label="阅读中"
+            label={tr("lib.shelf.reading")}
             count={counts().reading}
             active={shelf() === "reading"}
             onPress={() => {
@@ -710,7 +717,7 @@ export function LibraryView(props: LibraryViewProps) {
           <SidebarRow
             theme={t}
             icon="book-open"
-            label="未开始"
+            label={tr("lib.shelf.unread")}
             count={counts().unread}
             active={shelf() === "unread"}
             onPress={() => {
@@ -722,7 +729,7 @@ export function LibraryView(props: LibraryViewProps) {
           <SidebarRow
             theme={t}
             icon="check"
-            label="已完成"
+            label={tr("lib.shelf.completed")}
             count={counts().completed}
             active={shelf() === "completed"}
             onPress={() => {
@@ -734,7 +741,7 @@ export function LibraryView(props: LibraryViewProps) {
           <SidebarRow
             theme={t}
             icon="star"
-            label="收藏"
+            label={tr("lib.shelf.favorite")}
             count={counts().favorite}
             active={shelf() === "favorite"}
             onPress={() => {
@@ -746,7 +753,7 @@ export function LibraryView(props: LibraryViewProps) {
           <SidebarRow
             theme={t}
             icon="bookmark"
-            label="书签"
+            label={tr("lib.shelf.bookmarks")}
             count={counts().bookmarks}
             active={shelf() === "bookmarks"}
             onPress={() => {
@@ -757,7 +764,7 @@ export function LibraryView(props: LibraryViewProps) {
           <SidebarRow
             theme={t}
             icon="server"
-            label="局域网 / NAS"
+            label={tr("lib.shelf.remote")}
             count={props.remoteSources().length}
             active={shelf() === "remote"}
             onPress={() => {
@@ -780,7 +787,7 @@ export function LibraryView(props: LibraryViewProps) {
                 paddingBottom: 8,
               }}
             >
-              标签
+              {tr("lib.section.tags")}
             </Text>
             <Scroll style={{ flex: 1 }}>
               <View style={{ gap: 2 }}>
@@ -810,7 +817,7 @@ export function LibraryView(props: LibraryViewProps) {
           <SidebarRow
             theme={t}
             icon="settings"
-            label="设置"
+            label={tr("lib.settings")}
             count={0}
             active={settingsOpen()}
             dot={props.lan().running || props.watchedFolders().length > 0 ? t().success : undefined}
@@ -881,10 +888,10 @@ export function LibraryView(props: LibraryViewProps) {
               }}
               placeholder={
                 shelfContainerW() < 700
-                  ? "搜索"
+                  ? tr("lib.search.short")
                   : shelfContainerW() < 800
-                  ? "搜索书库"
-                  : "搜索书名、系列、作者或标签"
+                  ? tr("lib.search.medium")
+                  : tr("lib.search.full")
               }
               style={{
                 flex: 1,
@@ -930,7 +937,7 @@ export function LibraryView(props: LibraryViewProps) {
                 tooltip={
                   <Tooltip placement="bottom" delay={260} style={tooltipStyle(t())}>
                     <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>
-                      打开快速命令面板
+                      {tr("lib.cmdTooltip")}
                     </Text>
                   </Tooltip>
                 }
@@ -990,15 +997,15 @@ export function LibraryView(props: LibraryViewProps) {
                     }}
                   >
                     <Text style={{ fontSize: 13, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                      {sortBy() === "title" ? "按书名" : sortBy() === "added" ? "新导入" : "最近阅读"}
+                      {sortBy() === "title" ? tr("lib.sort.title") : sortBy() === "added" ? tr("lib.sort.added") : tr("lib.sort.recent")}
                     </Text>
                     <MaaiIcon name="chevron-down" size={14} hover={sortHovered()} color={t().textMuted} />
                   </View>
                 }
               >
-                <MenuEntry theme={t} icon={sortBy() === "recent" ? "check" : "clock"} label="最近阅读" onSelect={() => sortBy.set("recent")} />
-                <MenuEntry theme={t} icon={sortBy() === "title" ? "check" : "book-open"} label="按书名排序" onSelect={() => sortBy.set("title")} />
-                <MenuEntry theme={t} icon={sortBy() === "added" ? "check" : "plus"} label="按导入时间" onSelect={() => sortBy.set("added")} />
+                <MenuEntry theme={t} icon={sortBy() === "recent" ? "check" : "clock"} label={tr("lib.sort.recent")} onSelect={() => sortBy.set("recent")} />
+                <MenuEntry theme={t} icon={sortBy() === "title" ? "check" : "book-open"} label={tr("lib.sort.titleFull")} onSelect={() => sortBy.set("title")} />
+                <MenuEntry theme={t} icon={sortBy() === "added" ? "check" : "plus"} label={tr("lib.sort.addedFull")} onSelect={() => sortBy.set("added")} />
               </Menu>
 
               <If when={prefs().viewMode === "grid" && shelfContainerW() >= 820}>
@@ -1009,7 +1016,7 @@ export function LibraryView(props: LibraryViewProps) {
                   tooltip={
                     <Tooltip placement="bottom" delay={260} style={tooltipStyle(t())}>
                       <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>
-                        切换封面网格密度
+                        {tr("lib.density.tooltip")}
                       </Text>
                     </Tooltip>
                   }
@@ -1055,7 +1062,7 @@ export function LibraryView(props: LibraryViewProps) {
                     onPress={() => props.onUpdateLibraryPrefs({ viewMode: "grid" })}
                     tooltip={
                       <Tooltip placement="bottom" delay={260} style={tooltipStyle(t())}>
-                        <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>封面网格</Text>
+                        <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>{tr("lib.view.grid")}</Text>
                       </Tooltip>
                     }
                     style={{
@@ -1083,7 +1090,7 @@ export function LibraryView(props: LibraryViewProps) {
                     onPress={() => props.onUpdateLibraryPrefs({ viewMode: "list" })}
                     tooltip={
                       <Tooltip placement="bottom" delay={260} style={tooltipStyle(t())}>
-                        <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>紧凑列表</Text>
+                        <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>{tr("lib.view.list")}</Text>
                       </Tooltip>
                     }
                     style={{
@@ -1144,16 +1151,20 @@ export function LibraryView(props: LibraryViewProps) {
                 >
                   <MaaiIcon name="plus" size={16} hover={importHovered()} color={t().accentInk} />
                   <Text style={{ fontSize: 13, fontWeight: "500", color: t().accentInk, fontFamily: FONT_SANS }}>
-                    {props.importing() ? "导入中..." : shelfContainerW() < 740 ? "导入" : "导入漫画"}
+                    {props.importing()
+                      ? tr("lib.import.busy")
+                      : shelfContainerW() < 740
+                      ? tr("lib.import.short")
+                      : tr("lib.import.full")}
                   </Text>
                   <MaaiIcon name="chevron-down" size={14} hover={importHovered()} color={t().accentInk} />
                 </View>
               }
             >
-              <MenuEntry theme={t} icon="book-open" label="导入漫画文件（CBZ/RAR/7z/PDF）" onSelect={props.onImportFiles} />
-              <MenuEntry theme={t} icon="folder-plus" label="导入本地文件夹" onSelect={props.onImportFolder} />
+              <MenuEntry theme={t} icon="book-open" label={tr("lib.import.files")} onSelect={props.onImportFiles} />
+              <MenuEntry theme={t} icon="folder-plus" label={tr("lib.import.folder")} onSelect={props.onImportFolder} />
               <MenuSeparator style={{ height: 1, backgroundColor: t().borderHairline, marginTop: 4, marginBottom: 4 }} />
-              <MenuEntry theme={t} icon="folder" label="管理自动监听目录" onSelect={() => settingsOpen.set(true)} />
+              <MenuEntry theme={t} icon="folder" label={tr("lib.import.manageWatch")} onSelect={() => settingsOpen.set(true)} />
             </Menu>
 
             {/* Overflow Menu */}
@@ -1168,7 +1179,9 @@ export function LibraryView(props: LibraryViewProps) {
                   onMouseLeave={() => moreHovered.set(false)}
                   tooltip={
                     <Tooltip placement="bottom" delay={260} style={tooltipStyle(t())}>
-                      <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>更多书库操作</Text>
+                      <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>
+                        {tr("lib.more.tooltip")}
+                      </Text>
                     </Tooltip>
                   }
                   style={{
@@ -1191,17 +1204,17 @@ export function LibraryView(props: LibraryViewProps) {
                 <MenuEntry
                   theme={t}
                   icon={prefs().viewMode === "grid" ? "list" : "grid"}
-                  label={prefs().viewMode === "grid" ? "切换为紧凑列表" : "切换为封面网格"}
+                  label={prefs().viewMode === "grid" ? tr("lib.view.switchToList") : tr("lib.view.switchToGrid")}
                   onSelect={() =>
                     props.onUpdateLibraryPrefs({ viewMode: prefs().viewMode === "grid" ? "list" : "grid" })
                   }
                 />
               </If>
-              <MenuEntry theme={t} icon="bar-chart" label="阅读统计" onSelect={() => statsOpen.set(true)} />
+              <MenuEntry theme={t} icon="bar-chart" label={tr("lib.more.stats")} onSelect={() => statsOpen.set(true)} />
               <MenuEntry
                 theme={t}
                 icon="list-checks"
-                label={selectMode() ? "退出批量多选" : "批量多选管理"}
+                label={selectMode() ? tr("lib.more.selectOff") : tr("lib.more.selectOn")}
                 onSelect={() => {
                   const next = !selectMode();
                   selectMode.set(next);
@@ -1211,28 +1224,28 @@ export function LibraryView(props: LibraryViewProps) {
               <MenuEntry
                 theme={t}
                 icon="folder-open"
-                label="批量整理与重命名"
+                label={tr("lib.more.organize")}
                 onSelect={() => organizeOpen.set(true)}
               />
               <MenuEntry
                 theme={t}
                 icon="image"
-                label={scrapingCovers() ? "正在获取封面..." : "自动获取缺失合集封面"}
+                label={scrapingCovers() ? tr("lib.more.scrapingCovers") : tr("lib.more.scrapeCovers")}
                 onSelect={() => void doAutoScrapeCovers()}
               />
               <MenuSeparator style={{ height: 1, backgroundColor: t().borderHairline, marginTop: 4, marginBottom: 4 }} />
-              <MenuEntry theme={t} icon="download" label="备份书库数据（JSON）" onSelect={() => void doBackup()} />
-              <MenuEntry theme={t} icon="upload" label="恢复书库备份（JSON）" onSelect={() => void doRestoreBackup()} />
-              <MenuEntry theme={t} icon="hard-drive" label="清理页面缓存" onSelect={() => void doClearCache()} />
+              <MenuEntry theme={t} icon="download" label={tr("lib.more.backup")} onSelect={() => void doBackup()} />
+              <MenuEntry theme={t} icon="upload" label={tr("lib.more.restore")} onSelect={() => void doRestoreBackup()} />
+              <MenuEntry theme={t} icon="hard-drive" label={tr("lib.more.clearCache")} onSelect={() => void doClearCache()} />
               <MenuSeparator style={{ height: 1, backgroundColor: t().borderHairline, marginTop: 4, marginBottom: 4 }} />
               <MenuEntry
                 theme={t}
                 icon="trash"
-                label="清空书架"
+                label={tr("lib.more.clearShelf")}
                 danger
                 onSelect={() => {
                   if (props.books().length > 0) clearConfirmOpen.set(true);
-                  else props.onToast("书架已经是空的");
+                  else props.onToast(tr("clear.alreadyEmpty"));
                 }}
               />
             </Menu>
@@ -1268,27 +1281,27 @@ export function LibraryView(props: LibraryViewProps) {
                   fontVariant: TABULAR_NUMS,
                 }}
               >
-                {`已选择 ${selectedIds().length} 本`}
+                {tr("lib.batch.selected", { count: selectedIds().length })}
               </Text>
-              <ActionBtn theme={t} icon="check" label="全选当前" onPress={selectAllFiltered} />
-              <ActionBtn theme={t} icon="square" label="取消全选" onPress={() => selectedIds.set([])} />
+              <ActionBtn theme={t} icon="check" label={tr("lib.batch.selectAll")} onPress={selectAllFiltered} />
+              <ActionBtn theme={t} icon="square" label={tr("lib.batch.clearSelection")} onPress={() => selectedIds.set([])} />
             </View>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <ActionBtn
                 theme={t}
                 icon="tag"
-                label="批量改系列 / 标签"
+                label={tr("lib.batch.editMeta")}
                 onPress={() => {
-                  if (selectedIds().length === 0) props.onToast("请先勾选要编辑的漫画");
+                  if (selectedIds().length === 0) props.onToast(tr("lib.batch.selectFirst"));
                   else batchEditOpen.set(true);
                 }}
               />
-              <ActionBtn theme={t} icon="folder-open" label="整理 / 重命名" onPress={() => organizeOpen.set(true)} />
-              <ActionBtn theme={t} icon="trash" label="批量移出书架" danger onPress={() => void batchRemoveSelected()} />
+              <ActionBtn theme={t} icon="folder-open" label={tr("lib.batch.organize")} onPress={() => organizeOpen.set(true)} />
+              <ActionBtn theme={t} icon="trash" label={tr("lib.batch.remove")} danger onPress={() => void batchRemoveSelected()} />
               <ActionBtn
                 theme={t}
                 accent
-                label="完成"
+                label={tr("common.done")}
                 onPress={() => {
                   selectMode.set(false);
                   selectedIds.set([]);
@@ -1304,7 +1317,7 @@ export function LibraryView(props: LibraryViewProps) {
             <View style={{ padding: 24, gap: 16 }}>
               <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
                 <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                  全部书签
+                  {tr("lib.shelf.bookmarksTitle")}
                 </Text>
                 <Text
                   style={{
@@ -1314,7 +1327,7 @@ export function LibraryView(props: LibraryViewProps) {
                     fontVariant: TABULAR_NUMS,
                   }}
                 >
-                  {`${props.bookmarks().length} 条 · 点击直达对应页`}
+                  {tr("lib.bm.countHint", { count: props.bookmarks().length })}
                 </Text>
               </View>
 
@@ -1322,10 +1335,10 @@ export function LibraryView(props: LibraryViewProps) {
                 <View style={{ paddingTop: 64, paddingBottom: 64, alignItems: "center", gap: 12 }}>
                   <MaaiIcon name="bookmark" size={24} color={t().textMuted} />
                   <Text style={{ fontSize: 15, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                    暂无全局书签
+                    {tr("lib.bm.emptyTitle")}
                   </Text>
                   <Text style={{ fontSize: 13, lineHeight: 20, color: t().textSecondary, fontFamily: FONT_SANS }}>
-                    阅读时按 B 键或点击顶部书签按钮即可收藏当前页，后续可在此集中回看。
+                    {tr("lib.bm.emptyDesc")}
                   </Text>
                 </View>
               </If>
@@ -1334,7 +1347,7 @@ export function LibraryView(props: LibraryViewProps) {
                 <Each of={props.bookmarks()} key={(bm) => bm.id}>
                   {(bm) => {
                     const b = () => bookMap().get(bm().bookId);
-                    const pageLabel = () => `第 ${bm().page + 1} 页`;
+                    const pageLabel = () => tr("common.pageNumber", { page: bm().page + 1 });
                     const noteText = () => {
                       const raw = (bm().label || "").trim();
                       return raw && raw !== pageLabel() ? `${raw} · ${pageLabel()}` : pageLabel();
@@ -1348,12 +1361,12 @@ export function LibraryView(props: LibraryViewProps) {
                         onOpen={() => {
                           const target = b();
                           if (target) props.onOpenBook(target, bm().page);
-                          else props.onToast("该书签对应的漫画已不在书架中");
+                          else props.onToast(tr("lib.bm.missingBook"));
                         }}
                         onDelete={() => {
                           void callNative("delete_bookmark", { id: bm().id, bookId: bm().bookId })
                             .then(() => props.onRefresh())
-                            .then(() => props.onToast("已删除书签"));
+                            .then(() => props.onToast(tr("lib.bm.deleted")));
                         }}
                       />
                     );
@@ -1390,7 +1403,7 @@ export function LibraryView(props: LibraryViewProps) {
                   />
                   <View style={{ gap: 4, flex: 1 }}>
                     <Text style={{ fontSize: 14, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                      本机局域网书库共享
+                      {tr("lib.remote.lanTitle")}
                     </Text>
                     <Text
                       style={{
@@ -1402,8 +1415,11 @@ export function LibraryView(props: LibraryViewProps) {
                       }}
                     >
                       {props.lan().running
-                        ? `运行中 · 端口 ${props.lan().port} · 配对码 ${props.lan().token} · mDNS 已广播`
-                        : "开启后同一 Wi-Fi 下的手机与平板可自动发现本机书库，支持服务端缩图与双向进度同步。"}
+                        ? tr("lib.remote.lanRunning", {
+                            port: props.lan().port ?? 17890,
+                            token: props.lan().token ?? "",
+                          })
+                        : tr("lib.remote.lanIdle")}
                     </Text>
                   </View>
                 </View>
@@ -1439,7 +1455,7 @@ export function LibraryView(props: LibraryViewProps) {
                 }}
               >
                 <Text style={{ fontSize: 14, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                  添加远程 NAS / 局域网书源
+                  {tr("lib.remote.addTitle")}
                 </Text>
                 {/* Framed Segmented Protocol Selector */}
                 <View style={{ flexDirection: "row" }}>
@@ -1455,8 +1471,8 @@ export function LibraryView(props: LibraryViewProps) {
                     }}
                   >
                     <SegBtn theme={t} label="WebDAV" active={newRemoteKind() === "webDav"} onPress={() => newRemoteKind.set("webDav")} />
-                    <SegBtn theme={t} label="SMB 共享" active={newRemoteKind() === "smb"} onPress={() => newRemoteKind.set("smb")} />
-                    <SegBtn theme={t} label="Maai 服务端" active={newRemoteKind() === "maaiServer"} onPress={() => newRemoteKind.set("maaiServer")} />
+                    <SegBtn theme={t} label={tr("lib.remote.kindSmb")} active={newRemoteKind() === "smb"} onPress={() => newRemoteKind.set("smb")} />
+                    <SegBtn theme={t} label={tr("lib.remote.kindMaai")} active={newRemoteKind() === "maaiServer"} onPress={() => newRemoteKind.set("maaiServer")} />
                   </View>
                 </View>
 
@@ -1464,7 +1480,7 @@ export function LibraryView(props: LibraryViewProps) {
                   <Input
                     value={newRemoteName()}
                     onChange={(e) => newRemoteName.set(e.value)}
-                    placeholder="书源名称（如 群晖 NAS）"
+                    placeholder={tr("lib.remote.namePlaceholder")}
                     style={inputStyle(t(), 1)}
                   />
                   <Input
@@ -1472,7 +1488,7 @@ export function LibraryView(props: LibraryViewProps) {
                     onChange={(e) => newRemoteUrl.set(e.value)}
                     placeholder={
                       newRemoteKind() === "smb"
-                        ? "主机 IP（如 192.168.1.10）"
+                        ? tr("lib.remote.hostPlaceholder")
                         : newRemoteKind() === "maaiServer"
                         ? "http://192.168.1.10:18920"
                         : "https://nas.local:5006/manga"
@@ -1485,7 +1501,7 @@ export function LibraryView(props: LibraryViewProps) {
                     <Input
                       value={newRemoteShare()}
                       onChange={(e) => newRemoteShare.set(e.value)}
-                      placeholder="共享名（如 manga）"
+                      placeholder={tr("lib.remote.sharePlaceholder")}
                       style={inputStyle(t(), 1)}
                     />
                   </If>
@@ -1493,7 +1509,7 @@ export function LibraryView(props: LibraryViewProps) {
                     <Input
                       value={newRemoteUser()}
                       onChange={(e) => newRemoteUser.set(e.value)}
-                      placeholder="用户名（可选）"
+                      placeholder={tr("lib.remote.userPlaceholder")}
                       style={inputStyle(t(), 1)}
                     />
                   </If>
@@ -1501,10 +1517,14 @@ export function LibraryView(props: LibraryViewProps) {
                     masked
                     value={newRemotePass()}
                     onChange={(e) => newRemotePass.set(e.value)}
-                    placeholder={newRemoteKind() === "maaiServer" ? "配对 Token" : "密码（可选）"}
+                    placeholder={
+                      newRemoteKind() === "maaiServer"
+                        ? tr("lib.remote.tokenPlaceholder")
+                        : tr("lib.remote.passPlaceholder")
+                    }
                     style={inputStyle(t(), 1)}
                   />
-                  <ActionBtn theme={t} accent icon="plus" label="添加书源" onPress={() => void addRemote()} />
+                  <ActionBtn theme={t} accent icon="plus" label={tr("lib.remote.addBtn")} onPress={() => void addRemote()} />
                 </View>
               </View>
 
@@ -1555,11 +1575,11 @@ export function LibraryView(props: LibraryViewProps) {
                           </View>
                         </View>
                         <View style={{ flexDirection: "row", gap: 8 }}>
-                          <ActionBtn theme={t} icon="folder-open" label="浏览目录" onPress={() => void browseRemote(r().id, "")} />
+                          <ActionBtn theme={t} icon="folder-open" label={tr("lib.remote.browse")} onPress={() => void browseRemote(r().id, "")} />
                           <ActionBtn
                             theme={t}
                             icon="trash"
-                            label="移除"
+                            label={tr("common.remove")}
                             danger
                             onPress={() => {
                               void callNative<RemoteSourceConfig[]>("delete_remote_source", { id: r().id }).then((all) =>
@@ -1593,7 +1613,7 @@ export function LibraryView(props: LibraryViewProps) {
                           theme={t}
                           compact
                           icon="folder-up"
-                          label="返回上级"
+                          label={tr("lib.remote.upDir")}
                           onPress={() => void browseRemote(activeRemoteId(), parentRemotePath(remotePath()))}
                         />
                       </If>
@@ -1608,7 +1628,7 @@ export function LibraryView(props: LibraryViewProps) {
                           textOverflow: "ellipsis",
                         }}
                       >
-                        {`当前目录：${remotePath()}`}
+                        {tr("lib.remote.currentDir", { path: remotePath() })}
                       </Text>
                     </View>
                     <Text
@@ -1619,13 +1639,13 @@ export function LibraryView(props: LibraryViewProps) {
                         fontVariant: TABULAR_NUMS,
                       }}
                     >
-                      {`${remoteFiles().length} 项`}
+                      {tr("common.itemsCount", { count: remoteFiles().length })}
                     </Text>
                   </View>
 
                   <If when={remoteFiles().length === 0}>
                     <Text style={{ fontSize: 13, color: t().textMuted, fontFamily: FONT_SANS, padding: 12 }}>
-                      该目录下暂无文件。
+                      {tr("lib.remote.emptyDir")}
                     </Text>
                   </If>
 
@@ -1668,7 +1688,7 @@ export function LibraryView(props: LibraryViewProps) {
                 <View style={{ gap: 16 }}>
                   <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
                     <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                      继续阅读
+                      {tr("lib.continue.title")}
                     </Text>
                     <Text
                       style={{
@@ -1678,7 +1698,7 @@ export function LibraryView(props: LibraryViewProps) {
                         fontVariant: TABULAR_NUMS,
                       }}
                     >
-                      {`最近 ${recentBooks().length} 本`}
+                      {tr("lib.continue.recentCount", { count: recentBooks().length })}
                     </Text>
                   </View>
                   <View
@@ -1726,7 +1746,7 @@ export function LibraryView(props: LibraryViewProps) {
                             coverBook={b()}
                             favorite={b().favorite}
                             progressPct={b().pageCount > 0 ? (b().currentPage + 1) / b().pageCount : 0}
-                            progressText={b().pageCount > 0 ? `${b().currentPage + 1}/${b().pageCount}` : "阅读中"}
+                            progressText={b().pageCount > 0 ? `${b().currentPage + 1}/${b().pageCount}` : tr("lib.shelf.reading")}
                             isUnread={false}
                             onOpen={() => props.onOpenBook(b())}
                             onReveal={() => void doReveal(b().sourcePath)}
@@ -1748,7 +1768,7 @@ export function LibraryView(props: LibraryViewProps) {
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
                   <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
                     <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                      {activeTag() ? `标签：${activeTag()}` : shelfLabel(shelf())}
+                      {activeTag() ? tr("lib.tagHeader", { tag: activeTag() }) : shelfLabel(shelf())}
                     </Text>
                     <Text
                       style={{
@@ -1758,7 +1778,7 @@ export function LibraryView(props: LibraryViewProps) {
                         fontVariant: TABULAR_NUMS,
                       }}
                     >
-                      {`${seriesGroups().length} 套 · ${filteredBooks().length} 卷`}
+                      {tr("lib.seriesSummary", { series: seriesGroups().length, books: filteredBooks().length })}
                     </Text>
                   </View>
 
@@ -1767,7 +1787,7 @@ export function LibraryView(props: LibraryViewProps) {
                       theme={t}
                       compact
                       icon="x"
-                      label="清除筛选"
+                      label={tr("lib.clearFilter")}
                       onPress={() => {
                         search.set("");
                         debouncedSearch.set("");
@@ -1796,17 +1816,17 @@ export function LibraryView(props: LibraryViewProps) {
                   >
                     <MaaiIcon name="books" size={24} color={t().textMuted} />
                     <Text style={{ fontSize: 16, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                      {search().trim() ? "未找到匹配的漫画" : "书架还是空的"}
+                      {search().trim() ? tr("lib.empty.searchTitle") : tr("lib.empty.shelfTitle")}
                     </Text>
                     <Text style={{ fontSize: 13, lineHeight: 20, color: t().textSecondary, fontFamily: FONT_SANS }}>
                       {search().trim()
-                        ? `没有与「${search().trim()}」相关的书目，可尝试清空搜索词或切换书架。`
-                        : "点击右上角「导入漫画」，或将漫画文件与文件夹直接拖入窗口即可入库。"}
+                        ? tr("lib.empty.searchDesc", { query: search().trim() })
+                        : tr("lib.empty.shelfDesc")}
                     </Text>
                     <If when={!search().trim()}>
                       <View style={{ flexDirection: "row", gap: 12, paddingTop: 8 }}>
-                        <ActionBtn theme={t} accent icon="plus" label="选择漫画文件" onPress={props.onImportFiles} />
-                        <ActionBtn theme={t} icon="folder-plus" label="导入本地目录" onPress={props.onImportFolder} />
+                        <ActionBtn theme={t} accent icon="plus" label={tr("lib.empty.pickFiles")} onPress={props.onImportFiles} />
+                        <ActionBtn theme={t} icon="folder-plus" label={tr("lib.empty.pickFolder")} onPress={props.onImportFolder} />
                       </View>
                     </If>
                   </View>
@@ -1829,10 +1849,14 @@ export function LibraryView(props: LibraryViewProps) {
                             title={g().name}
                             subtitle={
                               g().books.length > 1
-                                ? `${g().books.length} 卷合集 · 已完 ${g().completedCount}`
+                                ? tr("lib.card.seriesSubtitle", { count: g().books.length, done: g().completedCount })
                                 : g().rep.author || g().rep.format.toUpperCase()
                             }
-                            format={g().books.length > 1 ? `${g().books.length} 卷` : g().rep.format.toUpperCase()}
+                            format={
+                              g().books.length > 1
+                                ? tr("common.volumesCount", { count: g().books.length })
+                                : g().rep.format.toUpperCase()
+                            }
                             isSeries={g().books.length > 1}
                             seriesCount={g().books.length}
                             coverBook={g().rep}
@@ -1846,10 +1870,10 @@ export function LibraryView(props: LibraryViewProps) {
                             }
                             progressText={
                               g().books.length > 1
-                                ? `${g().completedCount}/${g().books.length} 卷`
+                                ? tr("lib.card.progressVolumes", { done: g().completedCount, total: g().books.length })
                                 : g().rep.pageCount > 0 && g().rep.lastReadAt > 0
                                 ? `${g().rep.currentPage + 1}/${g().rep.pageCount}`
-                                : "未读"
+                                : tr("lib.card.unread")
                             }
                             isUnread={isUnread()}
                             onOpen={() => {
@@ -1913,7 +1937,7 @@ export function LibraryView(props: LibraryViewProps) {
                     <ActionBtn
                       theme={t}
                       icon="chevron-down"
-                      label={`加载更多（已显示 ${visibleLimit()} / ${seriesGroups().length} 套）`}
+                      label={tr("lib.loadMore", { shown: visibleLimit(), total: seriesGroups().length })}
                       onPress={() => visibleLimit.set(Math.min(seriesGroups().length, visibleLimit() + 80))}
                     />
                   </View>
@@ -1955,10 +1979,10 @@ export function LibraryView(props: LibraryViewProps) {
           >
             <MaaiIcon name="upload" size={24} color={t().accentText} />
             <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-              松开即可导入到书架
+              {tr("lib.drop.title")}
             </Text>
             <Text style={{ fontSize: 13, lineHeight: 20, color: t().textSecondary, fontFamily: FONT_SANS }}>
-              支持 CBZ / ZIP / CBR / RAR / CB7 / 7z / EPUB / MOBI / PDF 与图片目录
+              {tr("lib.drop.sub")}
             </Text>
           </View>
         </View>
@@ -2008,17 +2032,70 @@ export function LibraryView(props: LibraryViewProps) {
               }}
             >
               <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                设置与外观
+                {tr("settings.title")}
               </Text>
               <CloseIconBtn theme={t} onPress={() => settingsOpen.set(false)} />
             </View>
 
             <Scroll style={{ flex: 1 }}>
               <View style={{ padding: 20, gap: 24 }}>
+                {/* Interface Language Switcher (zh-CN / en / ja) */}
+                <View style={{ gap: 8 }}>
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                    {tr("settings.language.section")}
+                  </Text>
+                  <View
+                    style={{
+                      padding: 16,
+                      borderRadius: 12,
+                      backgroundColor: t().surface2,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1 }}>
+                      <MaaiIcon name="globe" size={16} color={t().textSecondary} />
+                      <View style={{ gap: 2, flex: 1 }}>
+                        <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                          {tr("settings.language.title")}
+                        </Text>
+                        <Text style={{ fontSize: 12, color: t().textSecondary, fontFamily: FONT_SANS }}>
+                          {tr("settings.language.desc")}
+                        </Text>
+                      </View>
+                    </View>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        padding: 4,
+                        borderRadius: 8,
+                        backgroundColor: t().surface1,
+                        borderWidth: 1,
+                        borderColor: t().borderHairline,
+                        gap: 2,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Each of={LOCALE_OPTIONS} key={(opt) => opt.code}>
+                        {(opt) => (
+                          <SegBtn
+                            theme={t}
+                            label={opt().nativeName}
+                            active={appLocale() === opt().code}
+                            onPress={() => applyAppLocale(opt().code, true)}
+                          />
+                        )}
+                      </Each>
+                    </View>
+                  </View>
+                </View>
+
                 {/* Theme Mode */}
                 <View style={{ gap: 8 }}>
                   <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
-                    明暗外观
+                    {tr("settings.theme.section")}
                   </Text>
                   <View
                     style={{
@@ -2035,10 +2112,10 @@ export function LibraryView(props: LibraryViewProps) {
                       <MaaiIcon name={t().dark ? "moon" : "sun"} size={16} color={t().textSecondary} />
                       <View style={{ gap: 2 }}>
                         <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                          {t().dark ? "暗色护眼模式" : "日间和纸模式"}
+                          {t().dark ? tr("settings.theme.dark") : tr("settings.theme.light")}
                         </Text>
                         <Text style={{ fontSize: 12, color: t().textSecondary, fontFamily: FONT_SANS }}>
-                          切换书库与弹窗的全局明暗主题
+                          {tr("settings.theme.desc")}
                         </Text>
                       </View>
                     </View>
@@ -2066,15 +2143,15 @@ export function LibraryView(props: LibraryViewProps) {
                 {/* Color Palettes (flexible 2-column grid) */}
                 <View style={{ gap: 8 }}>
                   <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
-                    东方主题色板
+                    {tr("settings.palette.section")}
                   </Text>
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
                     <Each of={PALETTES} key={(p) => p.id}>
                       {(pal) => (
                         <PaletteOptionCard
                           theme={t}
-                          label={pal().label}
-                          subtitle={pal().subtitle}
+                          label={tr(pal().labelKey)}
+                          subtitle={tr(pal().subtitleKey)}
                           swatch={t().dark ? pal().swatchDark : pal().swatchLight}
                           active={t().palette === pal().id}
                           onPress={() => props.onSetTheme(t().dark, pal().id)}
@@ -2088,20 +2165,20 @@ export function LibraryView(props: LibraryViewProps) {
                 <View style={{ gap: 8 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                     <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
-                      自动监听书库目录
+                      {tr("settings.watch.section")}
                     </Text>
                     <View style={{ flexDirection: "row", gap: 8 }}>
                       <If when={props.watchedFolders().length > 0}>
-                        <ActionBtn theme={t} compact icon="rotate-cw" label="立即重扫" onPress={() => void doRescanWatched()} />
+                        <ActionBtn theme={t} compact icon="rotate-cw" label={tr("settings.watch.rescan")} onPress={() => void doRescanWatched()} />
                       </If>
-                      <ActionBtn theme={t} compact accent icon="folder-plus" label="添加目录" onPress={() => void doAddWatchedFolder()} />
+                      <ActionBtn theme={t} compact accent icon="folder-plus" label={tr("settings.watch.add")} onPress={() => void doAddWatchedFolder()} />
                     </View>
                   </View>
 
                   <View style={{ padding: 12, borderRadius: 12, backgroundColor: t().surface2, gap: 8 }}>
                     <If when={props.watchedFolders().length === 0}>
                       <Text style={{ fontSize: 13, lineHeight: 20, color: t().textSecondary, fontFamily: FONT_SANS }}>
-                        暂未配置监听目录。添加后，当目录内新增漫画压缩包或图片目录时会自动后台入库。
+                        {tr("settings.watch.empty")}
                       </Text>
                     </If>
                     <Each of={props.watchedFolders()} key={(f) => f}>
@@ -2138,7 +2215,7 @@ export function LibraryView(props: LibraryViewProps) {
                             theme={t}
                             icon="trash"
                             danger
-                            tooltipText="移除监听目录"
+                            tooltipText={tr("settings.watch.removeTooltip")}
                             onPress={() => void doRemoveWatchedFolder(dir())}
                           />
                         </View>
@@ -2150,7 +2227,7 @@ export function LibraryView(props: LibraryViewProps) {
                 {/* LAN Sharing */}
                 <View style={{ gap: 8 }}>
                   <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
-                    局域网与跨端同步
+                    {tr("settings.lan.section")}
                   </Text>
                   <View
                     style={{
@@ -2167,7 +2244,7 @@ export function LibraryView(props: LibraryViewProps) {
                       <MaaiIcon name="wifi" size={16} color={props.lan().running ? t().success : t().textMuted} />
                       <View style={{ gap: 2, flex: 1 }}>
                         <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                          开启局域网书库共享
+                          {tr("settings.lan.title")}
                         </Text>
                         <Text
                           style={{
@@ -2178,8 +2255,11 @@ export function LibraryView(props: LibraryViewProps) {
                           }}
                         >
                           {props.lan().running
-                            ? `运行中 · 端口 ${props.lan().port} · 配对码 ${props.lan().token}`
-                            : "手机或平板在同 Wi-Fi 下自动发现本机书库"}
+                            ? tr("settings.lan.running", {
+                                port: props.lan().port ?? 17890,
+                                token: props.lan().token ?? "",
+                              })
+                            : tr("settings.lan.idle")}
                         </Text>
                       </View>
                     </View>
@@ -2207,12 +2287,12 @@ export function LibraryView(props: LibraryViewProps) {
                 {/* Data & Cache */}
                 <View style={{ gap: 8 }}>
                   <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
-                    书库数据与缓存
+                    {tr("settings.data.section")}
                   </Text>
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-                    <ActionBtn theme={t} icon="download" label="备份书库 JSON" onPress={() => void doBackup()} />
-                    <ActionBtn theme={t} icon="upload" label="恢复书库备份" onPress={() => void doRestoreBackup()} />
-                    <ActionBtn theme={t} icon="hard-drive" label="清理页面缓存" onPress={() => void doClearCache()} />
+                    <ActionBtn theme={t} icon="download" label={tr("settings.data.backup")} onPress={() => void doBackup()} />
+                    <ActionBtn theme={t} icon="upload" label={tr("settings.data.restore")} onPress={() => void doRestoreBackup()} />
+                    <ActionBtn theme={t} icon="hard-drive" label={tr("settings.data.clearCache")} onPress={() => void doClearCache()} />
                   </View>
                 </View>
               </View>
@@ -2253,7 +2333,7 @@ export function LibraryView(props: LibraryViewProps) {
           >
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
               <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                书库阅读统计
+                {tr("stats.title")}
               </Text>
               <CloseIconBtn theme={t} onPress={() => statsOpen.set(false)} />
             </View>
@@ -2271,7 +2351,7 @@ export function LibraryView(props: LibraryViewProps) {
             >
               <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between" }}>
                 <Text style={{ fontSize: 13, fontWeight: "500", color: t().textSecondary, fontFamily: FONT_SANS }}>
-                  累计阅读进度
+                  {tr("stats.totalProgress")}
                 </Text>
                 <Text
                   style={{
@@ -2311,7 +2391,10 @@ export function LibraryView(props: LibraryViewProps) {
                     fontVariant: TABULAR_NUMS,
                   }}
                 >
-                  {`已读 ${counts().readPages.toLocaleString()} / ${counts().totalPages.toLocaleString()} 页`}
+                  {tr("stats.pagesProgress", {
+                    read: counts().readPages.toLocaleString(),
+                    total: counts().totalPages.toLocaleString(),
+                  })}
                 </Text>
                 <Text
                   style={{
@@ -2321,24 +2404,28 @@ export function LibraryView(props: LibraryViewProps) {
                     fontVariant: TABULAR_NUMS,
                   }}
                 >
-                  {`阅读中 ${counts().reading} · 未开始 ${counts().unread} · 书签 ${counts().bookmarks}`}
+                  {tr("stats.breakdown", {
+                    reading: counts().reading,
+                    unread: counts().unread,
+                    bookmarks: counts().bookmarks,
+                  })}
                 </Text>
               </View>
             </View>
 
             {/* 4 Compact Neutral Stat Cards (tabular figures, quiet textPrimary) */}
             <View style={{ flexDirection: "row", gap: 8 }}>
-              <StatBox theme={t} label="漫画总卷数" value={`${counts().all}`} />
-              <StatBox theme={t} label="系列合集" value={`${allSeriesCount()}`} />
-              <StatBox theme={t} label="已读完" value={`${counts().completed}`} />
-              <StatBox theme={t} label="收藏" value={`${counts().favorite}`} />
+              <StatBox theme={t} label={tr("stats.totalBooks")} value={`${counts().all}`} />
+              <StatBox theme={t} label={tr("stats.totalSeries")} value={`${allSeriesCount()}`} />
+              <StatBox theme={t} label={tr("stats.completed")} value={`${counts().completed}`} />
+              <StatBox theme={t} label={tr("stats.favorites")} value={`${counts().favorite}`} />
             </View>
 
             {/* Format Distribution Ranked List with Thin Bars */}
             <If when={counts().formatList.length > 0}>
               <View style={{ gap: 8 }}>
                 <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
-                  格式分布
+                  {tr("stats.formats")}
                 </Text>
                 <View style={{ gap: 8 }}>
                   <Each of={counts().formatList} key={(f) => f.name}>
@@ -2387,7 +2474,7 @@ export function LibraryView(props: LibraryViewProps) {
                               fontVariant: TABULAR_NUMS,
                             }}
                           >
-                            {`${fmt().count} 卷`}
+                            {tr("common.volumesCount", { count: fmt().count })}
                           </Text>
                         </View>
                       );
@@ -2431,7 +2518,7 @@ export function LibraryView(props: LibraryViewProps) {
             }}
           >
             <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-              清空书架记录
+              {tr("clear.title")}
             </Text>
             <Text
               style={{
@@ -2442,11 +2529,11 @@ export function LibraryView(props: LibraryViewProps) {
                 fontVariant: TABULAR_NUMS,
               }}
             >
-              {`将移除全部 ${props.books().length} 本书目记录与书签，不会删除磁盘上的原始漫画文件。`}
+              {tr("clear.desc", { count: props.books().length })}
             </Text>
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
-              <ActionBtn theme={t} label="取消" onPress={() => clearConfirmOpen.set(false)} />
-              <ActionBtn theme={t} dangerFill label="确认清空" onPress={() => void doClearShelf()} />
+              <ActionBtn theme={t} label={tr("common.cancel")} onPress={() => clearConfirmOpen.set(false)} />
+              <ActionBtn theme={t} dangerFill label={tr("clear.confirm")} onPress={() => void doClearShelf()} />
             </View>
           </View>
         </View>
@@ -2530,7 +2617,7 @@ export function LibraryView(props: LibraryViewProps) {
                       fontVariant: TABULAR_NUMS,
                     }}
                   >
-                    {`共 ${sg().books.length} 卷 · 已读完 ${sg().completedCount} 卷`}
+                    {tr("series.summary", { total: sg().books.length, done: sg().completedCount })}
                   </Text>
                 </View>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -2538,7 +2625,7 @@ export function LibraryView(props: LibraryViewProps) {
                     theme={t}
                     accent
                     icon="book-open"
-                    label="继续阅读"
+                    label={tr("lib.menu.continueReading")}
                     onPress={() => {
                       const target = sg().rep;
                       openSeries.set(null);
@@ -2571,7 +2658,7 @@ export function LibraryView(props: LibraryViewProps) {
                         progressText={
                           vol().pageCount > 0 && vol().lastReadAt > 0
                             ? `${vol().currentPage + 1}/${vol().pageCount}`
-                            : "未读"
+                            : tr("lib.card.unread")
                         }
                         isUnread={vol().lastReadAt <= 0}
                         onOpen={() => {
@@ -2644,7 +2731,7 @@ export function LibraryView(props: LibraryViewProps) {
                 }}
               >
                 <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                  编辑书目与元数据检索
+                  {tr("edit.title")}
                 </Text>
                 <CloseIconBtn theme={t} onPress={() => editBook.set(null)} />
               </View>
@@ -2662,13 +2749,13 @@ export function LibraryView(props: LibraryViewProps) {
                     }}
                   >
                     <Text style={{ fontSize: 13, fontWeight: "500", color: t().textSecondary, fontFamily: FONT_SANS }}>
-                      在线元数据与封面检索（Bangumi / AniList）
+                      {tr("edit.scrapeHeader")}
                     </Text>
                     <View style={{ flexDirection: "row", gap: 8 }}>
                       <Input
                         value={scrapeQuery()}
                         onChange={(e) => scrapeQuery.set(e.value)}
-                        placeholder="输入漫画原名或中文名"
+                        placeholder={tr("edit.scrapePlaceholder")}
                         style={inputStyle(t(), 1)}
                       />
                       <ActionBtn theme={t} accent icon="search" label="Bangumi" onPress={() => void doScrape("bangumi")} />
@@ -2690,11 +2777,11 @@ export function LibraryView(props: LibraryViewProps) {
                     </If>
                   </View>
 
-                  <FieldRow theme={t} label="书名" value={editTitle} onChange={(v) => editTitle.set(v)} />
-                  <FieldRow theme={t} label="所属系列 / 合集名" value={editSeries} onChange={(v) => editSeries.set(v)} />
-                  <FieldRow theme={t} label="作者" value={editAuthor} onChange={(v) => editAuthor.set(v)} />
-                  <FieldRow theme={t} label="标签（逗号分隔）" value={editTags} onChange={(v) => editTags.set(v)} />
-                  <FieldRow theme={t} label="简介" value={editSummary} onChange={(v) => editSummary.set(v)} />
+                  <FieldRow theme={t} label={tr("edit.field.title")} value={editTitle} onChange={(v) => editTitle.set(v)} />
+                  <FieldRow theme={t} label={tr("edit.field.series")} value={editSeries} onChange={(v) => editSeries.set(v)} />
+                  <FieldRow theme={t} label={tr("edit.field.author")} value={editAuthor} onChange={(v) => editAuthor.set(v)} />
+                  <FieldRow theme={t} label={tr("edit.field.tags")} value={editTags} onChange={(v) => editTags.set(v)} />
+                  <FieldRow theme={t} label={tr("edit.field.summary")} value={editSummary} onChange={(v) => editSummary.set(v)} />
 
                   <Text
                     style={{
@@ -2705,7 +2792,7 @@ export function LibraryView(props: LibraryViewProps) {
                       textOverflow: "ellipsis",
                     }}
                   >
-                    {`文件路径：${eb().sourcePath}`}
+                    {tr("edit.filePath", { path: eb().sourcePath })}
                   </Text>
                 </View>
               </Scroll>
@@ -2723,10 +2810,10 @@ export function LibraryView(props: LibraryViewProps) {
                   justifyContent: "space-between",
                 }}
               >
-                <ActionBtn theme={t} icon="file-text" label="写回 ComicInfo.xml" onPress={() => void writeComicInfo()} />
+                <ActionBtn theme={t} icon="file-text" label={tr("edit.writeComicInfo")} onPress={() => void writeComicInfo()} />
                 <View style={{ flexDirection: "row", gap: 8 }}>
-                  <ActionBtn theme={t} label="取消" onPress={() => editBook.set(null)} />
-                  <ActionBtn theme={t} accent label="保存修改" onPress={() => void saveEdit()} />
+                  <ActionBtn theme={t} label={tr("common.cancel")} onPress={() => editBook.set(null)} />
+                  <ActionBtn theme={t} accent label={tr("common.save")} onPress={() => void saveEdit()} />
                 </View>
               </View>
             </View>
@@ -2740,19 +2827,19 @@ export function LibraryView(props: LibraryViewProps) {
 function shelfLabel(s: ShelfId): string {
   switch (s) {
     case "reading":
-      return "阅读中";
+      return tr("lib.shelf.reading");
     case "unread":
-      return "未开始";
+      return tr("lib.shelf.unread");
     case "completed":
-      return "已完成";
+      return tr("lib.shelf.completed");
     case "favorite":
-      return "我的收藏";
+      return tr("lib.shelf.favoriteTitle");
     case "bookmarks":
-      return "全部书签";
+      return tr("lib.shelf.bookmarksTitle");
     case "remote":
-      return "局域网 / NAS";
+      return tr("lib.shelf.remote");
     default:
-      return "全部漫画";
+      return tr("lib.shelf.all");
   }
 }
 
@@ -3195,7 +3282,7 @@ function BookmarkRowCard(props: {
             textOverflow: "ellipsis",
           }}
         >
-          {props.book()?.title ?? "已移除书目"}
+          {props.book()?.title ?? tr("lib.bm.removedBook")}
         </Text>
         <Text
           style={{
@@ -3208,7 +3295,7 @@ function BookmarkRowCard(props: {
           {props.subtitle()}
         </Text>
       </View>
-      <IconActionBtn theme={t} icon="trash" danger tooltipText="删除书签" onPress={props.onDelete} />
+      <IconActionBtn theme={t} icon="trash" danger tooltipText={tr("lib.bm.deleteTooltip")} onPress={props.onDelete} />
     </View>
   );
 }
@@ -3266,7 +3353,7 @@ function RemoteFileRow(props: {
           fontVariant: TABULAR_NUMS,
         }}
       >
-        {props.entry().isDir ? "文件夹" : `${Math.max(1, Math.round(props.entry().size / 1024))} KB`}
+        {props.entry().isDir ? tr("lib.remote.folder") : `${Math.max(1, Math.round(props.entry().size / 1024))} KB`}
       </Text>
     </View>
   );
@@ -3302,12 +3389,18 @@ function ScrapeResultRow(props: {
           {props.candidate().title}
         </Text>
         <Text style={{ fontSize: 12, color: t().textMuted, fontFamily: FONT_SANS, numberOfLines: 1 }}>
-          {[props.candidate().author, props.candidate().year ? `${props.candidate().year}年` : "", props.candidate().source]
+          {[
+            props.candidate().author,
+            props.candidate().year ? tr("edit.yearSuffix", { year: props.candidate().year! }) : "",
+            props.candidate().source,
+          ]
             .filter(Boolean)
             .join(" · ")}
         </Text>
       </View>
-      <Text style={{ fontSize: 12, fontWeight: "500", color: t().accentText, fontFamily: FONT_SANS }}>填入</Text>
+      <Text style={{ fontSize: 12, fontWeight: "500", color: t().accentText, fontFamily: FONT_SANS }}>
+        {tr("edit.fill")}
+      </Text>
     </View>
   );
 }
@@ -3387,7 +3480,9 @@ function ListRowWithMenu(props: {
           }}
         >
           {[
-            g().books.length > 1 ? `${g().books.length} 卷合集` : g().rep.format.toUpperCase(),
+            g().books.length > 1
+              ? tr("lib.card.seriesBadge", { count: g().books.length })
+              : g().rep.format.toUpperCase(),
             g().rep.author || "",
             g().rep.sourcePath,
           ]
@@ -3405,26 +3500,26 @@ function ListRowWithMenu(props: {
         }}
       >
         {g().books.length > 1
-          ? `${g().completedCount}/${g().books.length} 卷`
+          ? tr("lib.card.progressVolumes", { done: g().completedCount, total: g().books.length })
           : g().rep.pageCount > 0 && g().rep.lastReadAt > 0
           ? `${g().rep.currentPage + 1}/${g().rep.pageCount}`
-          : "未读"}
+          : tr("lib.card.unread")}
       </Text>
     </View>
   );
 
   return (
     <ContextMenu popupStyle={props.menuPopupStyle()} trigger={rowNode}>
-      <MenuEntry theme={t} icon="book-open" label="开始 / 继续阅读" onSelect={props.onQuickRead} />
+      <MenuEntry theme={t} icon="book-open" label={tr("lib.menu.startOrContinue")} onSelect={props.onQuickRead} />
       <If when={g().books.length > 1 && props.onOpenSeriesModal}>
-        <MenuEntry theme={t} icon="books" label={`查看全部 ${g().books.length} 卷`} onSelect={() => props.onOpenSeriesModal?.()} />
+        <MenuEntry theme={t} icon="books" label={tr("lib.menu.viewAllVolumes", { count: g().books.length })} onSelect={() => props.onOpenSeriesModal?.()} />
       </If>
-      <MenuEntry theme={t} icon="external-link" label="在资源管理器中定位" onSelect={props.onReveal} />
-      <MenuEntry theme={t} icon="edit" label="编辑书目 / 元数据检索" onSelect={props.onEdit} />
-      <MenuEntry theme={t} icon="star" label={g().favorite ? "取消收藏" : "加入收藏"} onSelect={props.onToggleFav} />
-      <MenuEntry theme={t} icon="rotate-cw" label="重置阅读进度" onSelect={props.onResetProgress} />
+      <MenuEntry theme={t} icon="external-link" label={tr("lib.menu.reveal")} onSelect={props.onReveal} />
+      <MenuEntry theme={t} icon="edit" label={tr("lib.menu.editMeta")} onSelect={props.onEdit} />
+      <MenuEntry theme={t} icon="star" label={g().favorite ? tr("lib.menu.removeFav") : tr("lib.menu.addFav")} onSelect={props.onToggleFav} />
+      <MenuEntry theme={t} icon="rotate-cw" label={tr("lib.menu.resetProgress")} onSelect={props.onResetProgress} />
       <MenuSeparator style={{ height: 1, backgroundColor: t().borderHairline, marginTop: 4, marginBottom: 4 }} />
-      <MenuEntry theme={t} icon="trash" label={g().books.length > 1 ? "整套移出书架" : "移出书架"} danger onSelect={props.onDelete} />
+      <MenuEntry theme={t} icon="trash" label={g().books.length > 1 ? tr("lib.menu.removeSeries") : tr("lib.menu.removeBook")} danger onSelect={props.onDelete} />
     </ContextMenu>
   );
 }
@@ -3721,31 +3816,31 @@ function PosterCardWithMenu(props: {
       <MenuEntry
         theme={t}
         icon="book-open"
-        label={props.progressPct > 0 ? "继续阅读" : "开始阅读"}
+        label={props.progressPct > 0 ? tr("lib.menu.continueReading") : tr("lib.menu.startReading")}
         onSelect={props.onQuickRead ?? props.onOpen}
       />
       <If when={props.isSeries && props.onOpenSeriesModal}>
         <MenuEntry
           theme={t}
           icon="books"
-          label={`查看全部 ${props.seriesCount ?? 0} 卷`}
+          label={tr("lib.menu.viewAllVolumes", { count: props.seriesCount ?? 0 })}
           onSelect={() => props.onOpenSeriesModal?.()}
         />
       </If>
-      <MenuEntry theme={t} icon="external-link" label="在资源管理器中定位" onSelect={props.onReveal} />
-      <MenuEntry theme={t} icon="edit" label="编辑书目 / 元数据检索" onSelect={props.onEdit} />
+      <MenuEntry theme={t} icon="external-link" label={tr("lib.menu.reveal")} onSelect={props.onReveal} />
+      <MenuEntry theme={t} icon="edit" label={tr("lib.menu.editMeta")} onSelect={props.onEdit} />
       <MenuEntry
         theme={t}
         icon="star"
-        label={props.favorite ? "取消收藏" : "加入收藏"}
+        label={props.favorite ? tr("lib.menu.removeFav") : tr("lib.menu.addFav")}
         onSelect={props.onToggleFav}
       />
-      <MenuEntry theme={t} icon="rotate-cw" label="重置阅读进度" onSelect={props.onResetProgress} />
+      <MenuEntry theme={t} icon="rotate-cw" label={tr("lib.menu.resetProgress")} onSelect={props.onResetProgress} />
       <MenuSeparator style={{ height: 1, backgroundColor: t().borderHairline, marginTop: 4, marginBottom: 4 }} />
       <MenuEntry
         theme={t}
         icon="trash"
-        label={props.isSeries ? "整套移出书架" : "移出书架"}
+        label={props.isSeries ? tr("lib.menu.removeSeries") : tr("lib.menu.removeBook")}
         danger
         onSelect={props.onDelete}
       />

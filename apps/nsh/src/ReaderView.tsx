@@ -30,6 +30,7 @@ import {
 } from "./theme";
 import { MaaiIcon, type IconName } from "./Icons";
 import { WindowControls } from "./WindowControls";
+import { tr } from "./i18n";
 
 export interface ReaderViewProps {
   session: () => ActiveReaderSession;
@@ -55,35 +56,35 @@ interface ShortcutGroup {
   items: Array<{ keys: string; desc: string }>;
 }
 
-const SHORTCUT_GROUPS: ShortcutGroup[] = [
+const getShortcutGroups = (): ShortcutGroup[] => [
   {
-    title: "翻页与导航",
+    title: tr("reader.shortcuts.nav"),
     items: [
-      { keys: "← / →", desc: "按阅读方向翻页" },
-      { keys: "Space", desc: "翻页 / 条漫自动滚屏开关" },
-      { keys: "Home / End", desc: "跳转首页 / 末页" },
-      { keys: "J", desc: "输入页码快速跳转" },
-      { keys: "Esc", desc: "关闭浮层或返回书架" },
+      { keys: "← / →", desc: tr("reader.shortcuts.nav.arrows") },
+      { keys: "Space", desc: tr("reader.shortcuts.nav.space") },
+      { keys: "Home / End", desc: tr("reader.shortcuts.nav.homeEnd") },
+      { keys: "J", desc: tr("reader.shortcuts.nav.jump") },
+      { keys: "Esc", desc: tr("reader.shortcuts.nav.esc") },
     ],
   },
   {
-    title: "视图与画质",
+    title: tr("reader.shortcuts.view"),
     items: [
-      { keys: "D / W", desc: "双页对开 / 条漫滚动" },
-      { keys: "+ / - / 0", desc: "放大 / 缩小 / 重置画面" },
-      { keys: "Ctrl+滚轮", desc: "以鼠标指针为中心缩放" },
-      { keys: "双击画面", desc: "200% 放大与还原切换" },
-      { keys: "R / I", desc: "顺时针旋转 90° / 夜间反色" },
+      { keys: "D / W", desc: tr("reader.shortcuts.view.dw") },
+      { keys: "+ / - / 0", desc: tr("reader.shortcuts.view.zoom") },
+      { keys: tr("reader.shortcuts.view.ctrlWheelKey"), desc: tr("reader.shortcuts.view.ctrlWheel") },
+      { keys: tr("reader.shortcuts.view.dblClickKey"), desc: tr("reader.shortcuts.view.dblClick") },
+      { keys: "R / I", desc: tr("reader.shortcuts.view.ri") },
     ],
   },
   {
-    title: "工具与书签",
+    title: tr("reader.shortcuts.tools"),
     items: [
-      { keys: "Z", desc: "开关悬浮放大镜" },
-      { keys: "B", desc: "添加或取消当前页书签" },
-      { keys: "M / T", desc: "打开页缩略图抽屉" },
-      { keys: "S", desc: "打开阅读与画质设置" },
-      { keys: "?", desc: "显示或关闭快捷键指南" },
+      { keys: "Z", desc: tr("reader.shortcuts.tools.z") },
+      { keys: "B", desc: tr("reader.shortcuts.tools.b") },
+      { keys: "M / T", desc: tr("reader.shortcuts.tools.mt") },
+      { keys: "S", desc: tr("reader.shortcuts.tools.s") },
+      { keys: "?", desc: tr("reader.shortcuts.tools.q") },
     ],
   },
 ];
@@ -330,7 +331,7 @@ export function ReaderView(props: ReaderViewProps) {
         autoScrollOn.set(false);
         const nxt = nextChapter();
         if (nxt) {
-          props.onToast(`本话已滚到底部，继续下滑切换下一话：${nxt.title}`);
+          props.onToast(tr("reader.webtoonBottomHint", { title: nxt.title }));
         }
         return;
       }
@@ -818,15 +819,19 @@ export function ReaderView(props: ReaderViewProps) {
     if (lastOverscrollDir === dir && now - lastOverscrollTs < 1500) {
       chapterSwitching = true;
       lastOverscrollDir = null;
-      props.onToast(dir === "next" ? `切换下一话：${target.title}` : `切回上一话：${target.title}`);
+      props.onToast(
+        dir === "next"
+          ? tr("reader.switchNext", { title: target.title })
+          : tr("reader.switchPrev", { title: target.title })
+      );
       props.onOpenSibling(target, dir === "prev");
     } else {
       lastOverscrollDir = dir;
       lastOverscrollTs = now;
       props.onToast(
         dir === "next"
-          ? `已到最后一页，继续滚动切换下一话：${target.title}`
-          : `已在第一页，继续滚动切回上一话：${target.title}`
+          ? tr("reader.boundaryNext", { title: target.title })
+          : tr("reader.boundaryPrev", { title: target.title })
       );
     }
   };
@@ -932,7 +937,7 @@ export function ReaderView(props: ReaderViewProps) {
   const toggleBookmark = async () => {
     const sess = s();
     if (!sess.book) {
-      props.onToast("远端临时书目暂不支持本地书签");
+      props.onToast(tr("reader.remoteNoBookmark"));
       return;
     }
     const cur = currentPage();
@@ -943,22 +948,22 @@ export function ReaderView(props: ReaderViewProps) {
         bookId: sess.bookId,
       });
       bookmarks.set(next);
-      props.onToast(`已取消第 ${cur + 1} 页书签`);
+      props.onToast(tr("reader.bmRemoved", { page: cur + 1 }));
     } else {
       const next = await callNative<BookmarkRecord[]>("put_bookmark", {
         bookId: sess.bookId,
         page: cur,
-        label: `第 ${cur + 1} 页`,
+        label: tr("common.pageNumber", { page: cur + 1 }),
       });
       bookmarks.set(next);
-      props.onToast(`已添加第 ${cur + 1} 页书签`);
+      props.onToast(tr("reader.bmAdded", { page: cur + 1 }));
     }
   };
 
   const setCurrentAsCover = async () => {
     const sess = s();
     if (!sess.book) {
-      props.onToast("远端临时书目暂不支持修改封面");
+      props.onToast(tr("reader.remoteNoCover"));
       return;
     }
     try {
@@ -966,16 +971,16 @@ export function ReaderView(props: ReaderViewProps) {
         bookId: sess.bookId,
         page: currentPage(),
       });
-      props.onToast(`已将第 ${currentPage() + 1} 页设为本书封面`);
+      props.onToast(tr("reader.coverSet", { page: currentPage() + 1 }));
     } catch (err) {
-      props.onToast(`设置封面失败：${String(err)}`);
+      props.onToast(tr("reader.coverSetFailed", { err: String(err) }));
     }
   };
 
   const addNoteBookmark = async () => {
     const sess = s();
     if (!sess.book) return;
-    const note = bmNote().trim() || `第 ${currentPage() + 1} 页`;
+    const note = bmNote().trim() || tr("common.pageNumber", { page: currentPage() + 1 });
     const next = await callNative<BookmarkRecord[]>("put_bookmark", {
       bookId: sess.bookId,
       page: currentPage(),
@@ -989,7 +994,7 @@ export function ReaderView(props: ReaderViewProps) {
     const idx = AUTO_SCROLL_SPEEDS.findIndex((v) => Math.abs(v - autoScrollSpeed()) < 0.05);
     const next = AUTO_SCROLL_SPEEDS[(idx + 1) % AUTO_SCROLL_SPEEDS.length]!;
     autoScrollSpeed.set(next);
-    props.onToast(`自动滚屏速度：${next.toFixed(1)}x`);
+    props.onToast(tr("reader.autoScrollSpeed", { speed: next.toFixed(1) }));
   };
 
   // Global keyboard shortcuts
@@ -1031,7 +1036,7 @@ export function ReaderView(props: ReaderViewProps) {
       () => {
         const next = !invert();
         invert.set(next);
-        props.onToast(next ? "已开启夜间反色" : "已关闭夜间反色");
+        props.onToast(next ? tr("reader.invertOn") : tr("reader.invertOff"));
       },
       { when: "notEditing" }
     ),
@@ -1065,7 +1070,7 @@ export function ReaderView(props: ReaderViewProps) {
   });
 
   const fitLabel = computed(() =>
-    fitMode() === 1 ? "适应宽度" : fitMode() === 2 ? "原始尺寸" : "适应高度"
+    fitMode() === 1 ? tr("reader.fit.width") : fitMode() === 2 ? tr("reader.fit.original") : tr("reader.fit.height")
   );
 
   const scrubPct = computed(() => {
@@ -1082,11 +1087,11 @@ export function ReaderView(props: ReaderViewProps) {
     const base = s().book?.format
       ? s().book!.format.toUpperCase()
       : s().remoteSessionId
-      ? "远端流式"
-      : "漫画";
+      ? tr("reader.format.remote")
+      : tr("reader.format.comic");
     const sibs = siblings();
     if (sibs.length > 1 && currentSiblingIdx() >= 0) {
-      return `${base} · 第 ${currentSiblingIdx() + 1} / ${sibs.length} 话`;
+      return tr("reader.format.chapterOf", { base, cur: currentSiblingIdx() + 1, total: sibs.length });
     }
     return base;
   });
@@ -1300,7 +1305,7 @@ export function ReaderView(props: ReaderViewProps) {
                   }}
                 >
                   <Text style={{ fontSize: 14, fontWeight: "500", color: t().accentInk, fontFamily: FONT_SANS }}>
-                    {`下一话：${nxt().title}`}
+                    {tr("reader.nextChapterBtn", { title: nxt().title })}
                   </Text>
                   <MaaiIcon name="chevron-right" size={16} color={t().accentInk} />
                 </View>
@@ -1554,8 +1559,8 @@ export function ReaderView(props: ReaderViewProps) {
                   }}
                 >
                   {activeLoadFailed()
-                    ? `第 ${currentPage() + 1} 页加载失败，请翻页或检查源文件`
-                    : `正在加载第 ${currentPage() + 1} 页...`}
+                    ? tr("reader.pageLoadFailed", { page: currentPage() + 1 })
+                    : tr("reader.pageLoading", { page: currentPage() + 1 })}
                 </Text>
               </View>
             </View>
@@ -1594,7 +1599,7 @@ export function ReaderView(props: ReaderViewProps) {
             }}
           >
             <Text style={{ fontSize: 13, color: t().hudSecondary, fontFamily: FONT_SANS }}>
-              已读到本话末尾
+              {tr("reader.chapterEnd")}
             </Text>
             <View
               focusable
@@ -1616,11 +1621,11 @@ export function ReaderView(props: ReaderViewProps) {
               }}
             >
               <Text style={{ fontSize: 12, fontWeight: "500", color: t().accentInk, fontFamily: FONT_SANS }}>
-                {`下一话：${nextChapter()?.title ?? ""}`}
+                {tr("reader.nextChapterBtn", { title: nextChapter()?.title ?? "" })}
               </Text>
               <MaaiIcon name="chevron-right" size={14} color={t().accentInk} />
             </View>
-            <HudIconBtn theme={t} icon="x" tooltip="隐藏提示" onPress={() => endBannerDismissed.set(true)} />
+            <HudIconBtn theme={t} icon="x" tooltip={tr("reader.hideHint")} onPress={() => endBannerDismissed.set(true)} />
           </View>
         </View>
       </If>
@@ -1796,7 +1801,7 @@ export function ReaderView(props: ReaderViewProps) {
             }}
           >
             <View style={{ flexShrink: 0 }}>
-              <HudIconBtn theme={t} icon="arrow-left" tooltip="返回书架 (Esc)" onPress={props.onBack} />
+              <HudIconBtn theme={t} icon="arrow-left" tooltip={tr("reader.backTooltip")} onPress={props.onBack} />
             </View>
 
             {/* Chapter switcher when part of a multi-volume series (shrinkable!) */}
@@ -1805,11 +1810,11 @@ export function ReaderView(props: ReaderViewProps) {
                 <HudIconBtn
                   theme={t}
                   icon="chevron-left"
-                  tooltip="上一话"
+                  tooltip={tr("reader.prevChapterTooltip")}
                   onPress={() => {
                     const prev = prevChapter();
                     if (prev) props.onOpenSibling(prev, false);
-                    else props.onToast("已经是第一话");
+                    else props.onToast(tr("reader.alreadyFirstChapter"));
                   }}
                 />
                 <View style={{ flex: 1, minWidth: 0, flexShrink: 1, overflow: "hidden" }}>
@@ -1913,11 +1918,11 @@ export function ReaderView(props: ReaderViewProps) {
                 <HudIconBtn
                   theme={t}
                   icon="chevron-right"
-                  tooltip="下一话"
+                  tooltip={tr("reader.nextChapterTooltip")}
                   onPress={() => {
                     const nxt = nextChapter();
                     if (nxt) props.onOpenSibling(nxt, false);
-                    else props.onToast("已经是最后一话");
+                    else props.onToast(tr("reader.alreadyLastChapter"));
                   }}
                 />
               </View>
@@ -1965,7 +1970,7 @@ export function ReaderView(props: ReaderViewProps) {
               }}
               tooltip={
                 <Tooltip placement="bottom" delay={260} style={tooltipStyle(t(), true)}>
-                  <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>跳转页码 (J)</Text>
+                  <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>{tr("reader.jumpTooltip")}</Text>
                 </Tooltip>
               }
               style={{
@@ -1997,7 +2002,7 @@ export function ReaderView(props: ReaderViewProps) {
             <HudIconBtn
               theme={t}
               icon="bookmark"
-              tooltip={isBookmarked() ? "取消当前页书签 (B)" : "添加当前页书签 (B)"}
+              tooltip={isBookmarked() ? tr("reader.bmToggleRemove") : tr("reader.bmToggleAdd")}
               active={isBookmarked()}
               filled={isBookmarked()}
               onPress={() => void toggleBookmark()}
@@ -2005,14 +2010,14 @@ export function ReaderView(props: ReaderViewProps) {
             <HudIconBtn
               theme={t}
               icon="book-marked"
-              tooltip="本书书签列表"
+              tooltip={tr("reader.bmListTooltip")}
               active={drawer() === "bookmarks"}
               onPress={() => drawer.set(drawer() === "bookmarks" ? "none" : "bookmarks")}
             />
             <HudIconBtn
               theme={t}
               icon="grid"
-              tooltip="页缩略图 (M)"
+              tooltip={tr("reader.thumbsTooltip")}
               active={drawer() === "thumbs"}
               onPress={() => drawer.set(drawer() === "thumbs" ? "none" : "thumbs")}
             />
@@ -2029,7 +2034,7 @@ export function ReaderView(props: ReaderViewProps) {
                   focusVisibleStyle={focusRingStyle(t(), true)}
                   tooltip={
                     <Tooltip placement="bottom" delay={260} style={tooltipStyle(t(), true)}>
-                      <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>更多阅读操作</Text>
+                      <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>{tr("reader.moreTooltip")}</Text>
                     </Tooltip>
                   }
                   style={{
@@ -2053,28 +2058,28 @@ export function ReaderView(props: ReaderViewProps) {
               <HudMenuEntry
                 theme={t}
                 icon="lock"
-                label={hudLocked() ? "取消锁定控制栏" : "锁定控制栏常显"}
+                label={hudLocked() ? tr("reader.hudUnlock") : tr("reader.hudLock")}
                 active={hudLocked()}
                 onSelect={() => hudLocked.set(!hudLocked())}
               />
               <HudMenuEntry
                 theme={t}
                 icon="contrast"
-                label={invert() ? "关闭夜间反色 (I)" : "开启夜间反色 (I)"}
+                label={invert() ? tr("reader.invertOffMenu") : tr("reader.invertOnMenu")}
                 active={invert()}
                 onSelect={() => invert.set(!invert())}
               />
               <HudMenuEntry
                 theme={t}
                 icon="command"
-                label="快捷键指南 (?)"
+                label={tr("reader.shortcutsMenu")}
                 onSelect={() => shortcutsOpen.set(true)}
               />
               <MenuSeparator style={{ height: 1, backgroundColor: t().hudBorder, marginTop: 4, marginBottom: 4 }} />
               <HudMenuEntry
                 theme={t}
                 icon="image"
-                label="将当前页设为本书封面"
+                label={tr("reader.setAsCoverMenu")}
                 onSelect={() => void setCurrentAsCover()}
               />
             </Menu>
@@ -2082,7 +2087,7 @@ export function ReaderView(props: ReaderViewProps) {
             <HudIconBtn
               theme={t}
               icon="sliders"
-              tooltip="阅读与画质设置 (S)"
+              tooltip={tr("reader.settingsTooltip")}
               active={drawer() === "settings"}
               onPress={() => drawer.set(drawer() === "settings" ? "none" : "settings")}
             />
@@ -2109,7 +2114,9 @@ export function ReaderView(props: ReaderViewProps) {
               gap: 8,
             }}
           >
-            <Text style={{ fontSize: 13, color: t().hudSecondary, fontFamily: FONT_SANS }}>跳转到第</Text>
+            <Text style={{ fontSize: 13, color: t().hudSecondary, fontFamily: FONT_SANS }}>
+              {tr("reader.jump.prefix")}
+            </Text>
             <Input
               autoFocus
               value={jumpInput()}
@@ -2140,7 +2147,7 @@ export function ReaderView(props: ReaderViewProps) {
                 fontVariant: TABULAR_NUMS,
               }}
             >
-              {`/ ${totalPages()} 页`}
+              {tr("reader.jump.suffix", { total: totalPages() })}
             </Text>
             <View
               focusable
@@ -2162,7 +2169,7 @@ export function ReaderView(props: ReaderViewProps) {
               }}
             >
               <Text style={{ fontSize: 12, fontWeight: "500", color: t().accentInk, fontFamily: FONT_SANS }}>
-                跳转
+                {tr("reader.jump.go")}
               </Text>
             </View>
           </View>
@@ -2234,7 +2241,7 @@ export function ReaderView(props: ReaderViewProps) {
                     fontVariant: TABULAR_NUMS,
                   }}
                 >
-                  {`第 ${(scrubHoverPage() ?? 0) + 1} 页`}
+                  {tr("common.pageNumber", { page: (scrubHoverPage() ?? 0) + 1 })}
                 </Text>
               </View>
             </View>
@@ -2355,7 +2362,7 @@ export function ReaderView(props: ReaderViewProps) {
             <HudIconBtn
               theme={t}
               icon="minus"
-              tooltip="缩小 (-)"
+              tooltip={tr("reader.zoomOutTooltip")}
               onPress={() => applyZoomAt(zoom() - 0.2, stageW() / 2, stageH() / 2)}
             />
             <View
@@ -2366,7 +2373,9 @@ export function ReaderView(props: ReaderViewProps) {
               onPress={resetView}
               tooltip={
                 <Tooltip placement="top" delay={260} style={tooltipStyle(t(), true)}>
-                  <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>重置缩放与画面 (0)</Text>
+                  <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>
+                    {tr("reader.zoomResetTooltip")}
+                  </Text>
                 </Tooltip>
               }
               style={{
@@ -2396,13 +2405,13 @@ export function ReaderView(props: ReaderViewProps) {
             <HudIconBtn
               theme={t}
               icon="plus"
-              tooltip="放大 (=)"
+              tooltip={tr("reader.zoomInTooltip")}
               onPress={() => applyZoomAt(zoom() + 0.2, stageW() / 2, stageH() / 2)}
             />
             <HudIconBtn
               theme={t}
               icon="zoom-in"
-              tooltip="悬浮放大镜 (Z)"
+              tooltip={tr("reader.loupeTooltip")}
               active={loupeOn()}
               onPress={() => loupeOn.set(!loupeOn())}
             />
@@ -2413,8 +2422,8 @@ export function ReaderView(props: ReaderViewProps) {
             <HudDockBtn
               theme={t}
               icon="layers"
-              label={webtoon() ? "条漫" : "翻页"}
-              tooltip="切换翻页 / 条漫模式 (W)"
+              label={webtoon() ? tr("reader.mode.webtoon") : tr("reader.mode.paged")}
+              tooltip={tr("reader.mode.tooltip")}
               active={webtoon()}
               onPress={() => {
                 const next = !webtoon();
@@ -2429,8 +2438,8 @@ export function ReaderView(props: ReaderViewProps) {
               <HudDockBtn
                 theme={t}
                 icon={autoScrollOn() ? "pause" : "play"}
-                label={autoScrollOn() ? "暂停滚屏" : "自动滚屏"}
-                tooltip="自动滚屏 (Space)"
+                label={autoScrollOn() ? tr("reader.autoScroll.pause") : tr("reader.autoScroll.start")}
+                tooltip={tr("reader.autoScroll.tooltip")}
                 active={autoScrollOn()}
                 onPress={() => autoScrollOn.set(!autoScrollOn())}
               />
@@ -2438,7 +2447,7 @@ export function ReaderView(props: ReaderViewProps) {
                 theme={t}
                 icon="clock"
                 label={`${autoScrollSpeed().toFixed(1)}x`}
-                tooltip="切换自动滚屏速度"
+                tooltip={tr("reader.autoScroll.speedTooltip")}
                 onPress={cycleAutoScrollSpeed}
               />
             </If>
@@ -2449,8 +2458,8 @@ export function ReaderView(props: ReaderViewProps) {
               <HudDockBtn
                 theme={t}
                 icon={doublePage() ? "columns-2" : "book-open"}
-                label={doublePage() ? "双页" : "单页"}
-                tooltip="切换单页 / 双页对开 (D)"
+                label={doublePage() ? tr("reader.spread.double") : tr("reader.spread.single")}
+                tooltip={tr("reader.spread.tooltip")}
                 active={doublePage()}
                 onPress={() => doublePage.set(!doublePage())}
               />
@@ -2458,8 +2467,8 @@ export function ReaderView(props: ReaderViewProps) {
               <HudDockBtn
                 theme={t}
                 icon="arrow-left-right"
-                label={rtl() ? "右开" : "左开"}
-                tooltip={rtl() ? "当前为日漫从右向左翻页，点击切为左开" : "当前为从左向右翻页，点击切为右开"}
+                label={rtl() ? tr("reader.dir.rtl") : tr("reader.dir.ltr")}
+                tooltip={rtl() ? tr("reader.dir.rtlTooltip") : tr("reader.dir.ltrTooltip")}
                 onPress={() => {
                   const next = !rtl();
                   rtl.set(next);
@@ -2471,14 +2480,14 @@ export function ReaderView(props: ReaderViewProps) {
                 theme={t}
                 icon="maximize"
                 label={fitLabel()}
-                tooltip="切换画面适应方式"
+                tooltip={tr("reader.fit.tooltip")}
                 onPress={() => fitMode.set(((fitMode() + 1) % 3) as 0 | 1 | 2)}
               />
 
               <HudIconBtn
                 theme={t}
                 icon="rotate-cw"
-                tooltip={`旋转画面（当前 ${rotation()}° · 快捷键 R）`}
+                tooltip={tr("reader.rotate.tooltip", { deg: rotation() })}
                 active={rotation() !== 0}
                 onPress={() => rotation.set((rotation() + 90) % 360)}
               />
@@ -2519,13 +2528,13 @@ export function ReaderView(props: ReaderViewProps) {
           >
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
               <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                阅读器快捷键
+                {tr("reader.shortcuts.title")}
               </Text>
               <DrawerCloseBtn theme={t} onPress={() => shortcutsOpen.set(false)} />
             </View>
 
             <View style={{ gap: 16 }}>
-              <Each of={SHORTCUT_GROUPS} key={(g) => g.title}>
+              <Each of={getShortcutGroups()} key={(g) => g.title}>
                 {(grp) => (
                   <View style={{ gap: 8 }}>
                     <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
@@ -2630,7 +2639,7 @@ export function ReaderView(props: ReaderViewProps) {
               }}
             >
               <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                阅读设置
+                {tr("reader.drawer.settings")}
               </Text>
               <DrawerCloseBtn theme={t} onPress={() => drawer.set("none")} />
             </View>
@@ -2649,12 +2658,12 @@ export function ReaderView(props: ReaderViewProps) {
                   }}
                 >
                   <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
-                    画面调节
+                    {tr("reader.drawer.visualSection")}
                   </Text>
 
                   <SettingSlider
                     theme={t}
-                    label="亮度"
+                    label={tr("reader.drawer.brightness")}
                     value={brightness}
                     min={65}
                     max={135}
@@ -2663,7 +2672,7 @@ export function ReaderView(props: ReaderViewProps) {
                   />
                   <SettingSlider
                     theme={t}
-                    label="对比度"
+                    label={tr("reader.drawer.contrast")}
                     value={contrast}
                     min={65}
                     max={145}
@@ -2672,7 +2681,7 @@ export function ReaderView(props: ReaderViewProps) {
                   />
                   <SettingSlider
                     theme={t}
-                    label="暖色护眼"
+                    label={tr("reader.drawer.warmth")}
                     value={warm}
                     min={0}
                     max={100}
@@ -2681,7 +2690,7 @@ export function ReaderView(props: ReaderViewProps) {
                   />
                   <SettingSlider
                     theme={t}
-                    label="放大镜倍率"
+                    label={tr("reader.drawer.loupeZoom")}
                     value={() => Math.round(loupeZoom() * 10)}
                     min={15}
                     max={40}
@@ -2694,8 +2703,8 @@ export function ReaderView(props: ReaderViewProps) {
 
                   <SwitchRow
                     theme={t}
-                    label="夜间反色"
-                    desc="反转黑白漫画底色，减少暗光环境眩光（快捷键 I）"
+                    label={tr("reader.drawer.invert")}
+                    desc={tr("reader.drawer.invertDesc")}
                     checked={invert()}
                     onChange={(v) => invert.set(v)}
                   />
@@ -2713,13 +2722,13 @@ export function ReaderView(props: ReaderViewProps) {
                   }}
                 >
                   <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
-                    画质增强
+                    {tr("reader.drawer.enhanceSection")}
                   </Text>
 
                   <SwitchRow
                     theme={t}
-                    label="线条锐化"
-                    desc="增强线条与对白文字清晰度，抑制网点闪烁"
+                    label={tr("reader.drawer.sharpen")}
+                    desc={tr("reader.drawer.sharpenDesc")}
                     checked={sharpen()}
                     onChange={(v) => sharpen.set(v)}
                   />
@@ -2735,7 +2744,7 @@ export function ReaderView(props: ReaderViewProps) {
                     >
                       <SettingSlider
                         theme={t}
-                        label="锐化强度"
+                        label={tr("reader.drawer.sharpenStrength")}
                         value={() => Math.round(sharpenStrength() * 10)}
                         min={3}
                         max={30}
@@ -2745,7 +2754,7 @@ export function ReaderView(props: ReaderViewProps) {
                       />
                       <SettingSlider
                         theme={t}
-                        label="作用半径"
+                        label={tr("reader.drawer.sharpenRadius")}
                         value={sharpenRadius}
                         min={1}
                         max={3}
@@ -2754,7 +2763,7 @@ export function ReaderView(props: ReaderViewProps) {
                       />
                       <SettingSlider
                         theme={t}
-                        label="网点噪点保护"
+                        label={tr("reader.drawer.sharpenThreshold")}
                         value={sharpenThreshold}
                         min={0}
                         max={40}
@@ -2766,8 +2775,8 @@ export function ReaderView(props: ReaderViewProps) {
 
                   <SwitchRow
                     theme={t}
-                    label="自动裁切白边与黑边"
-                    desc="识别扫描页纯色边缘并保留 4px 呼吸边距"
+                    label={tr("reader.drawer.autoCrop")}
+                    desc={tr("reader.drawer.autoCropDesc")}
                     checked={autoCrop()}
                     onChange={(v) => autoCrop.set(v)}
                   />
@@ -2786,14 +2795,16 @@ export function ReaderView(props: ReaderViewProps) {
                 >
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                     <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
-                      双页排版
+                      {tr("reader.drawer.spreadSection")}
                     </Text>
-                    <Text style={{ fontSize: 11, color: t().textMuted, fontFamily: FONT_SANS }}>按本书独立保存</Text>
+                    <Text style={{ fontSize: 11, color: t().textMuted, fontFamily: FONT_SANS }}>
+                      {tr("reader.drawer.perBookNote")}
+                    </Text>
                   </View>
                   <SwitchRow
                     theme={t}
-                    label="封面单页偏移"
-                    desc="双页模式下第 1 页单独展示，从第 2 页起配对"
+                    label={tr("reader.drawer.spreadOffset")}
+                    desc={tr("reader.drawer.spreadOffsetDesc")}
                     checked={spreadOffset() === 1}
                     onChange={(v) => {
                       const next = v ? 1 : 0;
@@ -2803,8 +2814,8 @@ export function ReaderView(props: ReaderViewProps) {
                   />
                   <SwitchRow
                     theme={t}
-                    label="跨页大图自动识别"
-                    desc="横向跨页图自动单独占屏，避免错配"
+                    label={tr("reader.drawer.autoSpread")}
+                    desc={tr("reader.drawer.autoSpreadDesc")}
                     checked={autoSpread()}
                     onChange={(v) => {
                       autoSpread.set(v);
@@ -2831,7 +2842,7 @@ export function ReaderView(props: ReaderViewProps) {
                   }}
                 >
                   <Text style={{ fontSize: 13, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                    重置所有画质与缩放
+                    {tr("reader.drawer.resetAll")}
                   </Text>
                 </View>
               </View>
@@ -2881,7 +2892,7 @@ export function ReaderView(props: ReaderViewProps) {
             >
               <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
                 <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                  页缩略图
+                  {tr("reader.drawer.thumbs")}
                 </Text>
                 <Text
                   style={{
@@ -2891,7 +2902,7 @@ export function ReaderView(props: ReaderViewProps) {
                     fontVariant: TABULAR_NUMS,
                   }}
                 >
-                  {`${totalPages()} 页`}
+                  {tr("common.pagesCount", { count: totalPages() })}
                 </Text>
               </View>
               <DrawerCloseBtn theme={t} onPress={() => drawer.set("none")} />
@@ -2950,7 +2961,7 @@ export function ReaderView(props: ReaderViewProps) {
                         fontVariant: TABULAR_NUMS,
                       }}
                     >
-                      {`加载更多（已显示 ${thumbLimit()} / ${totalPages()} 页）`}
+                      {tr("reader.drawer.loadMoreThumbs", { shown: thumbLimit(), total: totalPages() })}
                     </Text>
                   </View>
                 </If>
@@ -3001,7 +3012,7 @@ export function ReaderView(props: ReaderViewProps) {
             >
               <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
                 <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                  本书书签
+                  {tr("reader.drawer.bookmarks")}
                 </Text>
                 <Text
                   style={{
@@ -3011,7 +3022,7 @@ export function ReaderView(props: ReaderViewProps) {
                     fontVariant: TABULAR_NUMS,
                   }}
                 >
-                  {`${bookmarks().length} 条`}
+                  {tr("reader.drawer.bmCount", { count: bookmarks().length })}
                 </Text>
               </View>
               <DrawerCloseBtn theme={t} onPress={() => drawer.set("none")} />
@@ -3030,7 +3041,7 @@ export function ReaderView(props: ReaderViewProps) {
                 value={bmNote()}
                 onChange={(e) => bmNote.set(e.value)}
                 onSubmit={() => void addNoteBookmark()}
-                placeholder={`备注第 ${currentPage() + 1} 页`}
+                placeholder={tr("reader.drawer.bmNotePlaceholder", { page: currentPage() + 1 })}
                 style={{
                   flex: 1,
                   height: 36,
@@ -3061,7 +3072,7 @@ export function ReaderView(props: ReaderViewProps) {
                 }}
               >
                 <Text style={{ fontSize: 13, fontWeight: "500", color: t().accentInk, fontFamily: FONT_SANS }}>
-                  添加
+                  {tr("common.add")}
                 </Text>
               </View>
             </View>
@@ -3072,7 +3083,7 @@ export function ReaderView(props: ReaderViewProps) {
                   <View style={{ paddingTop: 32, paddingBottom: 32, alignItems: "center", gap: 8 }}>
                     <MaaiIcon name="bookmark" size={24} color={t().textMuted} />
                     <Text style={{ fontSize: 13, lineHeight: 20, color: t().textSecondary, fontFamily: FONT_SANS }}>
-                      暂无书签，按 B 键或点击顶部书签按钮即可收藏当前页。
+                      {tr("reader.drawer.bmEmpty")}
                     </Text>
                   </View>
                 </If>
@@ -3304,7 +3315,7 @@ function DrawerCloseBtn(props: { theme: () => ThemeTokens; onPress: () => void }
       }}
     >
       <Text style={{ fontSize: 12, fontWeight: "500", color: hovered() ? t().textPrimary : t().textSecondary, fontFamily: FONT_SANS }}>
-        收起
+        {tr("common.hide")}
       </Text>
     </View>
   );
@@ -3364,7 +3375,7 @@ function DrawerBookmarkRow(props: {
   const t = () => props.theme();
   const hovered = signal(false);
   const delHovered = signal(false);
-  const pageTitle = () => `第 ${props.bookmark().page + 1} 页`;
+  const pageTitle = () => tr("common.pageNumber", { page: props.bookmark().page + 1 });
   const hasCustomLabel = () => {
     const raw = (props.bookmark().label || "").trim();
     return Boolean(raw && raw !== pageTitle());
@@ -3401,7 +3412,7 @@ function DrawerBookmarkRow(props: {
             fontVariant: TABULAR_NUMS,
           }}
         >
-          {`第 ${props.bookmark().page + 1} / ${props.totalPages} 页`}
+          {tr("common.pageOfTotal", { page: props.bookmark().page + 1, total: props.totalPages })}
         </Text>
       </View>
       <View

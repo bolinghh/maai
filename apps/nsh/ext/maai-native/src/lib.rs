@@ -105,9 +105,31 @@ fn state() -> Result<Arc<RuntimeState>, String> {
         .clone()
 }
 
+fn current_locale(st: &RuntimeState) -> &'static str {
+    match st.core.library.get_setting("locale").as_deref() {
+        Some(s) if s.starts_with("en") => "en",
+        Some(s) if s.starts_with("ja") => "ja",
+        _ => "zh-CN",
+    }
+}
+
+fn loc<'a>(st: &RuntimeState, zh: &'a str, en: &'a str, ja: &'a str) -> &'a str {
+    match current_locale(st) {
+        "en" => en,
+        "ja" => ja,
+        _ => zh,
+    }
+}
+
 fn get_or_open_local_session(st: &RuntimeState, book_id: &str, path: &Path) -> Result<Arc<BookSession>, String> {
     if !path.exists() {
-        return Err(format!("源文件不存在或已被移动：{}", path.display()));
+        let prefix = loc(
+            st,
+            "源文件不存在或已被移动：",
+            "Source file not found or moved: ",
+            "ソースファイルが見つからないか移動されました: ",
+        );
+        return Err(format!("{prefix}{}", path.display()));
     }
     st.core
         .get_or_open_local_session(book_id, path)
@@ -268,6 +290,7 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 .library
                 .get_setting("theme.palette")
                 .unwrap_or_else(|| "washi".into());
+            let locale = st.core.library.get_setting("locale");
             let lan_guard = st.lan_server.lock();
             let lan_info = lan_guard.as_ref().map(|h| {
                 json!({
@@ -287,6 +310,7 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 "libraryPrefs": library_prefs,
                 "themeDark": dark,
                 "themePalette": palette,
+                "locale": locale,
                 "lan": lan_info.unwrap_or_else(|| json!({ "running": false })),
             }))
         }
@@ -339,9 +363,10 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
         }
 
         "pick_and_import_file" => {
+            let filter_label = loc(&st, "漫画格式", "Manga archives & books", "コミック形式");
             let picked = rfd::FileDialog::new()
                 .add_filter(
-                    "漫画格式",
+                    filter_label,
                     &[
                         "cbz", "zip", "cbr", "rar", "cb7", "7z", "epub", "mobi", "azw3", "pdf",
                     ],
@@ -558,6 +583,12 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
             to_json(json!({ "ok": true }))
         }
 
+        "set_locale" => {
+            let loc = payload.get("locale").and_then(Value::as_str).unwrap_or("zh-CN");
+            let _ = st.core.library.set_setting("locale", loc);
+            to_json(json!({ "ok": true }))
+        }
+
         "put_bookmark" => {
             let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?.to_string();
             let page = payload.get("page").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -671,7 +702,8 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                         PathBuf::from(&unc).join(rel_path.replace('/', "\\"))
                     };
                     let mut entries = Vec::new();
-                    for item in std::fs::read_dir(&target).map_err(|e| format!("无法访问 {unc}: {e}"))? {
+                    let access_err = loc(&st, "无法访问", "Cannot access", "アクセスできません");
+                    for item in std::fs::read_dir(&target).map_err(|e| format!("{access_err} {unc}: {e}"))? {
                         if let Ok(ent) = item {
                             let name = ent.file_name().to_string_lossy().to_string();
                             let meta = ent.metadata().ok();
@@ -814,13 +846,15 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
         }
 
         "import_backup" => {
+            let filter_label = loc(&st, "JSON 备份", "JSON backup", "JSON バックアップ");
             let Some(path) = rfd::FileDialog::new()
-                .add_filter("JSON 备份", &["json"])
+                .add_filter(filter_label, &["json"])
                 .pick_file()
             else {
                 return to_json(json!({ "cancelled": true }));
             };
-            let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取备份失败：{e}"))?;
+            let read_err = loc(&st, "读取备份失败：", "Failed to read backup: ", "バックアップの読み込みに失敗しました: ");
+            let raw = std::fs::read_to_string(&path).map_err(|e| format!("{read_err}{e}"))?;
             let (books, bookmarks) = st
                 .core
                 .library
@@ -967,7 +1001,13 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
             let raw_path = payload.get("path").and_then(Value::as_str).ok_or("missing path")?;
             let p = Path::new(raw_path);
             if !p.exists() {
-                return Err("源文件或目录不存在".into());
+                return Err(loc(
+                    &st,
+                    "源文件或目录不存在",
+                    "Source file or folder does not exist",
+                    "ソースファイルまたはフォルダーが見つかりません",
+                )
+                .into());
             }
             #[cfg(target_os = "windows")]
             {

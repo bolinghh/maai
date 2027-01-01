@@ -1,7 +1,9 @@
 import type { ViewStyle } from "nsh";
 import type { PaletteId } from "./types";
+import type { MessageKey } from "./i18n";
 
-export const FONT_SANS = '"Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", sans-serif';
+export const FONT_SANS =
+  '"Noto Sans SC", "Noto Sans JP", "PingFang SC", "Hiragino Sans", "Microsoft YaHei UI", "Yu Gothic UI", "Segoe UI", sans-serif';
 export const TABULAR_NUMS: ["tabular-nums"] = ["tabular-nums"];
 export const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)" as const;
 
@@ -60,17 +62,17 @@ export interface ThemeTokens {
 
 export interface PaletteMeta {
   id: PaletteId;
-  label: string;
-  subtitle: string;
+  labelKey: MessageKey;
+  subtitleKey: MessageKey;
   swatchLight: string;
   swatchDark: string;
 }
 
 export const PALETTES: PaletteMeta[] = [
-  { id: "washi", label: "和纸朱印", subtitle: "宣纸白与朱印红", swatchLight: "#c84b31", swatchDark: "#e4694f" },
-  { id: "indigo", label: "静谧群青", subtitle: "雪花石与群青靛", swatchLight: "#3b5bdb", swatchDark: "#7c92ff" },
-  { id: "celadon", label: "松烟青瓷", subtitle: "象牙白与青瓷绿", swatchLight: "#2b6f63", swatchDark: "#5bb8a6" },
-  { id: "monochrome", label: "暗室纯银", subtitle: "无色偏画廊黑白", swatchLight: "#18181b", swatchDark: "#e4e4e7" },
+  { id: "washi", labelKey: "palette.washi.label", subtitleKey: "palette.washi.subtitle", swatchLight: "#c84b31", swatchDark: "#e4694f" },
+  { id: "indigo", labelKey: "palette.indigo.label", subtitleKey: "palette.indigo.subtitle", swatchLight: "#3b5bdb", swatchDark: "#7c92ff" },
+  { id: "celadon", labelKey: "palette.celadon.label", subtitleKey: "palette.celadon.subtitle", swatchLight: "#2b6f63", swatchDark: "#5bb8a6" },
+  { id: "monochrome", labelKey: "palette.monochrome.label", subtitleKey: "palette.monochrome.subtitle", swatchLight: "#18181b", swatchDark: "#e4e4e7" },
 ];
 
 export const MOTION_HUD: Partial<ViewStyle> = {

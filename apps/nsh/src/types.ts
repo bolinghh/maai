@@ -181,6 +181,7 @@ export interface BootstrapResponse {
   libraryPrefs: LibraryPrefs;
   themeDark: boolean;
   themePalette: PaletteId;
+  locale?: string | null;
   lan: LanStatus;
 }
 

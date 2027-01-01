@@ -10,6 +10,7 @@ import {
   type ThemeTokens,
 } from "./theme";
 import { MaaiIcon } from "./Icons";
+import { tr } from "./i18n";
 
 function sanitizeSegment(raw: string): string {
   return (
@@ -18,7 +19,7 @@ function sanitizeSegment(raw: string): string {
       .replace(/\s+/g, " ")
       .trim()
       .replace(/\.+$/g, "")
-      .slice(0, 90) || "未命名"
+      .slice(0, 90) || tr("common.untitled")
   );
 }
 
@@ -73,10 +74,10 @@ export function BatchEditModal(props: {
       if (author().trim()) payload.author = author().trim();
       const res = await callNative<{ updated: number }>("batch_update_books", payload);
       await props.onDone();
-      props.onToast(`已批量更新 ${res.updated} 本漫画`);
+      props.onToast(tr("batchEdit.updated", { count: res.updated }));
       props.onClose();
     } catch (err) {
-      props.onToast(`批量更新失败：${String(err)}`);
+      props.onToast(tr("batchEdit.failed", { err: String(err) }));
     } finally {
       busy.set(false);
     }
@@ -114,7 +115,7 @@ export function BatchEditModal(props: {
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
           <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
             <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-              批量编辑元数据
+              {tr("batchEdit.title")}
             </Text>
             <Text
               style={{
@@ -124,52 +125,52 @@ export function BatchEditModal(props: {
                 fontVariant: TABULAR_NUMS,
               }}
             >
-              {`已选 ${props.selectedIds().length} 本`}
+              {tr("batchEdit.selected", { count: props.selectedIds().length })}
             </Text>
           </View>
           <ModalCloseBtn theme={t} onPress={props.onClose} />
         </View>
 
         <Text style={{ fontSize: 13, lineHeight: 20, color: t().textSecondary, fontFamily: FONT_SANS }}>
-          留空的字段将保持各书目原值不变；多个标签请用逗号分隔。
+          {tr("batchEdit.hint")}
         </Text>
 
         <ModalInput
           theme={t}
-          label="所属系列 / 合集名"
+          label={tr("edit.field.series")}
           value={series}
           onChange={(v) => series.set(v)}
-          placeholder="例如：灌篮高手（留空不修改）"
+          placeholder={tr("batchEdit.seriesPlaceholder")}
         />
         <ModalInput
           theme={t}
-          label="作者"
+          label={tr("edit.field.author")}
           value={author}
           onChange={(v) => author.set(v)}
-          placeholder="例如：井上雄彦（留空不修改）"
+          placeholder={tr("batchEdit.authorPlaceholder")}
         />
         <ModalInput
           theme={t}
-          label="追加标签"
+          label={tr("batchEdit.addTags")}
           value={addTags}
           onChange={(v) => addTags.set(v)}
-          placeholder="例如：热血, 完结"
+          placeholder={tr("batchEdit.addTagsPlaceholder")}
         />
         <ModalInput
           theme={t}
-          label="移除标签"
+          label={tr("batchEdit.removeTags")}
           value={removeTags}
           onChange={(v) => removeTags.set(v)}
-          placeholder="输入要批量移除的标签"
+          placeholder={tr("batchEdit.removeTagsPlaceholder")}
         />
 
         <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
-          <ModalBtn theme={t} label="取消" onPress={props.onClose} />
+          <ModalBtn theme={t} label={tr("common.cancel")} onPress={props.onClose} />
           <ModalBtn
             theme={t}
             accent
             disabled={busy()}
-            label={busy() ? "应用中..." : "应用批量修改"}
+            label={busy() ? tr("common.applying") : tr("batchEdit.apply")}
             onPress={() => void apply()}
           />
         </View>
@@ -266,12 +267,12 @@ export function OrganizeLibraryModal(props: {
       }
       await props.onDone();
       const msg = failItems.length
-        ? `整理完成：成功 ${okItems.length} 项，跳过或失败 ${failItems.length} 项（${failItems[0]?.error || ""}）`
-        : `整理完成：成功规范化 ${okItems.length} 项文件或目录`;
+        ? tr("organize.donePartial", { ok: okItems.length, fail: failItems.length, err: failItems[0]?.error || "" })
+        : tr("organize.doneAll", { ok: okItems.length });
       resultSummary.set(msg);
       props.onToast(msg);
     } catch (err) {
-      props.onToast(`整理失败：${String(err)}`);
+      props.onToast(tr("organize.failed", { err: String(err) }));
     } finally {
       busy.set(false);
     }
@@ -286,11 +287,11 @@ export function OrganizeLibraryModal(props: {
       const okCount = results.filter((r) => r.ok).length;
       lastUndoOps.set([]);
       await props.onDone();
-      const msg = `已撤销上次整理，还原 ${okCount} 项路径`;
+      const msg = tr("organize.undone", { count: okCount });
       resultSummary.set(msg);
       props.onToast(msg);
     } catch (err) {
-      props.onToast(`撤销失败：${String(err)}`);
+      props.onToast(tr("organize.undoFailed", { err: String(err) }));
     } finally {
       busy.set(false);
     }
@@ -341,7 +342,7 @@ export function OrganizeLibraryModal(props: {
         >
           <View style={{ flexDirection: "row", alignItems: "baseline", gap: 10 }}>
             <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-              批量整理与重命名
+              {tr("organize.title")}
             </Text>
             <Text
               style={{
@@ -351,7 +352,7 @@ export function OrganizeLibraryModal(props: {
                 fontVariant: TABULAR_NUMS,
               }}
             >
-              {`待变更 ${previewOps().length} / 共 ${localBooks().length} 本`}
+              {tr("organize.pendingCount", { pending: previewOps().length, total: localBooks().length })}
             </Text>
           </View>
           <ModalCloseBtn theme={t} onPress={props.onClose} />
@@ -369,17 +370,17 @@ export function OrganizeLibraryModal(props: {
             gap: 8,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
             <RuleBtn
               theme={t}
               active={mode() === "series-folder"}
-              label="按系列建子目录（系列名/系列名 Vol.01）"
+              label={tr("organize.ruleSeriesFolder")}
               onPress={() => mode.set("series-folder")}
             />
             <RuleBtn
               theme={t}
               active={mode() === "flat-rename"}
-              label="原地规范重命名（系列名 Vol.01）"
+              label={tr("organize.ruleFlatRename")}
               onPress={() => mode.set("flat-rename")}
             />
           </View>
@@ -396,7 +397,7 @@ export function OrganizeLibraryModal(props: {
             <If when={previewOps().length === 0}>
               <View style={{ paddingTop: 40, paddingBottom: 40, alignItems: "center" }}>
                 <Text style={{ fontSize: 13, color: t().textSecondary, fontFamily: FONT_SANS }}>
-                  当前所选书目的文件名均已符合规范，无需移动或重命名。
+                  {tr("organize.empty")}
                 </Text>
               </View>
             </If>
@@ -421,7 +422,7 @@ export function OrganizeLibraryModal(props: {
                       textOverflow: "ellipsis",
                     }}
                   >
-                    {`原：${op().oldPath}`}
+                    {tr("organize.oldPrefix", { path: op().oldPath })}
                   </Text>
                   <Text
                     style={{
@@ -433,7 +434,7 @@ export function OrganizeLibraryModal(props: {
                       textOverflow: "ellipsis",
                     }}
                   >
-                    {`新：${op().newPath}`}
+                    {tr("organize.newPrefix", { path: op().newPath })}
                   </Text>
                 </View>
               )}
@@ -448,7 +449,7 @@ export function OrganizeLibraryModal(props: {
                   paddingTop: 4,
                 }}
               >
-                {`已预览前 ${PREVIEW_LIMIT} 项，其余 ${previewOps().length - PREVIEW_LIMIT} 项将在确认后一并执行。`}
+                {tr("organize.previewMore", { limit: PREVIEW_LIMIT, rest: previewOps().length - PREVIEW_LIMIT })}
               </Text>
             </If>
           </View>
@@ -473,19 +474,19 @@ export function OrganizeLibraryModal(props: {
               <ModalBtn
                 theme={t}
                 icon="undo"
-                label="撤销上次整理"
+                label={tr("organize.undoBtn")}
                 onPress={() => void undoLast()}
               />
             </If>
           </View>
 
           <View style={{ flexDirection: "row", gap: 8 }}>
-            <ModalBtn theme={t} label="关闭" onPress={props.onClose} />
+            <ModalBtn theme={t} label={tr("common.close")} onPress={props.onClose} />
             <ModalBtn
               theme={t}
               accent={previewOps().length > 0}
               disabled={previewOps().length === 0 || busy()}
-              label={busy() ? "整理中..." : `确认执行整理（${previewOps().length} 项）`}
+              label={busy() ? tr("organize.busy") : tr("organize.confirmBtn", { count: previewOps().length })}
               onPress={() => void execute()}
             />
           </View>
