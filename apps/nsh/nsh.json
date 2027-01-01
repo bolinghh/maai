@@ -1,0 +1,13 @@
+{
+  "name": "Maai · 间合",
+  "id": "com.maai.reader",
+  "version": "0.2.0",
+  "build": 1,
+  "icon": "assets/logo.png",
+  "dependencies": {
+    "maai-native": {
+      "path": "ext/maai-native"
+    },
+    "kubai-icons-nsh": "^0.40.0"
+  }
+}

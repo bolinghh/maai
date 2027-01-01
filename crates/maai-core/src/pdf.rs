@@ -1,0 +1,356 @@
+use std::path::Path;
+
+use crate::{
+    archive::PageMeta,
+    error::{MaaiError, Result},
+};
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use std::{
+        ffi::{c_char, c_double, c_int, c_ulong, c_void, CString},
+        fs::File,
+        io::Cursor,
+        os::windows::{ffi::OsStrExt, fs::FileExt},
+        path::{Path, PathBuf},
+        ptr,
+        sync::OnceLock,
+    };
+
+    use image::codecs::jpeg::JpegEncoder;
+    use parking_lot::Mutex;
+
+    use super::*;
+
+    type FpdfDocument = *mut c_void;
+    type FpdfPage = *mut c_void;
+    type FpdfBitmap = *mut c_void;
+    type HModule = *mut c_void;
+
+    const FPDF_BITMAP_BGRX: c_int = 3;
+    const FPDF_ANNOT: c_int = 0x01;
+
+    #[repr(C)]
+    struct FpdfFileAccess {
+        m_file_len: c_ulong,
+        m_get_block: extern "C" fn(
+            param: *mut c_void,
+            position: c_ulong,
+            p_buf: *mut u8,
+            size: c_ulong,
+        ) -> c_int,
+        m_param: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> HModule;
+        fn GetProcAddress(h_module: HModule, lp_proc_name: *const c_char) -> *const c_void;
+    }
+
+    struct PdfiumFns {
+        init_library: unsafe extern "C" fn(),
+        load_custom_document: unsafe extern "C" fn(*mut FpdfFileAccess, *const c_char) -> FpdfDocument,
+        close_document: unsafe extern "C" fn(FpdfDocument),
+        get_page_count: unsafe extern "C" fn(FpdfDocument) -> c_int,
+        get_page_size_by_index: unsafe extern "C" fn(FpdfDocument, c_int, *mut c_double, *mut c_double) -> c_int,
+        load_page: unsafe extern "C" fn(FpdfDocument, c_int) -> FpdfPage,
+        close_page: unsafe extern "C" fn(FpdfPage),
+        bitmap_create_ex: unsafe extern "C" fn(c_int, c_int, c_int, *mut c_void, c_int) -> FpdfBitmap,
+        bitmap_fill_rect: unsafe extern "C" fn(FpdfBitmap, c_int, c_int, c_int, c_int, u32),
+        render_page_bitmap: unsafe extern "C" fn(FpdfBitmap, FpdfPage, c_int, c_int, c_int, c_int, c_int, c_int),
+        bitmap_destroy: unsafe extern "C" fn(FpdfBitmap),
+        get_last_error: unsafe extern "C" fn() -> c_ulong,
+    }
+
+    // PDFium C API is single-threaded; serialize all calls cleanly through one global mutex.
+    static PDFIUM: OnceLock<std::result::Result<Mutex<PdfiumFns>, String>> = OnceLock::new();
+
+    unsafe fn load_sym<T>(module: HModule, name: &str) -> std::result::Result<T, String> {
+        let cname = CString::new(name).map_err(|_| format!("invalid symbol {name}"))?;
+        let ptr = unsafe { GetProcAddress(module, cname.as_ptr()) };
+        if ptr.is_null() {
+            return Err(format!("pdfium.dll 缺少导出符号 {name}"));
+        }
+        Ok(unsafe { std::mem::transmute_copy(&ptr) })
+    }
+
+    fn candidate_dll_paths() -> Vec<PathBuf> {
+        let mut list = Vec::new();
+        if let Ok(env_p) = std::env::var("MAAI_PDFIUM_PATH") {
+            if !env_p.trim().is_empty() {
+                list.push(PathBuf::from(env_p));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                list.push(dir.join("pdfium.dll"));
+                list.push(dir.join("bin").join("pdfium.dll"));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            list.push(PathBuf::from(local).join("MaaiReader").join("bin").join("pdfium.dll"));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            list.push(cwd.join("runtime").join("win-x64").join("pdfium.dll"));
+            list.push(cwd.join("pdfium.dll"));
+        }
+        list.push(PathBuf::from("pdfium.dll"));
+        list
+    }
+
+    fn load_pdfium_dll() -> std::result::Result<HModule, String> {
+        for cand in candidate_dll_paths() {
+            if cand.as_os_str() != "pdfium.dll" && !cand.is_file() {
+                continue;
+            }
+            let wide: Vec<u16> = cand.as_os_str().encode_wide().chain(Some(0)).collect();
+            let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+            if !handle.is_null() {
+                return Ok(handle);
+            }
+        }
+        Err("未找到 pdfium.dll（请确保位于应用目录或 %LOCALAPPDATA%\\MaaiReader\\bin\\pdfium.dll）".into())
+    }
+
+    fn pdfium() -> Result<&'static Mutex<PdfiumFns>> {
+        let res = PDFIUM.get_or_init(|| {
+            let module = load_pdfium_dll()?;
+            let fns = unsafe {
+                PdfiumFns {
+                    init_library: load_sym(module, "FPDF_InitLibrary")?,
+                    load_custom_document: load_sym(module, "FPDF_LoadCustomDocument")?,
+                    close_document: load_sym(module, "FPDF_CloseDocument")?,
+                    get_page_count: load_sym(module, "FPDF_GetPageCount")?,
+                    get_page_size_by_index: load_sym(module, "FPDF_GetPageSizeByIndex")?,
+                    load_page: load_sym(module, "FPDF_LoadPage")?,
+                    close_page: load_sym(module, "FPDF_ClosePage")?,
+                    bitmap_create_ex: load_sym(module, "FPDFBitmap_CreateEx")?,
+                    bitmap_fill_rect: load_sym(module, "FPDFBitmap_FillRect")?,
+                    render_page_bitmap: load_sym(module, "FPDF_RenderPageBitmap")?,
+                    bitmap_destroy: load_sym(module, "FPDFBitmap_Destroy")?,
+                    get_last_error: load_sym(module, "FPDF_GetLastError")?,
+                }
+            };
+            unsafe { (fns.init_library)() };
+            Ok(Mutex::new(fns))
+        });
+        res.as_ref().map_err(|e| MaaiError::Archive(e.clone()))
+    }
+
+    extern "C" fn file_get_block(
+        param: *mut c_void,
+        position: c_ulong,
+        p_buf: *mut u8,
+        size: c_ulong,
+    ) -> c_int {
+        if param.is_null() || p_buf.is_null() {
+            return 0;
+        }
+        let file = unsafe { &*(param as *const File) };
+        let total = size as usize;
+        if total == 0 {
+            return 1;
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(p_buf, total) };
+        let mut read_so_far = 0usize;
+        let mut offset = position as u64;
+        while read_so_far < total {
+            match file.seek_read(&mut dst[read_so_far..], offset) {
+                Ok(0) => return 0,
+                Ok(n) => {
+                    read_so_far += n;
+                    offset += n as u64;
+                }
+                Err(_) => return 0,
+            }
+        }
+        1
+    }
+
+    /// Streaming, low-memory PDFium document handle (`FPDF_LoadCustomDocument`).
+    /// Never loads the entire PDF file into RAM; reads only needed page streams on demand.
+    pub struct PdfEngine {
+        doc: FpdfDocument,
+        // Kept alive in exact drop order: `doc` is closed in `Drop` BEFORE these are freed.
+        _file_access: Box<FpdfFileAccess>,
+        _file: Box<File>,
+    }
+
+    // SAFETY: Every access to `doc` is strictly serialized by the global `PDFIUM` mutex.
+    unsafe impl Send for PdfEngine {}
+    unsafe impl Sync for PdfEngine {}
+
+    impl Drop for PdfEngine {
+        fn drop(&mut self) {
+            if !self.doc.is_null() {
+                if let Ok(lock) = pdfium() {
+                    let fns = lock.lock();
+                    unsafe { (fns.close_document)(self.doc) };
+                }
+                self.doc = ptr::null_mut();
+            }
+        }
+    }
+
+    impl PdfEngine {
+        pub fn open(path: &Path, password: Option<String>) -> Result<(Self, Vec<PageMeta>)> {
+            let file = File::open(path)
+                .map_err(|e| MaaiError::Archive(format!("无法打开 PDF 文件: {e}")))?;
+            let file_len = file
+                .metadata()
+                .map_err(|e| MaaiError::Archive(format!("无法读取 PDF 文件大小: {e}")))?
+                .len();
+            if file_len == 0 || file_len > u32::MAX as u64 {
+                return Err(MaaiError::Archive("PDF 文件为空或超出 4 GB 限制".into()));
+            }
+
+            let mut file_box = Box::new(file);
+            let file_ptr = (&mut *file_box as *mut File) as *mut c_void;
+            let mut access_box = Box::new(FpdfFileAccess {
+                m_file_len: file_len as c_ulong,
+                m_get_block: file_get_block,
+                m_param: file_ptr,
+            });
+
+            let c_pass = password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|s| CString::new(s).ok());
+            let pass_ptr = c_pass.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+
+            let lock = pdfium()?;
+            let fns = lock.lock();
+
+            let doc = unsafe { (fns.load_custom_document)(&mut *access_box, pass_ptr) };
+            if doc.is_null() {
+                let code = unsafe { (fns.get_last_error)() };
+                let msg = match code {
+                    4 => "PDF 受密码保护或密码错误",
+                    3 => "PDF 文件格式损坏",
+                    _ => "PDF 解析失败",
+                };
+                return Err(MaaiError::Archive(format!("{msg} (PDFium error {code})")));
+            }
+
+            let count = unsafe { (fns.get_page_count)(doc) }.max(0) as usize;
+            let mut pages = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut w: c_double = 0.0;
+                let mut h: c_double = 0.0;
+                let ok = unsafe { (fns.get_page_size_by_index)(doc, i as c_int, &mut w, &mut h) };
+                let (pw, ph) = if ok != 0 && w > 0.0 && h > 0.0 {
+                    (Some(w.round().max(1.0) as u32), Some(h.round().max(1.0) as u32))
+                } else {
+                    (None, None)
+                };
+                pages.push(PageMeta {
+                    index: i,
+                    name: format!("page-{:04}.jpg", i + 1),
+                    mime: "image/jpeg".to_string(),
+                    size: 0,
+                    width: pw,
+                    height: ph,
+                });
+            }
+
+            Ok((
+                Self {
+                    doc,
+                    _file_access: access_box,
+                    _file: file_box,
+                },
+                pages,
+            ))
+        }
+
+        pub fn render_page(&self, index: usize, max_edge: u32) -> Result<Vec<u8>> {
+            let (dest_w, dest_h, bgrx) = {
+                let lock = pdfium()?;
+                let fns = lock.lock();
+
+                let mut w: c_double = 0.0;
+                let mut h: c_double = 0.0;
+                let ok = unsafe {
+                    (fns.get_page_size_by_index)(self.doc, index as c_int, &mut w, &mut h)
+                };
+                if ok == 0 || w <= 0.0 || h <= 0.0 {
+                    w = 595.0;
+                    h = 842.0;
+                }
+
+                let long_side = w.max(h).max(1.0);
+                let scale = (max_edge as f64 / long_side).clamp(1.2, 2.6);
+                let dest_w = ((w * scale).round() as i32).clamp(64, 2800);
+                let dest_h = ((h * scale).round() as i32).clamp(64, 2800);
+                let stride = dest_w * 4;
+
+                let page = unsafe { (fns.load_page)(self.doc, index as c_int) };
+                if page.is_null() {
+                    return Err(MaaiError::Archive(format!("无法加载 PDF 第 {} 页", index + 1)));
+                }
+
+                let mut bgrx = vec![255u8; (stride as usize) * (dest_h as usize)];
+                let bitmap = unsafe {
+                    (fns.bitmap_create_ex)(
+                        dest_w,
+                        dest_h,
+                        FPDF_BITMAP_BGRX,
+                        bgrx.as_mut_ptr() as *mut c_void,
+                        stride,
+                    )
+                };
+                if bitmap.is_null() {
+                    unsafe { (fns.close_page)(page) };
+                    return Err(MaaiError::Decode("PDFium 位图创建失败".into()));
+                }
+
+                unsafe {
+                    (fns.bitmap_fill_rect)(bitmap, 0, 0, dest_w, dest_h, 0xFFFF_FFFF);
+                    (fns.render_page_bitmap)(bitmap, page, 0, 0, dest_w, dest_h, 0, FPDF_ANNOT);
+                    (fns.bitmap_destroy)(bitmap);
+                    (fns.close_page)(page);
+                }
+
+                (dest_w as u32, dest_h as u32, bgrx)
+            };
+
+            // Convert BGRx -> tightly packed RGB outside PDFium lock, then encode crisp compact JPEG
+            let px_count = (dest_w as usize) * (dest_h as usize);
+            let mut rgb = Vec::with_capacity(px_count * 3);
+            for chunk in bgrx.chunks_exact(4) {
+                rgb.push(chunk[2]); // R
+                rgb.push(chunk[1]); // G
+                rgb.push(chunk[0]); // B
+            }
+            drop(bgrx);
+
+            let mut out = Cursor::new(Vec::with_capacity(128 * 1024));
+            let mut enc = JpegEncoder::new_with_quality(&mut out, 88);
+            enc.encode(&rgb, dest_w, dest_h, image::ExtendedColorType::Rgb8)
+                .map_err(|e| MaaiError::Decode(format!("PDF 页面 JPEG 编码失败: {e}")))?;
+            Ok(out.into_inner())
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod imp {
+    use super::*;
+
+    pub struct PdfEngine;
+
+    impl PdfEngine {
+        pub fn open(_path: &Path, _password: Option<String>) -> Result<(Self, Vec<PageMeta>)> {
+            Err(MaaiError::Unsupported(
+                "当前平台请通过平台原生 PDF 引擎（Android PdfRenderer / PDFium）渲染".into(),
+            ))
+        }
+
+        pub fn render_page(&self, _index: usize, _max_edge: u32) -> Result<Vec<u8>> {
+            Err(MaaiError::Unsupported("当前平台未加载 PDFium".into()))
+        }
+    }
+}
+
+pub use imp::PdfEngine;

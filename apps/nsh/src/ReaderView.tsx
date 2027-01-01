@@ -1,0 +1,3063 @@
+import {
+  cleanup,
+  computed,
+  effect,
+  Image,
+  keymap,
+  Scroll,
+  signal,
+  Text,
+  View,
+} from "nsh";
+import type { ScrollRef, ViewStyle } from "nsh";
+import { Input, Menu, MenuItem, MenuSeparator, Slider, Switch, TitleBar, Tooltip } from "nsh/base";
+import type {
+  ActiveReaderSession,
+  BookRecord,
+  BookmarkRecord,
+  PageEnhancementOpts,
+  ReaderSettings,
+} from "./types";
+import { callNative, pageUrlFor, thumbUrlFor } from "./types";
+import {
+  focusRingStyle,
+  FONT_SANS,
+  MOTION_HUD,
+  MOTION_INTERACTIVE,
+  TABULAR_NUMS,
+  tooltipStyle,
+  type ThemeTokens,
+} from "./theme";
+import { MaaiIcon, type IconName } from "./Icons";
+
+export interface ReaderViewProps {
+  session: () => ActiveReaderSession;
+  theme: () => ThemeTokens;
+  readerSettings: () => ReaderSettings;
+  onUpdateReaderSettings: (patch: Partial<ReaderSettings>) => void;
+  onOpenSibling: (book: BookRecord, startAtEnd?: boolean) => void;
+  onBack: () => void;
+  onToast: (msg: string) => void;
+}
+
+const AUTO_SCROLL_SPEEDS = [0.5, 1.0, 1.5, 2.0, 3.0];
+const HUD_IDLE_MS = 2500;
+const WEBTOON_OVERSCAN = 4;
+
+interface ShortcutGroup {
+  title: string;
+  items: Array<{ keys: string; desc: string }>;
+}
+
+const SHORTCUT_GROUPS: ShortcutGroup[] = [
+  {
+    title: "翻页与导航",
+    items: [
+      { keys: "← / →", desc: "按阅读方向翻页" },
+      { keys: "Space", desc: "翻页 / 条漫自动滚屏开关" },
+      { keys: "Home / End", desc: "跳转首页 / 末页" },
+      { keys: "J", desc: "输入页码快速跳转" },
+      { keys: "Esc", desc: "关闭浮层或返回书架" },
+    ],
+  },
+  {
+    title: "视图与画质",
+    items: [
+      { keys: "D / W", desc: "双页对开 / 条漫滚动" },
+      { keys: "+ / - / 0", desc: "放大 / 缩小 / 重置画面" },
+      { keys: "Ctrl+滚轮", desc: "以鼠标指针为中心缩放" },
+      { keys: "双击画面", desc: "200% 放大与还原切换" },
+      { keys: "R / I", desc: "顺时针旋转 90° / 夜间反色" },
+    ],
+  },
+  {
+    title: "工具与书签",
+    items: [
+      { keys: "Z", desc: "开关悬浮放大镜" },
+      { keys: "B", desc: "添加或取消当前页书签" },
+      { keys: "M / T", desc: "打开页缩略图抽屉" },
+      { keys: "S", desc: "打开阅读与画质设置" },
+      { keys: "?", desc: "显示或关闭快捷键指南" },
+    ],
+  },
+];
+
+export function ReaderView(props: ReaderViewProps) {
+  const s = () => props.session();
+  const t = () => props.theme();
+  const rs = () => props.readerSettings();
+
+  const currentPage = signal(s().initialPage);
+  const rtl = signal(s().rtl);
+  const doublePage = signal(rs().defaultDoublePage);
+  const webtoon = signal(rs().defaultReadMode === "webtoon");
+  const spreadOffset = signal(s().book?.spreadOffset ?? 0);
+  const autoSpread = signal(s().book?.autoSpread ?? true);
+
+  const fitMode = signal<0 | 1 | 2>(0); // 0=适应高度, 1=适应宽度, 2=原始尺寸
+  const rotation = signal(0);
+  const zoom = signal(1.0);
+  const panX = signal(0);
+  const panY = signal(0);
+
+  // Persisted global visual & enhancement settings
+  const brightness = signal(100 + rs().brightness);
+  const contrast = signal(rs().contrast);
+  const warm = signal(rs().warmth);
+  const invert = signal(rs().invert);
+  const sharpen = signal(rs().sharpen);
+  const sharpenStrength = signal(rs().sharpenStrength);
+  const sharpenRadius = signal(rs().sharpenRadius);
+  const sharpenThreshold = signal(rs().sharpenThreshold);
+  const autoCrop = signal(rs().autoCrop);
+  const loupeZoom = signal(rs().loupeZoom);
+
+  // Runtime-measured page aspect ratios
+  const loadedRatios = signal<Record<number, number>>({});
+
+  // Webtoon auto-scroll + scroll tracking + offset restoration
+  let webtoonScrollRef: ScrollRef | undefined;
+  let webtoonRestoredFor = "";
+  const autoScrollOn = signal(false);
+  const autoScrollSpeed = signal(rs().autoScrollSpeed || 1.0);
+  const webtoonScrollY = signal(0);
+  const webtoonMaxY = signal(0);
+
+  // Zero-flicker double-buffered previous page URLs & layout snapshot
+  const prevPrimaryUrl = signal<string | null>(null);
+  const prevSecondaryUrl = signal<string | null>(null);
+  const prevSpreadSizes = signal<{ w1: number; w2: number; h: number } | null>(null);
+  const activeLoadedUrl = signal("");
+
+  // HUD, Idle Auto-Hide & Drawers
+  const hudVisible = signal(true);
+  const hudLocked = signal(false);
+  const hudHovered = signal(false);
+  const drawer = signal<"none" | "settings" | "thumbs" | "bookmarks">("none");
+  const thumbLimit = signal(60);
+  const bookmarks = signal<BookmarkRecord[]>(s().bookmarks);
+  const bmNote = signal("");
+  const jumpOpen = signal(false);
+  const jumpInput = signal("");
+  const shortcutsOpen = signal(false);
+  const endBannerDismissed = signal(false);
+
+  // Bottom scrubber drag + hover thumbnail preview
+  const scrubTrackW = signal(520);
+  const scrubbing = signal(false);
+  const scrubHoverPage = signal<number | null>(null);
+  const scrubHoverX = signal(0);
+
+  // Hover Loupe Magnifier (Z key) + Pointer state
+  const loupeOn = signal(false);
+  const mouseX = signal(0);
+  const mouseY = signal(0);
+  const stageW = signal(1280);
+  const stageH = signal(800);
+  const dragging = signal(false);
+  const dragMoved = signal(false);
+  const lastDragX = signal(0);
+  const lastDragY = signal(0);
+
+  // Double-click detection on stage
+  let lastClickTs = 0;
+  let lastClickX = 0;
+  let lastClickY = 0;
+
+  // Interactive hover flags
+  const pagePillHovered = signal(false);
+  const chapterTriggerHovered = signal(false);
+  const zoomPillHovered = signal(false);
+  const resetBtnHovered = signal(false);
+
+  // Boundary overscroll state for seamless next/prev chapter switch
+  let lastOverscrollDir: "next" | "prev" | null = null;
+  let lastOverscrollTs = 0;
+  let chapterSwitching = false;
+
+  const hudShown = computed(
+    () => hudVisible() || hudLocked() || hudHovered() || jumpOpen() || drawer() !== "none"
+  );
+
+  // Idle auto-hide timer for HUD (2.5s of stillness fades controls cleanly)
+  let hudIdleTimer: number | undefined;
+  const scheduleHudHide = () => {
+    clearTimeout(hudIdleTimer);
+    if (hudLocked() || hudHovered() || drawer() !== "none" || jumpOpen() || shortcutsOpen() || scrubbing()) {
+      return;
+    }
+    hudIdleTimer = setTimeout(() => {
+      if (!hudLocked() && !hudHovered() && drawer() === "none" && !jumpOpen() && !shortcutsOpen() && !scrubbing()) {
+        hudVisible.set(false);
+      }
+    }, HUD_IDLE_MS);
+  };
+  const wakeHud = () => {
+    if (!hudVisible()) hudVisible.set(true);
+    scheduleHudHide();
+  };
+  effect(() => {
+    // Re-evaluate idle hide whenever lock/hover/drawer changes
+    const busy = hudLocked() || hudHovered() || drawer() !== "none" || jumpOpen() || shortcutsOpen() || scrubbing();
+    if (busy) {
+      clearTimeout(hudIdleTimer);
+    } else if (hudVisible()) {
+      scheduleHudHide();
+    }
+  });
+  cleanup(() => clearTimeout(hudIdleTimer));
+
+  // Reset per-book state whenever the active session switches to another chapter
+  let lastSessionId = s().bookId;
+  effect(() => {
+    const sess = s();
+    if (sess.bookId !== lastSessionId) {
+      lastSessionId = sess.bookId;
+      chapterSwitching = false;
+      lastOverscrollDir = null;
+      webtoonRestoredFor = "";
+      queueMicrotask(() => {
+        currentPage.set(sess.initialPage);
+        rtl.set(sess.rtl);
+        spreadOffset.set(sess.book?.spreadOffset ?? 0);
+        autoSpread.set(sess.book?.autoSpread ?? true);
+        bookmarks.set(sess.bookmarks);
+        loadedRatios.set({});
+        panX.set(0);
+        panY.set(0);
+        endBannerDismissed.set(false);
+        prevPrimaryUrl.set(null);
+        prevSecondaryUrl.set(null);
+        prevSpreadSizes.set(null);
+        webtoonScrollY.set(sess.initialScrollOffset ?? 0);
+        thumbLimit.set(Math.max(60, sess.initialPage + 24));
+        webtoonScrollRef?.scrollTo({ y: sess.initialScrollOffset ?? 0, animated: false });
+      });
+    }
+  });
+
+  // Restore saved Webtoon scrollOffset cleanly on enter
+  let restoreScrollTimer: number | undefined;
+  effect(() => {
+    if (!webtoon()) return;
+    const sess = s();
+    const targetY = sess.initialScrollOffset ?? 0;
+    if (targetY > 10 && webtoonRestoredFor !== sess.bookId) {
+      webtoonRestoredFor = sess.bookId;
+      clearTimeout(restoreScrollTimer);
+      restoreScrollTimer = setTimeout(() => {
+        webtoonScrollY.set(targetY);
+        webtoonScrollRef?.scrollTo({ y: targetY, animated: false });
+      }, 48);
+    }
+  });
+  cleanup(() => clearTimeout(restoreScrollTimer));
+
+  // Ensure thumbnail window covers current page whenever thumbnails drawer opens
+  effect(() => {
+    if (drawer() === "thumbs") {
+      const needed = Math.max(60, currentPage() + 24);
+      if (thumbLimit() < needed) thumbLimit.set(needed);
+    }
+  });
+
+  // Persist global reader settings (debounced)
+  let settingsTimer: number | undefined;
+  let settingsHydrated = false;
+  effect(() => {
+    const patch: Partial<ReaderSettings> = {
+      brightness: brightness() - 100,
+      contrast: contrast(),
+      warmth: warm(),
+      invert: invert(),
+      sharpen: sharpen(),
+      sharpenStrength: sharpenStrength(),
+      sharpenRadius: sharpenRadius(),
+      sharpenThreshold: sharpenThreshold(),
+      autoCrop: autoCrop(),
+      loupeZoom: loupeZoom(),
+      defaultReadMode: webtoon() ? "webtoon" : "paged",
+      defaultDoublePage: doublePage(),
+      autoScrollSpeed: autoScrollSpeed(),
+    };
+    if (!settingsHydrated) {
+      settingsHydrated = true;
+      return;
+    }
+    clearTimeout(settingsTimer);
+    settingsTimer = setTimeout(() => {
+      props.onUpdateReaderSettings(patch);
+    }, 360);
+  });
+  cleanup(() => clearTimeout(settingsTimer));
+
+  // Webtoon auto-scroll loop (~60fps)
+  let autoScrollInterval: number | undefined;
+  effect(() => {
+    clearInterval(autoScrollInterval);
+    if (!autoScrollOn() || !webtoon()) return;
+    autoScrollInterval = setInterval(() => {
+      const speed = autoScrollSpeed();
+      const maxY = webtoonMaxY();
+      const nextY = webtoonScrollY() + 2.6 * speed;
+      if (maxY > 40 && nextY >= maxY - 4) {
+        autoScrollOn.set(false);
+        const nxt = nextChapter();
+        if (nxt) {
+          props.onToast(`本话已滚到底部，继续下滑切换下一话：${nxt.title}`);
+        }
+        return;
+      }
+      webtoonScrollY.set(nextY);
+      webtoonScrollRef?.scrollTo({ y: nextY, animated: false });
+    }, 16);
+  });
+  cleanup(() => clearInterval(autoScrollInterval));
+
+  const totalPages = computed(() => Math.max(1, s().pageCount));
+
+  const siblings = computed(() => s().siblings ?? []);
+  const currentSiblingIdx = computed(() => siblings().findIndex((b) => b.id === s().bookId));
+  const prevChapter = computed(() => {
+    const idx = currentSiblingIdx();
+    return idx > 0 ? siblings()[idx - 1]! : null;
+  });
+  const nextChapter = computed(() => {
+    const idx = currentSiblingIdx();
+    return idx >= 0 && idx + 1 < siblings().length ? siblings()[idx + 1]! : null;
+  });
+
+  const pageAspect = (idx: number): number => {
+    const p = s().pages[idx];
+    if (p && p.width && p.height && p.height > 0) return p.width / p.height;
+    const measured = loadedRatios()[idx];
+    if (measured && measured > 0.1) return measured;
+    return 0.707;
+  };
+
+  const recordMeasuredSize = (idx: number, w: number, h: number) => {
+    if (w > 10 && h > 10) {
+      const r = w / h;
+      const prev = loadedRatios()[idx];
+      if (!prev || Math.abs(prev - r) > 0.01) {
+        loadedRatios.set({ ...loadedRatios(), [idx]: r });
+      }
+    }
+  };
+
+  const isWidePage = (idx: number) => {
+    if (!autoSpread()) return false;
+    return pageAspect(idx) > 1.25;
+  };
+
+  const activeSpreadSizes = computed(() => {
+    const idx = currentPage();
+    const r1 = pageAspect(idx);
+    const r2 = pageAspect(idx + 1);
+    const availH = Math.max(200, stageH() - 16);
+    const availW = Math.max(200, stageW() - 24);
+    const h = Math.min(availH, availW / Math.max(0.2, r1 + r2));
+    return {
+      w1: Math.max(80, Math.round(h * r1)),
+      w2: Math.max(80, Math.round(h * r2)),
+      h: Math.max(120, Math.round(h)),
+    };
+  });
+
+  const showingDouble = computed(() => {
+    if (!doublePage() || webtoon()) return false;
+    const idx = currentPage();
+    if (spreadOffset() === 1 && idx === 0) return false;
+    if (idx + 1 >= totalPages()) return false;
+    return !isWidePage(idx) && !isWidePage(idx + 1);
+  });
+
+  const atLastPage = computed(() => {
+    const cur = currentPage();
+    const step = showingDouble() ? 2 : 1;
+    return cur + step >= totalPages();
+  });
+
+  const isBookmarked = computed(() => bookmarks().some((b) => b.page === currentPage()));
+
+  const enhanceOpts = computed<PageEnhancementOpts>(() => ({
+    autoCrop: autoCrop(),
+    sharpen: sharpen(),
+    sharpenStrength: sharpenStrength(),
+    sharpenRadius: sharpenRadius(),
+    sharpenThreshold: sharpenThreshold(),
+  }));
+
+  const pageUrl = (idx: number) =>
+    pageUrlFor(s().baseUrl, s().bookId, idx, s().token, enhanceOpts(), s().remoteSessionId);
+
+  const thumbUrl = (idx: number) =>
+    thumbUrlFor(s().baseUrl, s().bookId, idx, s().token, s().remoteSessionId);
+
+  const primaryUrl = computed(() => pageUrl(currentPage()));
+  const secondaryUrl = computed(() => (showingDouble() ? pageUrl(currentPage() + 1) : null));
+
+  // Windowed Webtoon Layout (mounts only ~10 visible <Image> nodes even for 300-page books!)
+  const webtoonTargetW = computed(() => Math.min(stageW() - 32, Math.round(960 * zoom())));
+  const webtoonLayout = computed(() => {
+    const total = totalPages();
+    const w = webtoonTargetW();
+    const pages = s().pages;
+    const ratios = loadedRatios();
+    const gap = 4;
+    const heights: number[] = new Array(total);
+    const offsets: number[] = new Array(total);
+    let y = 0;
+    for (let i = 0; i < total; i++) {
+      const m = pages[i];
+      const r =
+        m && m.width && m.height && m.height > 0
+          ? m.width / m.height
+          : ratios[i] && ratios[i]! > 0.1
+          ? ratios[i]!
+          : 0.72;
+      const h = Math.max(120, Math.round(w / r));
+      offsets[i] = y;
+      heights[i] = h;
+      y += h + gap;
+    }
+    return { heights, offsets, totalHeight: Math.max(0, y - gap) };
+  });
+
+  const webtoonWindow = computed(() => {
+    const { heights, offsets, totalHeight } = webtoonLayout();
+    const total = heights.length;
+    if (total === 0) {
+      return { indices: [] as number[], topSpacer: 0, bottomSpacer: 0 };
+    }
+    const scrollY = Math.max(0, webtoonScrollY() - 64);
+    const viewH = Math.max(400, stageH());
+    const minY = Math.max(0, scrollY - viewH);
+    const maxY = scrollY + viewH * 2;
+
+    // Binary search for first page whose bottom >= minY
+    let lo = 0;
+    let hi = total - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (offsets[mid]! + heights[mid]! < minY) lo = mid + 1;
+      else hi = mid;
+    }
+    const start = Math.max(0, lo - WEBTOON_OVERSCAN);
+    let end = lo;
+    while (end < total - 1 && offsets[end]! <= maxY) {
+      end++;
+    }
+    end = Math.min(total - 1, end + WEBTOON_OVERSCAN);
+
+    const indices: number[] = [];
+    for (let i = start; i <= end; i++) indices.push(i);
+    const topSpacer = start > 0 ? offsets[start]! : 0;
+    const endBottom = offsets[end]! + heights[end]!;
+    const bottomSpacer = Math.max(0, totalHeight - endBottom);
+    return { indices, topSpacer, bottomSpacer };
+  });
+
+  const snapshotBeforeTurn = () => {
+    const cur = primaryUrl();
+    if (cur) prevPrimaryUrl.set(cur);
+    prevSecondaryUrl.set(secondaryUrl());
+    prevSpreadSizes.set(showingDouble() ? activeSpreadSizes() : null);
+  };
+
+  // Debounced progress save + Rust cancellable bounded prewarm + Image.prefetch
+  let saveTimer: number | undefined;
+  effect(() => {
+    const page = currentPage();
+    const sess = s();
+    const opts = enhanceOpts();
+    clearTimeout(saveTimer);
+    if (sess.book) {
+      saveTimer = setTimeout(() => {
+        void callNative("update_progress", {
+          bookId: sess.bookId,
+          page,
+          total: sess.pageCount,
+          scrollOffset: webtoon() ? webtoonScrollY() : 0,
+        }).catch(() => {});
+      }, 260);
+    }
+
+    const prefetchIndices = [page + 1, page + 2, page + 3, page + 4, page - 1].filter(
+      (i) => i >= 0 && i < sess.pageCount
+    );
+    for (const i of prefetchIndices) {
+      Image.prefetch?.(pageUrlFor(sess.baseUrl, sess.bookId, i, sess.token, opts, sess.remoteSessionId));
+    }
+    if ((sess.book || sess.remoteSessionId) && prefetchIndices.length > 0) {
+      void callNative("prewarm_pages", {
+        bookId: sess.book ? sess.bookId : "",
+        remoteSessionId: sess.remoteSessionId,
+        pages: prefetchIndices,
+        autoCrop: opts.autoCrop,
+        sharpen: opts.sharpen,
+        sharpenStrength: opts.sharpenStrength,
+        sharpenRadius: opts.sharpenRadius,
+        sharpenThreshold: opts.sharpenThreshold,
+      }).catch(() => {});
+    }
+  });
+  cleanup(() => clearTimeout(saveTimer));
+
+  const persistBookLayout = (patch: {
+    readDirection?: string;
+    spreadOffset?: number;
+    autoSpread?: boolean;
+  }) => {
+    const sess = s();
+    if (!sess.book) return;
+    void callNative("update_book_layout", {
+      bookId: sess.bookId,
+      ...patch,
+    }).catch(() => {});
+  };
+
+  const triggerBoundaryChapterSwitch = (dir: "next" | "prev") => {
+    if (chapterSwitching) return;
+    const target = dir === "next" ? nextChapter() : prevChapter();
+    if (!target) return;
+    const now = Date.now();
+    if (lastOverscrollDir === dir && now - lastOverscrollTs < 1500) {
+      chapterSwitching = true;
+      lastOverscrollDir = null;
+      props.onToast(dir === "next" ? `切换下一话：${target.title}` : `切回上一话：${target.title}`);
+      props.onOpenSibling(target, dir === "prev");
+    } else {
+      lastOverscrollDir = dir;
+      lastOverscrollTs = now;
+      props.onToast(
+        dir === "next"
+          ? `已到最后一页，继续滚动切换下一话：${target.title}`
+          : `已在第一页，继续滚动切回上一话：${target.title}`
+      );
+    }
+  };
+
+  const goTo = (target: number) => {
+    const clamped = Math.max(0, Math.min(totalPages() - 1, target));
+    if (clamped !== currentPage()) {
+      snapshotBeforeTurn();
+      currentPage.set(clamped);
+      panX.set(0);
+      panY.set(0);
+      lastOverscrollDir = null;
+      if (webtoon()) {
+        const y = webtoonLayout().offsets[clamped] ?? 0;
+        webtoonScrollY.set(y);
+        webtoonScrollRef?.scrollTo({ y, animated: false });
+      }
+    }
+  };
+
+  const pageFromScrubX = (localX: number): number => {
+    const raw = Math.max(0, Math.min(1, localX / Math.max(scrubTrackW(), 1)));
+    const logical = rtl() && !webtoon() ? 1 - raw : raw;
+    return Math.max(0, Math.min(totalPages() - 1, Math.round(logical * Math.max(1, totalPages() - 1))));
+  };
+
+  const scrubToX = (localX: number) => {
+    const target = pageFromScrubX(localX);
+    scrubHoverPage.set(target);
+    scrubHoverX.set(localX);
+    goTo(target);
+  };
+
+  // Cursor-centered zoom helper so zooming keeps the inspected detail pinned under the pointer
+  const applyZoomAt = (nextZoom: number, pivotX: number, pivotY: number) => {
+    const clamped = Math.max(0.4, Math.min(4.0, +nextZoom.toFixed(2)));
+    const oldZoom = zoom();
+    if (Math.abs(clamped - oldZoom) < 0.005) return;
+    if (clamped <= 1.01) {
+      zoom.set(clamped);
+      panX.set(0);
+      panY.set(0);
+      return;
+    }
+    const dx = pivotX - stageW() / 2;
+    const dy = pivotY - stageH() / 2;
+    const ratio = clamped / Math.max(oldZoom, 0.1);
+    zoom.set(clamped);
+    panX.set(Math.round(dx - (dx - panX()) * ratio));
+    panY.set(Math.round(dy - (dy - panY()) * ratio));
+  };
+
+  const nextPage = (allowChapterSwitch = false) => {
+    if (atLastPage()) {
+      if (allowChapterSwitch) triggerBoundaryChapterSwitch("next");
+      return;
+    }
+    const step = showingDouble() ? 2 : 1;
+    goTo(currentPage() + step);
+  };
+
+  const prevPage = (allowChapterSwitch = false) => {
+    if (currentPage() <= 0) {
+      if (allowChapterSwitch) triggerBoundaryChapterSwitch("prev");
+      return;
+    }
+    const cur = currentPage();
+    if (!doublePage() || webtoon()) {
+      goTo(cur - 1);
+      return;
+    }
+    if (spreadOffset() === 1 && cur === 1) {
+      goTo(0);
+      return;
+    }
+    if (cur >= 2 && !isWidePage(cur - 1) && !isWidePage(cur - 2)) {
+      goTo(cur - 2);
+    } else {
+      goTo(cur - 1);
+    }
+  };
+
+  const resetView = () => {
+    zoom.set(1.0);
+    panX.set(0);
+    panY.set(0);
+    brightness.set(100);
+    contrast.set(100);
+    warm.set(0);
+    invert.set(false);
+    sharpen.set(false);
+    sharpenStrength.set(1.0);
+    sharpenRadius.set(1);
+    sharpenThreshold.set(6);
+    autoCrop.set(false);
+    rotation.set(0);
+    fitMode.set(0);
+  };
+
+  const toggleBookmark = async () => {
+    const sess = s();
+    if (!sess.book) {
+      props.onToast("远端临时书目暂不支持本地书签");
+      return;
+    }
+    const cur = currentPage();
+    const hit = bookmarks().find((b) => b.page === cur);
+    if (hit) {
+      const next = await callNative<BookmarkRecord[]>("delete_bookmark", {
+        id: hit.id,
+        bookId: sess.bookId,
+      });
+      bookmarks.set(next);
+      props.onToast(`已取消第 ${cur + 1} 页书签`);
+    } else {
+      const next = await callNative<BookmarkRecord[]>("put_bookmark", {
+        bookId: sess.bookId,
+        page: cur,
+        label: `第 ${cur + 1} 页`,
+      });
+      bookmarks.set(next);
+      props.onToast(`已添加第 ${cur + 1} 页书签`);
+    }
+  };
+
+  const setCurrentAsCover = async () => {
+    const sess = s();
+    if (!sess.book) {
+      props.onToast("远端临时书目暂不支持修改封面");
+      return;
+    }
+    try {
+      await callNative("set_cover_from_page", {
+        bookId: sess.bookId,
+        page: currentPage(),
+      });
+      props.onToast(`已将第 ${currentPage() + 1} 页设为本书封面`);
+    } catch (err) {
+      props.onToast(`设置封面失败：${String(err)}`);
+    }
+  };
+
+  const addNoteBookmark = async () => {
+    const sess = s();
+    if (!sess.book) return;
+    const note = bmNote().trim() || `第 ${currentPage() + 1} 页`;
+    const next = await callNative<BookmarkRecord[]>("put_bookmark", {
+      bookId: sess.bookId,
+      page: currentPage(),
+      label: note,
+    });
+    bookmarks.set(next);
+    bmNote.set("");
+  };
+
+  const cycleAutoScrollSpeed = () => {
+    const idx = AUTO_SCROLL_SPEEDS.findIndex((v) => Math.abs(v - autoScrollSpeed()) < 0.05);
+    const next = AUTO_SCROLL_SPEEDS[(idx + 1) % AUTO_SCROLL_SPEEDS.length]!;
+    autoScrollSpeed.set(next);
+    props.onToast(`自动滚屏速度：${next.toFixed(1)}x`);
+  };
+
+  // Global keyboard shortcuts
+  const unbinds = [
+    keymap.bind("right", () => (rtl() ? prevPage(true) : nextPage(true)), { when: "notEditing", overFocused: "pointer" }),
+    keymap.bind("left", () => (rtl() ? nextPage(true) : prevPage(true)), { when: "notEditing", overFocused: "pointer" }),
+    keymap.bind(
+      "space",
+      () => {
+        if (webtoon()) autoScrollOn.set(!autoScrollOn());
+        else nextPage(true);
+      },
+      { when: "notEditing", overFocused: "pointer" }
+    ),
+    keymap.bind("home", () => goTo(0), { when: "notEditing" }),
+    keymap.bind("end", () => goTo(totalPages() - 1), { when: "notEditing" }),
+    keymap.bind("escape", () => {
+      if (shortcutsOpen()) shortcutsOpen.set(false);
+      else if (jumpOpen()) jumpOpen.set(false);
+      else if (drawer() !== "none") drawer.set("none");
+      else if (loupeOn()) loupeOn.set(false);
+      else if (autoScrollOn()) autoScrollOn.set(false);
+      else props.onBack();
+    }),
+    keymap.bind("z", () => loupeOn.set(!loupeOn()), { when: "notEditing" }),
+    keymap.bind("d", () => doublePage.set(!doublePage()), { when: "notEditing" }),
+    keymap.bind(
+      "w",
+      () => {
+        const next = !webtoon();
+        webtoon.set(next);
+        if (!next) autoScrollOn.set(false);
+      },
+      { when: "notEditing" }
+    ),
+    keymap.bind("r", () => rotation.set((rotation() + 90) % 360), { when: "notEditing" }),
+    keymap.bind(
+      "i",
+      () => {
+        const next = !invert();
+        invert.set(next);
+        props.onToast(next ? "已开启夜间反色" : "已关闭夜间反色");
+      },
+      { when: "notEditing" }
+    ),
+    keymap.bind("0", () => resetView(), { when: "notEditing" }),
+    keymap.bind("=", () => applyZoomAt(zoom() + 0.2, stageW() / 2, stageH() / 2), { when: "notEditing" }),
+    keymap.bind("-", () => applyZoomAt(zoom() - 0.2, stageW() / 2, stageH() / 2), { when: "notEditing" }),
+    keymap.bind("s", () => drawer.set(drawer() === "settings" ? "none" : "settings"), { when: "notEditing" }),
+    keymap.bind("m", () => drawer.set(drawer() === "thumbs" ? "none" : "thumbs"), { when: "notEditing" }),
+    keymap.bind("t", () => drawer.set(drawer() === "thumbs" ? "none" : "thumbs"), { when: "notEditing" }),
+    keymap.bind("b", () => void toggleBookmark(), { when: "notEditing" }),
+    keymap.bind(
+      "j",
+      () => {
+        jumpInput.set(`${currentPage() + 1}`);
+        jumpOpen.set(!jumpOpen());
+        if (jumpOpen()) wakeHud();
+      },
+      { when: "notEditing" }
+    ),
+    keymap.bind("shift+/", () => shortcutsOpen.set(!shortcutsOpen()), { when: "notEditing" }),
+  ];
+  cleanup(() => unbinds.forEach((u) => u()));
+
+  const cssFilter = computed(() => {
+    const parts: string[] = [];
+    if (invert()) parts.push("invert(1)");
+    if (brightness() !== 100) parts.push(`brightness(${brightness() / 100})`);
+    if (contrast() !== 100) parts.push(`contrast(${contrast() / 100})`);
+    if (warm() > 0) parts.push(`sepia(${(warm() / 100) * 0.45})`);
+    return parts.length ? parts.join(" ") : undefined;
+  });
+
+  const fitLabel = computed(() =>
+    fitMode() === 1 ? "适应宽度" : fitMode() === 2 ? "原始尺寸" : "适应高度"
+  );
+
+  const scrubPct = computed(() => {
+    const tot = totalPages();
+    if (tot <= 1) return 100;
+    return Math.max(0, Math.min(100, (currentPage() / (tot - 1)) * 100));
+  });
+
+  const visibleThumbIndices = computed(() =>
+    Array.from({ length: Math.min(totalPages(), thumbLimit()) }, (_, i) => i)
+  );
+
+  const formatLabel = computed(() => {
+    const base = s().book?.format
+      ? s().book!.format.toUpperCase()
+      : s().remoteSessionId
+      ? "远端流式"
+      : "漫画";
+    const sibs = siblings();
+    if (sibs.length > 1 && currentSiblingIdx() >= 0) {
+      return `${base} · 第 ${currentSiblingIdx() + 1} / ${sibs.length} 话`;
+    }
+    return base;
+  });
+
+  const darkMenuPopupStyle = (): ViewStyle => ({
+    borderRadius: 12,
+    backgroundColor: t().hudBg,
+    backdropFilter: "blur(20px)",
+    borderWidth: 1,
+    borderColor: t().hudBorder,
+    boxShadow: "0 14px 36px rgba(0,0,0,0.48)",
+    paddingTop: 6,
+    paddingBottom: 6,
+    paddingLeft: 6,
+    paddingRight: 6,
+    minWidth: 224,
+    maxHeight: 360,
+  });
+
+  const stageCursor = computed(() => {
+    if (loupeOn() && !webtoon()) return "zoom-in" as const;
+    if (zoom() > 1.01) return dragging() ? ("grabbing" as const) : ("grab" as const);
+    return "default" as const;
+  });
+
+  // Start initial auto-hide timer on open
+  scheduleHudHide();
+
+  return (
+    <View
+      style={{
+        flex: 1,
+        backgroundColor: t().stage,
+        position: "relative",
+        overflow: "hidden",
+        cursor: stageCursor(),
+      }}
+      onLayout={(e) => {
+        if (e.bounds.size.width > 100) stageW.set(e.bounds.size.width);
+        if (e.bounds.size.height > 100) stageH.set(e.bounds.size.height);
+      }}
+      onMouseMove={(e) => {
+        mouseX.set(e.position.x);
+        mouseY.set(e.position.y);
+        // Wake HUD cleanly when moving near top/bottom edges or moving while visible
+        if (e.position.y < 64 || e.position.y > stageH() - 104) {
+          wakeHud();
+        } else if (hudVisible()) {
+          scheduleHudHide();
+        }
+        if (dragging() && zoom() > 1.01) {
+          const dx = e.position.x - lastDragX();
+          const dy = e.position.y - lastDragY();
+          if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+            dragMoved.set(true);
+            lastDragX.set(e.position.x);
+            lastDragY.set(e.position.y);
+            panX.set(panX() + dx);
+            panY.set(panY() + dy);
+          }
+        }
+      }}
+      onPressDown={(e) => {
+        if (zoom() > 1.01) {
+          dragging.set(true);
+          dragMoved.set(false);
+          lastDragX.set(e.position.x);
+          lastDragY.set(e.position.y);
+        }
+      }}
+      onPressUp={() => {
+        dragging.set(false);
+        scrubbing.set(false);
+      }}
+      onWheel={(e) => {
+        const dy = e.delta.y;
+        if (webtoon()) {
+          if (e.modifiers.control) {
+            applyZoomAt(zoom() + (dy < 0 ? 0.15 : -0.15), mouseX(), mouseY());
+            return;
+          }
+          if (dy > 0 && webtoonMaxY() > 0 && webtoonScrollY() >= webtoonMaxY() - 28) {
+            triggerBoundaryChapterSwitch("next");
+          } else if (dy < 0 && webtoonScrollY() <= 14) {
+            triggerBoundaryChapterSwitch("prev");
+          }
+          return;
+        }
+        if (e.modifiers.control || zoom() > 1.05) {
+          const delta = dy < 0 ? 0.15 : -0.15;
+          applyZoomAt(zoom() + delta, mouseX(), mouseY());
+        } else if (dy > 0) {
+          nextPage(true);
+        } else if (dy < 0) {
+          prevPage(true);
+        }
+      }}
+    >
+      {/* ==================== WEBTOON MODE (WINDOWED VIRTUALIZATION) ==================== */}
+      <If when={webtoon()}>
+        <Scroll
+          ref={(r) => {
+            webtoonScrollRef = r;
+          }}
+          scrollEventThrottle={40}
+          onScroll={(e) => {
+            const y = e.offset.y;
+            const maxY = Math.max(0, e.contentSize.height - e.size.height);
+            webtoonScrollY.set(y);
+            webtoonMaxY.set(maxY);
+            // Accurate page index lookup against cumulative layout offsets
+            const { offsets } = webtoonLayout();
+            const probeY = Math.max(0, y - 64 + stageH() * 0.35);
+            let lo = 0;
+            let hi = Math.max(0, offsets.length - 1);
+            while (lo < hi) {
+              const mid = (lo + hi + 1) >> 1;
+              if (offsets[mid]! <= probeY) lo = mid;
+              else hi = mid - 1;
+            }
+            if (lo !== currentPage()) currentPage.set(lo);
+          }}
+          style={{ flex: 1 }}
+        >
+          <View
+            style={{
+              alignItems: "center",
+              paddingTop: 64,
+              paddingBottom: 120,
+              gap: 4,
+              filter: cssFilter(),
+            }}
+            onPress={() => {
+              if (!hudLocked()) {
+                const next = !hudVisible();
+                hudVisible.set(next);
+                if (next) scheduleHudHide();
+              }
+            }}
+          >
+            {/* Top Virtual Spacer */}
+            <If when={webtoonWindow().topSpacer > 0}>
+              <View style={{ width: webtoonTargetW(), height: webtoonWindow().topSpacer }} />
+            </If>
+
+            {/* Visible Window Pages Only */}
+            <Each of={webtoonWindow().indices} key={(i) => i}>
+              {(idx) => {
+                const h = () => webtoonLayout().heights[idx()] ?? Math.round(webtoonTargetW() / 0.72);
+                return (
+                  <Image
+                    src={pageUrl(idx())}
+                    fadeDuration={0}
+                    onLoad={(e) => recordMeasuredSize(idx(), e.size.width, e.size.height)}
+                    style={{
+                      width: webtoonTargetW(),
+                      height: h(),
+                      objectFit: "contain",
+                    }}
+                  />
+                );
+              }}
+            </Each>
+
+            {/* Bottom Virtual Spacer */}
+            <If when={webtoonWindow().bottomSpacer > 0}>
+              <View style={{ width: webtoonTargetW(), height: webtoonWindow().bottomSpacer }} />
+            </If>
+
+            {/* End-of-chapter inline button in webtoon mode */}
+            <If when={nextChapter()}>
+              {(nxt) => (
+                <View
+                  focusable
+                  focusVisibleStyle={focusRingStyle(t(), true)}
+                  onPress={() => props.onOpenSibling(nxt(), false)}
+                  style={{
+                    ...MOTION_INTERACTIVE,
+                    marginTop: 28,
+                    paddingLeft: 20,
+                    paddingRight: 16,
+                    height: 44,
+                    borderRadius: 10,
+                    backgroundColor: t().accent,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 8,
+                    boxShadow: "0 8px 24px rgba(0,0,0,0.36)",
+                  }}
+                >
+                  <Text style={{ fontSize: 14, fontWeight: "500", color: t().accentInk, fontFamily: FONT_SANS }}>
+                    {`下一话：${nxt().title}`}
+                  </Text>
+                  <MaaiIcon name="chevron-right" size={16} color={t().accentInk} />
+                </View>
+              )}
+            </If>
+          </View>
+        </Scroll>
+      </If>
+
+      {/* ==================== PAGED MODE (ZERO-FLICKER DOUBLE BUFFERED) ==================== */}
+      <If when={!webtoon()}>
+        <View
+          style={{
+            flex: 1,
+            alignItems: "center",
+            justifyContent: "center",
+            overflow: "hidden",
+            position: "relative",
+          }}
+          onPress={(e) => {
+            if (dragMoved()) {
+              dragMoved.set(false);
+              return;
+            }
+            const x = e.position.x;
+            const y = e.position.y;
+            const w = Math.max(stageW(), 1);
+            const now = Date.now();
+            const isDoubleClick =
+              now - lastClickTs < 280 &&
+              Math.abs(x - lastClickX) < 16 &&
+              Math.abs(y - lastClickY) < 16;
+            lastClickTs = now;
+            lastClickX = x;
+            lastClickY = y;
+
+            if (isDoubleClick) {
+              lastClickTs = 0;
+              if (zoom() > 1.15) applyZoomAt(1.0, x, y);
+              else applyZoomAt(2.0, x, y);
+              return;
+            }
+
+            if (x < w * 0.22) {
+              rtl() ? nextPage(true) : prevPage(true);
+            } else if (x > w * 0.78) {
+              rtl() ? prevPage(true) : nextPage(true);
+            } else if (!hudLocked()) {
+              const next = !hudVisible();
+              hudVisible.set(next);
+              if (next) scheduleHudHide();
+            }
+          }}
+        >
+          {/* Previous frame backdrop shown ONLY while the next frame is decoding */}
+          <If when={prevPrimaryUrl() && activeLoadedUrl() !== primaryUrl()}>
+            <View
+              style={{
+                pointerEvents: "none",
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                flexDirection: rtl() ? "row-reverse" : "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 0,
+                filter: cssFilter(),
+                transform: `translate(${panX()}px, ${panY()}px) scale(${zoom()}) rotate(${rotation()}deg)`,
+              }}
+            >
+              <Image
+                src={prevPrimaryUrl()!}
+                fadeDuration={0}
+                style={{
+                  width: prevSpreadSizes()
+                    ? prevSpreadSizes()!.w1
+                    : fitMode() === 1
+                    ? stageW()
+                    : stageW() - 16,
+                  height: prevSpreadSizes()
+                    ? prevSpreadSizes()!.h
+                    : fitMode() === 1
+                    ? Math.round(stageW() * 1.42)
+                    : stageH() - 16,
+                  objectFit: fitMode() === 2 ? "none" : "contain",
+                }}
+              />
+              <If when={prevSpreadSizes() && prevSecondaryUrl()}>
+                {(sec) => (
+                  <Image
+                    src={sec()}
+                    fadeDuration={0}
+                    style={{
+                      width: prevSpreadSizes()!.w2,
+                      height: prevSpreadSizes()!.h,
+                      objectFit: "contain",
+                    }}
+                  />
+                )}
+              </If>
+            </View>
+          </If>
+
+          {/* Active current page(s) — flush spine in double-page mode */}
+          <View
+            style={{
+              flexDirection: rtl() ? "row-reverse" : "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 0,
+              filter: cssFilter(),
+              transform: `translate(${panX()}px, ${panY()}px) scale(${zoom()}) rotate(${rotation()}deg)`,
+            }}
+          >
+            <Image
+              src={primaryUrl()}
+              fadeDuration={0}
+              onLoad={(e) => {
+                activeLoadedUrl.set(primaryUrl());
+                recordMeasuredSize(currentPage(), e.size.width, e.size.height);
+              }}
+              style={{
+                width: showingDouble()
+                  ? activeSpreadSizes().w1
+                  : fitMode() === 1
+                  ? stageW()
+                  : stageW() - 16,
+                height: showingDouble()
+                  ? activeSpreadSizes().h
+                  : fitMode() === 1
+                  ? Math.round(stageW() * 1.42)
+                  : stageH() - 16,
+                objectFit: fitMode() === 2 ? "none" : "contain",
+              }}
+            />
+            <If when={secondaryUrl()}>
+              {(sec) => (
+                <Image
+                  src={sec()}
+                  fadeDuration={0}
+                  onLoad={(e) => recordMeasuredSize(currentPage() + 1, e.size.width, e.size.height)}
+                  style={{
+                    width: activeSpreadSizes().w2,
+                    height: activeSpreadSizes().h,
+                    objectFit: "contain",
+                  }}
+                />
+              )}
+            </If>
+          </View>
+        </View>
+      </If>
+
+      {/* ==================== CHAPTER-END FLOATING NEXT CHAPTER BANNER ==================== */}
+      <If when={!webtoon() && atLastPage() && nextChapter() && !endBannerDismissed()}>
+        <View
+          style={{
+            pointerEvents: "box-none",
+            position: "absolute",
+            bottom: hudShown() ? 108 : 28,
+            left: 24,
+            right: 24,
+            alignItems: "center",
+          }}
+        >
+          <View
+            style={{
+              borderRadius: 12,
+              backgroundColor: t().hudBg,
+              backdropFilter: "blur(20px)",
+              borderWidth: 1,
+              borderColor: t().hudBorder,
+              boxShadow: "0 12px 32px rgba(0,0,0,0.44)",
+              paddingLeft: 16,
+              paddingRight: 8,
+              paddingTop: 8,
+              paddingBottom: 8,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 12,
+            }}
+          >
+            <Text style={{ fontSize: 13, color: t().hudSecondary, fontFamily: FONT_SANS }}>
+              已读到本话末尾
+            </Text>
+            <View
+              focusable
+              focusVisibleStyle={focusRingStyle(t(), true)}
+              onPress={() => {
+                const nxt = nextChapter();
+                if (nxt) props.onOpenSibling(nxt, false);
+              }}
+              style={{
+                ...MOTION_INTERACTIVE,
+                height: 32,
+                paddingLeft: 12,
+                paddingRight: 10,
+                borderRadius: 8,
+                backgroundColor: t().accent,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "500", color: t().accentInk, fontFamily: FONT_SANS }}>
+                {`下一话：${nextChapter()?.title ?? ""}`}
+              </Text>
+              <MaaiIcon name="chevron-right" size={14} color={t().accentInk} />
+            </View>
+            <HudIconBtn theme={t} icon="x" tooltip="隐藏提示" onPress={() => endBannerDismissed.set(true)} />
+          </View>
+        </View>
+      </If>
+
+      {/* ==================== PRECISION LOUPE MAGNIFIER (EXACT DOUBLE-PAGE / ROTATION / PAN-ZOOM MIRROR) ==================== */}
+      <If when={loupeOn() && !webtoon()}>
+        <View
+          style={{
+            pointerEvents: "none",
+            position: "absolute",
+            left: Math.max(12, Math.min(stageW() - 232, mouseX() - 110)),
+            top: Math.max(12, Math.min(stageH() - 232, mouseY() - 110)),
+            width: 220,
+            height: 220,
+            borderRadius: 110,
+            borderWidth: 1,
+            borderColor: "rgba(255,255,255,0.28)",
+            backgroundColor: t().stage,
+            overflow: "hidden",
+            boxShadow: "0 16px 40px rgba(0,0,0,0.56)",
+          }}
+        >
+          {/* Exact 1:1 mirror of the stage's rendered coordinate space scaled around (mouseX, mouseY) */}
+          <View
+            style={{
+              position: "absolute",
+              left: Math.round(110 - stageW() / 2 - (mouseX() - stageW() / 2) * loupeZoom()),
+              top: Math.round(110 - stageH() / 2 - (mouseY() - stageH() / 2) * loupeZoom()),
+              width: stageW(),
+              height: stageH(),
+              alignItems: "center",
+              justifyContent: "center",
+              transform: `scale(${loupeZoom()})`,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: rtl() ? "row-reverse" : "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 0,
+                filter: cssFilter(),
+                transform: `translate(${panX()}px, ${panY()}px) scale(${zoom()}) rotate(${rotation()}deg)`,
+              }}
+            >
+              <Image
+                src={primaryUrl()}
+                fadeDuration={0}
+                style={{
+                  width: showingDouble()
+                    ? activeSpreadSizes().w1
+                    : fitMode() === 1
+                    ? stageW()
+                    : stageW() - 16,
+                  height: showingDouble()
+                    ? activeSpreadSizes().h
+                    : fitMode() === 1
+                    ? Math.round(stageW() * 1.42)
+                    : stageH() - 16,
+                  objectFit: fitMode() === 2 ? "none" : "contain",
+                }}
+              />
+              <If when={secondaryUrl()}>
+                {(sec) => (
+                  <Image
+                    src={sec()}
+                    fadeDuration={0}
+                    style={{
+                      width: activeSpreadSizes().w2,
+                      height: activeSpreadSizes().h,
+                      objectFit: "contain",
+                    }}
+                  />
+                )}
+              </If>
+            </View>
+          </View>
+          {/* Quiet optical zoom readout */}
+          <View
+            style={{
+              position: "absolute",
+              bottom: 10,
+              left: 0,
+              right: 0,
+              alignItems: "center",
+            }}
+          >
+            <View
+              style={{
+                paddingLeft: 8,
+                paddingRight: 8,
+                paddingTop: 2,
+                paddingBottom: 2,
+                borderRadius: 4,
+                backgroundColor: "rgba(17,18,20,0.82)",
+                borderWidth: 1,
+                borderColor: "rgba(255,255,255,0.12)",
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 11,
+                  fontWeight: "500",
+                  color: "#f3f4f6",
+                  fontFamily: FONT_SANS,
+                  fontVariant: TABULAR_NUMS,
+                }}
+              >
+                {`${loupeZoom().toFixed(1)}x`}
+              </Text>
+            </View>
+          </View>
+        </View>
+      </If>
+
+      {/* Invisible drag strip at top edge when HUD is hidden so window stays draggable */}
+      <If when={!hudShown()}>
+        <TitleBar
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            height: 32,
+          }}
+        />
+      </If>
+
+      {/* ==================== INTEGRATED DARKROOM TOP TITLEBAR (SMOOTH FADE/SLIDE) ==================== */}
+      <View
+        onMouseEnter={() => hudHovered.set(true)}
+        onMouseLeave={() => hudHovered.set(false)}
+        style={{
+          ...MOTION_HUD,
+          pointerEvents: hudShown() ? "auto" : "none",
+          position: "absolute",
+          top: 0,
+          left: 0,
+          right: 0,
+          opacity: hudShown() ? 1 : 0,
+          transform: hudShown() ? "translateY(0px)" : "translateY(-10px)",
+          alignItems: "center",
+        }}
+      >
+        <TitleBar
+          style={{
+            width: "100%",
+            height: 48,
+            backgroundColor: t().hudBg,
+            backdropFilter: "blur(20px)",
+            borderBottomWidth: 1,
+            borderColor: t().hudBorder,
+            alignItems: "center",
+          }}
+        >
+          <View
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              paddingLeft: 12,
+              paddingRight: 12,
+              gap: 4,
+            }}
+          >
+            <HudIconBtn theme={t} icon="arrow-left" tooltip="返回书架 (Esc)" onPress={props.onBack} />
+
+            {/* Chapter switcher when part of a multi-volume series */}
+            <If when={siblings().length > 1}>
+              <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <HudIconBtn
+                  theme={t}
+                  icon="chevron-left"
+                  tooltip="上一话"
+                  onPress={() => {
+                    const prev = prevChapter();
+                    if (prev) props.onOpenSibling(prev, false);
+                    else props.onToast("已经是第一话");
+                  }}
+                />
+                <Menu
+                  placement="bottom"
+                  align="start"
+                  offset={8}
+                  popupStyle={darkMenuPopupStyle()}
+                  trigger={
+                    <View
+                      focusable
+                      focusVisibleStyle={focusRingStyle(t(), true)}
+                      onMouseEnter={() => chapterTriggerHovered.set(true)}
+                      onMouseLeave={() => chapterTriggerHovered.set(false)}
+                      style={{
+                        ...MOTION_INTERACTIVE,
+                        flex: 1,
+                        maxWidth: 460,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 8,
+                        paddingLeft: 8,
+                        paddingRight: 8,
+                        paddingTop: 4,
+                        paddingBottom: 4,
+                        borderRadius: 8,
+                        backgroundColor: chapterTriggerHovered() ? t().hudSurface : "transparent",
+                      }}
+                    >
+                      <View style={{ flex: 1, gap: 1 }}>
+                        <Text
+                          style={{
+                            fontSize: 13,
+                            fontWeight: "500",
+                            color: t().hudText,
+                            fontFamily: FONT_SANS,
+                            numberOfLines: 1,
+                            textOverflow: "ellipsis",
+                          }}
+                        >
+                          {s().title}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            color: t().hudMuted,
+                            fontFamily: FONT_SANS,
+                            fontVariant: TABULAR_NUMS,
+                            numberOfLines: 1,
+                          }}
+                        >
+                          {formatLabel()}
+                        </Text>
+                      </View>
+                      <MaaiIcon name="chevron-down" size={14} color={t().hudMuted} />
+                    </View>
+                  }
+                >
+                  <Each of={siblings()} key={(b) => b.id}>
+                    {(chap) => (
+                      <MenuItem
+                        onSelect={() => {
+                          if (chap().id !== s().bookId) props.onOpenSibling(chap(), false);
+                        }}
+                        style={{
+                          height: 32,
+                          paddingLeft: 10,
+                          paddingRight: 10,
+                          borderRadius: 6,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          backgroundColor: chap().id === s().bookId ? t().hudActiveBg : "transparent",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            flex: 1,
+                            fontSize: 13,
+                            fontWeight: chap().id === s().bookId ? "500" : "400",
+                            color: chap().id === s().bookId ? t().hudActiveText : t().hudText,
+                            fontFamily: FONT_SANS,
+                            numberOfLines: 1,
+                            textOverflow: "ellipsis",
+                          }}
+                        >
+                          {chap().title}
+                        </Text>
+                        <If when={chap().id === s().bookId}>
+                          <MaaiIcon name="check" size={14} color={t().hudActiveText} />
+                        </If>
+                      </MenuItem>
+                    )}
+                  </Each>
+                </Menu>
+                <HudIconBtn
+                  theme={t}
+                  icon="chevron-right"
+                  tooltip="下一话"
+                  onPress={() => {
+                    const nxt = nextChapter();
+                    if (nxt) props.onOpenSibling(nxt, false);
+                    else props.onToast("已经是最后一话");
+                  }}
+                />
+              </View>
+            </If>
+
+            <If when={siblings().length <= 1}>
+              <View style={{ flex: 1, paddingLeft: 8, paddingRight: 8, gap: 1 }}>
+                <Text
+                  style={{
+                    fontSize: 13,
+                    fontWeight: "500",
+                    color: t().hudText,
+                    fontFamily: FONT_SANS,
+                    numberOfLines: 1,
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {s().title}
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 11,
+                    color: t().hudMuted,
+                    fontFamily: FONT_SANS,
+                    fontVariant: TABULAR_NUMS,
+                    numberOfLines: 1,
+                  }}
+                >
+                  {formatLabel()}
+                </Text>
+              </View>
+            </If>
+
+            {/* Clickable tabular page counter */}
+            <View
+              focusable
+              focusVisibleStyle={focusRingStyle(t(), true)}
+              onMouseEnter={() => pagePillHovered.set(true)}
+              onMouseLeave={() => pagePillHovered.set(false)}
+              onPress={() => {
+                jumpInput.set(`${currentPage() + 1}`);
+                jumpOpen.set(!jumpOpen());
+              }}
+              tooltip={
+                <Tooltip placement="bottom" delay={260} style={tooltipStyle(t(), true)}>
+                  <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>跳转页码 (J)</Text>
+                </Tooltip>
+              }
+              style={{
+                ...MOTION_INTERACTIVE,
+                height: 32,
+                paddingLeft: 10,
+                paddingRight: 10,
+                borderRadius: 8,
+                backgroundColor: pagePillHovered() ? t().hudSurfaceHover : t().hudSurface,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "500",
+                  color: t().hudText,
+                  fontFamily: FONT_SANS,
+                  fontVariant: TABULAR_NUMS,
+                }}
+              >
+                {`${currentPage() + 1} / ${totalPages()}`}
+              </Text>
+            </View>
+
+            <View style={{ width: 1, height: 16, backgroundColor: t().hudBorder, marginLeft: 4, marginRight: 4 }} />
+
+            <HudIconBtn
+              theme={t}
+              icon="bookmark"
+              tooltip={isBookmarked() ? "取消当前页书签 (B)" : "添加当前页书签 (B)"}
+              active={isBookmarked()}
+              filled={isBookmarked()}
+              onPress={() => void toggleBookmark()}
+            />
+            <HudIconBtn
+              theme={t}
+              icon="book-marked"
+              tooltip="本书书签列表"
+              active={drawer() === "bookmarks"}
+              onPress={() => drawer.set(drawer() === "bookmarks" ? "none" : "bookmarks")}
+            />
+            <HudIconBtn
+              theme={t}
+              icon="grid"
+              tooltip="页缩略图 (M)"
+              active={drawer() === "thumbs"}
+              onPress={() => drawer.set(drawer() === "thumbs" ? "none" : "thumbs")}
+            />
+
+            {/* Low-frequency & destructive-adjacent actions safely in Overflow Menu */}
+            <Menu
+              placement="bottom"
+              align="end"
+              offset={8}
+              popupStyle={darkMenuPopupStyle()}
+              trigger={
+                <View
+                  focusable
+                  focusVisibleStyle={focusRingStyle(t(), true)}
+                  tooltip={
+                    <Tooltip placement="bottom" delay={260} style={tooltipStyle(t(), true)}>
+                      <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>更多阅读操作</Text>
+                    </Tooltip>
+                  }
+                  style={{
+                    ...MOTION_INTERACTIVE,
+                    width: 32,
+                    height: 32,
+                    borderRadius: 8,
+                    backgroundColor: hudLocked() || invert() ? t().hudActiveBg : "transparent",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <MaaiIcon
+                    name="more-horizontal"
+                    size={16}
+                    color={hudLocked() || invert() ? t().hudActiveText : t().hudSecondary}
+                  />
+                </View>
+              }
+            >
+              <HudMenuEntry
+                theme={t}
+                icon="lock"
+                label={hudLocked() ? "取消锁定控制栏" : "锁定控制栏常显"}
+                active={hudLocked()}
+                onSelect={() => hudLocked.set(!hudLocked())}
+              />
+              <HudMenuEntry
+                theme={t}
+                icon="contrast"
+                label={invert() ? "关闭夜间反色 (I)" : "开启夜间反色 (I)"}
+                active={invert()}
+                onSelect={() => invert.set(!invert())}
+              />
+              <HudMenuEntry
+                theme={t}
+                icon="command"
+                label="快捷键指南 (?)"
+                onSelect={() => shortcutsOpen.set(true)}
+              />
+              <MenuSeparator style={{ height: 1, backgroundColor: t().hudBorder, marginTop: 4, marginBottom: 4 }} />
+              <HudMenuEntry
+                theme={t}
+                icon="image"
+                label="将当前页设为本书封面"
+                onSelect={() => void setCurrentAsCover()}
+              />
+            </Menu>
+
+            <HudIconBtn
+              theme={t}
+              icon="sliders"
+              tooltip="阅读与画质设置 (S)"
+              active={drawer() === "settings"}
+              onPress={() => drawer.set(drawer() === "settings" ? "none" : "settings")}
+            />
+          </View>
+        </TitleBar>
+
+        {/* Inline quick page jump popover under top bar */}
+        <If when={jumpOpen()}>
+          <View
+            style={{
+              marginTop: 8,
+              padding: 12,
+              borderRadius: 12,
+              backgroundColor: t().hudBg,
+              backdropFilter: "blur(20px)",
+              borderWidth: 1,
+              borderColor: t().hudBorder,
+              boxShadow: "0 12px 32px rgba(0,0,0,0.44)",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <Text style={{ fontSize: 13, color: t().hudSecondary, fontFamily: FONT_SANS }}>跳转到第</Text>
+            <Input
+              autoFocus
+              value={jumpInput()}
+              onChange={(e) => jumpInput.set(e.value)}
+              onSubmit={() => {
+                const n = parseInt(jumpInput(), 10);
+                if (!isNaN(n)) goTo(n - 1);
+                jumpOpen.set(false);
+              }}
+              style={{
+                width: 72,
+                height: 32,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: t().hudBorder,
+                backgroundColor: t().hudSurface,
+                color: t().hudText,
+                textAlign: "center",
+                fontSize: 13,
+                fontFamily: FONT_SANS,
+              }}
+            />
+            <Text
+              style={{
+                fontSize: 13,
+                color: t().hudSecondary,
+                fontFamily: FONT_SANS,
+                fontVariant: TABULAR_NUMS,
+              }}
+            >
+              {`/ ${totalPages()} 页`}
+            </Text>
+            <View
+              focusable
+              focusVisibleStyle={focusRingStyle(t(), true)}
+              onPress={() => {
+                const n = parseInt(jumpInput(), 10);
+                if (!isNaN(n)) goTo(n - 1);
+                jumpOpen.set(false);
+              }}
+              style={{
+                ...MOTION_INTERACTIVE,
+                height: 32,
+                paddingLeft: 12,
+                paddingRight: 12,
+                borderRadius: 8,
+                backgroundColor: t().accent,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "500", color: t().accentInk, fontFamily: FONT_SANS }}>
+                跳转
+              </Text>
+            </View>
+          </View>
+        </If>
+      </View>
+
+      {/* ==================== UNIFIED DARKROOM BOTTOM DOCK (SMOOTH FADE + THUMBNAIL PREVIEW) ==================== */}
+      <View
+        onMouseEnter={() => hudHovered.set(true)}
+        onMouseLeave={() => {
+          hudHovered.set(false);
+          scrubHoverPage.set(null);
+        }}
+        style={{
+          ...MOTION_HUD,
+          pointerEvents: hudShown() ? "box-none" : "none",
+          position: "absolute",
+          bottom: 20,
+          left: 20,
+          right: 20,
+          opacity: hudShown() ? 1 : 0,
+          transform: hudShown() ? "translateY(0px)" : "translateY(10px)",
+          alignItems: "center",
+        }}
+      >
+        <View
+          style={{
+            borderRadius: 16,
+            backgroundColor: t().hudBg,
+            backdropFilter: "blur(20px)",
+            borderWidth: 1,
+            borderColor: t().hudBorder,
+            boxShadow: "0 14px 36px rgba(0,0,0,0.44)",
+            padding: 8,
+            gap: 4,
+            minWidth: 520,
+            position: "relative",
+          }}
+        >
+          {/* Floating Thumbnail Preview Card above Scrubber */}
+          <If when={scrubHoverPage() !== null && totalPages() > 1}>
+            <View
+              style={{
+                pointerEvents: "none",
+                position: "absolute",
+                bottom: 84,
+                left: Math.max(8, Math.min(scrubTrackW() - 56, scrubHoverX() - 24)),
+                width: 96,
+                borderRadius: 8,
+                backgroundColor: t().hudBg,
+                borderWidth: 1,
+                borderColor: t().hudBorder,
+                boxShadow: "0 12px 32px rgba(0,0,0,0.52)",
+                overflow: "hidden",
+              }}
+            >
+              <Image
+                src={thumbUrl(scrubHoverPage()!)}
+                fadeDuration={0}
+                style={{ width: 96, height: 128, objectFit: "cover", backgroundColor: t().stage }}
+              />
+              <View style={{ paddingTop: 4, paddingBottom: 4, alignItems: "center" }}>
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: "500",
+                    color: t().hudText,
+                    fontFamily: FONT_SANS,
+                    fontVariant: TABULAR_NUMS,
+                  }}
+                >
+                  {`第 ${(scrubHoverPage() ?? 0) + 1} 页`}
+                </Text>
+              </View>
+            </View>
+          </If>
+
+          {/* Interactive 28px-tall Scrubber Bar */}
+          <If when={totalPages() > 1}>
+            <View
+              style={{
+                height: 28,
+                paddingLeft: 8,
+                paddingRight: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 12,
+              }}
+            >
+              <Text
+                style={{
+                  minWidth: 24,
+                  textAlign: "right",
+                  fontSize: 11,
+                  fontWeight: "500",
+                  color: t().hudMuted,
+                  fontFamily: FONT_SANS,
+                  fontVariant: TABULAR_NUMS,
+                }}
+              >
+                {`${rtl() && !webtoon() ? totalPages() : 1}`}
+              </Text>
+
+              <View
+                onLayout={(e) => {
+                  if (e.bounds.size.width > 40) scrubTrackW.set(e.bounds.size.width);
+                }}
+                onPressDown={(e) => {
+                  scrubbing.set(true);
+                  scrubToX(e.position.x);
+                }}
+                onMouseMove={(e) => {
+                  scrubHoverX.set(e.position.x);
+                  scrubHoverPage.set(pageFromScrubX(e.position.x));
+                  if (scrubbing()) scrubToX(e.position.x);
+                }}
+                onPressUp={() => scrubbing.set(false)}
+                onMouseLeave={() => {
+                  scrubbing.set(false);
+                  scrubHoverPage.set(null);
+                }}
+                style={{
+                  flex: 1,
+                  height: 28,
+                  justifyContent: "center",
+                  cursor: "pointer",
+                }}
+              >
+                <View
+                  style={{
+                    width: "100%",
+                    height: 4,
+                    borderRadius: 2,
+                    backgroundColor: "rgba(255,255,255,0.14)",
+                    flexDirection: rtl() && !webtoon() ? "row-reverse" : "row",
+                    alignItems: "center",
+                  }}
+                >
+                  <View
+                    style={{
+                      width: `${scrubPct()}%`,
+                      height: "100%",
+                      borderRadius: 2,
+                      backgroundColor: t().accent,
+                    }}
+                  />
+                  <View
+                    style={{
+                      width: 10,
+                      height: 10,
+                      borderRadius: 5,
+                      backgroundColor: t().hudText,
+                      borderWidth: 2,
+                      borderColor: t().accent,
+                      marginLeft: rtl() && !webtoon() ? 0 : -5,
+                      marginRight: rtl() && !webtoon() ? -5 : 0,
+                    }}
+                  />
+                </View>
+              </View>
+
+              <Text
+                style={{
+                  minWidth: 24,
+                  fontSize: 11,
+                  fontWeight: "500",
+                  color: t().hudMuted,
+                  fontFamily: FONT_SANS,
+                  fontVariant: TABULAR_NUMS,
+                }}
+              >
+                {`${rtl() && !webtoon() ? 1 : totalPages()}`}
+              </Text>
+            </View>
+
+            <View style={{ height: 1, backgroundColor: t().hudBorder, marginLeft: 4, marginRight: 4 }} />
+          </If>
+
+          {/* Unified Nested-Radius Control Row (outer 16 - pad 8 = inner 8) */}
+          <View
+            style={{
+              height: 36,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 4,
+            }}
+          >
+            {/* Zoom + Loupe group */}
+            <HudIconBtn
+              theme={t}
+              icon="minus"
+              tooltip="缩小 (-)"
+              onPress={() => applyZoomAt(zoom() - 0.2, stageW() / 2, stageH() / 2)}
+            />
+            <View
+              focusable
+              focusVisibleStyle={focusRingStyle(t(), true)}
+              onMouseEnter={() => zoomPillHovered.set(true)}
+              onMouseLeave={() => zoomPillHovered.set(false)}
+              onPress={resetView}
+              tooltip={
+                <Tooltip placement="top" delay={260} style={tooltipStyle(t(), true)}>
+                  <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>重置缩放与画面 (0)</Text>
+                </Tooltip>
+              }
+              style={{
+                ...MOTION_INTERACTIVE,
+                minWidth: 48,
+                height: 32,
+                paddingLeft: 8,
+                paddingRight: 8,
+                borderRadius: 8,
+                backgroundColor: zoomPillHovered() ? t().hudSurface : "transparent",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 12,
+                  fontWeight: "500",
+                  color: t().hudText,
+                  fontFamily: FONT_SANS,
+                  fontVariant: TABULAR_NUMS,
+                }}
+              >
+                {`${Math.round(zoom() * 100)}%`}
+              </Text>
+            </View>
+            <HudIconBtn
+              theme={t}
+              icon="plus"
+              tooltip="放大 (=)"
+              onPress={() => applyZoomAt(zoom() + 0.2, stageW() / 2, stageH() / 2)}
+            />
+            <HudIconBtn
+              theme={t}
+              icon="zoom-in"
+              tooltip="悬浮放大镜 (Z)"
+              active={loupeOn()}
+              onPress={() => loupeOn.set(!loupeOn())}
+            />
+
+            <View style={{ width: 1, height: 16, backgroundColor: t().hudBorder, marginLeft: 4, marginRight: 4 }} />
+
+            {/* Paged vs Webtoon toggle */}
+            <HudDockBtn
+              theme={t}
+              icon="layers"
+              label={webtoon() ? "条漫" : "翻页"}
+              tooltip="切换翻页 / 条漫模式 (W)"
+              active={webtoon()}
+              onPress={() => {
+                const next = !webtoon();
+                webtoon.set(next);
+                if (!next) autoScrollOn.set(false);
+              }}
+            />
+
+            {/* Webtoon Auto-Scroll Controls */}
+            <If when={webtoon()}>
+              <View style={{ width: 1, height: 16, backgroundColor: t().hudBorder, marginLeft: 4, marginRight: 4 }} />
+              <HudDockBtn
+                theme={t}
+                icon={autoScrollOn() ? "pause" : "play"}
+                label={autoScrollOn() ? "暂停滚屏" : "自动滚屏"}
+                tooltip="自动滚屏 (Space)"
+                active={autoScrollOn()}
+                onPress={() => autoScrollOn.set(!autoScrollOn())}
+              />
+              <HudDockBtn
+                theme={t}
+                icon="clock"
+                label={`${autoScrollSpeed().toFixed(1)}x`}
+                tooltip="切换自动滚屏速度"
+                onPress={cycleAutoScrollSpeed}
+              />
+            </If>
+
+            <If when={!webtoon()}>
+              <View style={{ width: 1, height: 16, backgroundColor: t().hudBorder, marginLeft: 4, marginRight: 4 }} />
+
+              <HudDockBtn
+                theme={t}
+                icon={doublePage() ? "columns-2" : "book-open"}
+                label={doublePage() ? "双页" : "单页"}
+                tooltip="切换单页 / 双页对开 (D)"
+                active={doublePage()}
+                onPress={() => doublePage.set(!doublePage())}
+              />
+
+              <HudDockBtn
+                theme={t}
+                icon="arrow-left-right"
+                label={rtl() ? "右开" : "左开"}
+                tooltip={rtl() ? "当前为日漫从右向左翻页，点击切为左开" : "当前为从左向右翻页，点击切为右开"}
+                onPress={() => {
+                  const next = !rtl();
+                  rtl.set(next);
+                  persistBookLayout({ readDirection: next ? "rtl" : "ltr" });
+                }}
+              />
+
+              <HudDockBtn
+                theme={t}
+                icon="maximize"
+                label={fitLabel()}
+                tooltip="切换画面适应方式"
+                onPress={() => fitMode.set(((fitMode() + 1) % 3) as 0 | 1 | 2)}
+              />
+
+              <HudIconBtn
+                theme={t}
+                icon="rotate-cw"
+                tooltip={`旋转画面（当前 ${rotation()}° · 快捷键 R）`}
+                active={rotation() !== 0}
+                onPress={() => rotation.set((rotation() + 90) % 360)}
+              />
+            </If>
+          </View>
+        </View>
+      </View>
+
+      {/* ==================== KEYBOARD SHORTCUTS CHEAT SHEET (?) ==================== */}
+      <If when={shortcutsOpen()}>
+        <View
+          onPress={() => shortcutsOpen.set(false)}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.56)",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+          }}
+        >
+          <View
+            onPress={() => {}}
+            style={{
+              width: "100%",
+              maxWidth: 640,
+              borderRadius: 16,
+              backgroundColor: t().surface1,
+              borderWidth: 1,
+              borderColor: t().borderStrong,
+              boxShadow: t().shadowOverlay,
+              padding: 20,
+              gap: 16,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                阅读器快捷键
+              </Text>
+              <DrawerCloseBtn theme={t} onPress={() => shortcutsOpen.set(false)} />
+            </View>
+
+            <View style={{ gap: 16 }}>
+              <Each of={SHORTCUT_GROUPS} key={(g) => g.title}>
+                {(grp) => (
+                  <View style={{ gap: 8 }}>
+                    <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                      {grp().title}
+                    </Text>
+                    <View
+                      style={{
+                        borderRadius: 12,
+                        backgroundColor: t().surface2,
+                        borderWidth: 1,
+                        borderColor: t().borderHairline,
+                        padding: 12,
+                        gap: 8,
+                      }}
+                    >
+                      <Each of={grp().items} key={(it) => it.keys}>
+                        {(item) => (
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 12,
+                            }}
+                          >
+                            <Text style={{ fontSize: 13, color: t().textPrimary, fontFamily: FONT_SANS }}>
+                              {item().desc}
+                            </Text>
+                            <View
+                              style={{
+                                height: 24,
+                                paddingLeft: 8,
+                                paddingRight: 8,
+                                borderRadius: 4,
+                                backgroundColor: t().surface1,
+                                borderWidth: 1,
+                                borderColor: t().border,
+                                alignItems: "center",
+                                justifyContent: "center",
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 11,
+                                  fontWeight: "500",
+                                  color: t().textSecondary,
+                                  fontFamily: FONT_SANS,
+                                }}
+                              >
+                                {item().keys}
+                              </Text>
+                            </View>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </View>
+        </View>
+      </If>
+
+      {/* ==================== RIGHT SLIDE-OVER SETTINGS DRAWER ==================== */}
+      <If when={drawer() === "settings"}>
+        <View
+          onPress={() => drawer.set("none")}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.34)",
+            flexDirection: "row",
+            justifyContent: "flex-end",
+          }}
+        >
+          <View
+            onPress={() => {}}
+            style={{
+              width: 368,
+              height: "100%",
+              backgroundColor: t().surface1,
+              borderLeftWidth: 1,
+              borderColor: t().borderStrong,
+              boxShadow: "-12px 0 36px rgba(0,0,0,0.40)",
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingLeft: 20,
+                paddingRight: 16,
+                paddingTop: 16,
+                paddingBottom: 16,
+                borderBottomWidth: 1,
+                borderColor: t().borderHairline,
+              }}
+            >
+              <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                阅读设置
+              </Text>
+              <DrawerCloseBtn theme={t} onPress={() => drawer.set("none")} />
+            </View>
+
+            <Scroll style={{ flex: 1 }}>
+              <View style={{ padding: 20, gap: 16 }}>
+                {/* Visual & Filter */}
+                <View
+                  style={{
+                    backgroundColor: t().surface2,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: t().borderHairline,
+                    padding: 16,
+                    gap: 16,
+                  }}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                    画面调节
+                  </Text>
+
+                  <SettingSlider
+                    theme={t}
+                    label="亮度"
+                    value={brightness}
+                    min={65}
+                    max={135}
+                    suffix="%"
+                    onChange={(v) => brightness.set(Math.round(v))}
+                  />
+                  <SettingSlider
+                    theme={t}
+                    label="对比度"
+                    value={contrast}
+                    min={65}
+                    max={145}
+                    suffix="%"
+                    onChange={(v) => contrast.set(Math.round(v))}
+                  />
+                  <SettingSlider
+                    theme={t}
+                    label="暖色护眼"
+                    value={warm}
+                    min={0}
+                    max={100}
+                    suffix="%"
+                    onChange={(v) => warm.set(Math.round(v))}
+                  />
+                  <SettingSlider
+                    theme={t}
+                    label="放大镜倍率"
+                    value={() => Math.round(loupeZoom() * 10)}
+                    min={15}
+                    max={40}
+                    suffix=""
+                    format={(v) => `${(v / 10).toFixed(1)}x`}
+                    onChange={(v) => loupeZoom.set(+(v / 10).toFixed(1))}
+                  />
+
+                  <View style={{ height: 1, backgroundColor: t().borderHairline }} />
+
+                  <SwitchRow
+                    theme={t}
+                    label="夜间反色"
+                    desc="反转黑白漫画底色，减少暗光环境眩光（快捷键 I）"
+                    checked={invert()}
+                    onChange={(v) => invert.set(v)}
+                  />
+                </View>
+
+                {/* Image Enhancement */}
+                <View
+                  style={{
+                    backgroundColor: t().surface2,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: t().borderHairline,
+                    padding: 16,
+                    gap: 16,
+                  }}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                    画质增强
+                  </Text>
+
+                  <SwitchRow
+                    theme={t}
+                    label="线条锐化"
+                    desc="增强线条与对白文字清晰度，抑制网点闪烁"
+                    checked={sharpen()}
+                    onChange={(v) => sharpen.set(v)}
+                  />
+
+                  <If when={sharpen()}>
+                    <View
+                      style={{
+                        gap: 12,
+                        paddingTop: 12,
+                        borderTopWidth: 1,
+                        borderColor: t().borderHairline,
+                      }}
+                    >
+                      <SettingSlider
+                        theme={t}
+                        label="锐化强度"
+                        value={() => Math.round(sharpenStrength() * 10)}
+                        min={3}
+                        max={30}
+                        suffix=""
+                        format={(v) => (v / 10).toFixed(1)}
+                        onChange={(v) => sharpenStrength.set(+(v / 10).toFixed(1))}
+                      />
+                      <SettingSlider
+                        theme={t}
+                        label="作用半径"
+                        value={sharpenRadius}
+                        min={1}
+                        max={3}
+                        suffix=" px"
+                        onChange={(v) => sharpenRadius.set(Math.round(v))}
+                      />
+                      <SettingSlider
+                        theme={t}
+                        label="网点噪点保护"
+                        value={sharpenThreshold}
+                        min={0}
+                        max={40}
+                        suffix=""
+                        onChange={(v) => sharpenThreshold.set(Math.round(v))}
+                      />
+                    </View>
+                  </If>
+
+                  <SwitchRow
+                    theme={t}
+                    label="自动裁切白边与黑边"
+                    desc="识别扫描页纯色边缘并保留 4px 呼吸边距"
+                    checked={autoCrop()}
+                    onChange={(v) => autoCrop.set(v)}
+                  />
+                </View>
+
+                {/* Per-Book Spread & Layout Persistence */}
+                <View
+                  style={{
+                    backgroundColor: t().surface2,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: t().borderHairline,
+                    padding: 16,
+                    gap: 16,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                    <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                      双页排版
+                    </Text>
+                    <Text style={{ fontSize: 11, color: t().textMuted, fontFamily: FONT_SANS }}>按本书独立保存</Text>
+                  </View>
+                  <SwitchRow
+                    theme={t}
+                    label="封面单页偏移"
+                    desc="双页模式下第 1 页单独展示，从第 2 页起配对"
+                    checked={spreadOffset() === 1}
+                    onChange={(v) => {
+                      const next = v ? 1 : 0;
+                      spreadOffset.set(next);
+                      persistBookLayout({ spreadOffset: next });
+                    }}
+                  />
+                  <SwitchRow
+                    theme={t}
+                    label="跨页大图自动识别"
+                    desc="横向跨页图自动单独占屏，避免错配"
+                    checked={autoSpread()}
+                    onChange={(v) => {
+                      autoSpread.set(v);
+                      persistBookLayout({ autoSpread: v });
+                    }}
+                  />
+                </View>
+
+                <View
+                  focusable
+                  focusVisibleStyle={focusRingStyle(t())}
+                  onMouseEnter={() => resetBtnHovered.set(true)}
+                  onMouseLeave={() => resetBtnHovered.set(false)}
+                  onPress={resetView}
+                  style={{
+                    ...MOTION_INTERACTIVE,
+                    height: 36,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: resetBtnHovered() ? t().borderStrong : t().border,
+                    backgroundColor: resetBtnHovered() ? t().surface2 : t().surface1,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ fontSize: 13, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                    重置所有画质与缩放
+                  </Text>
+                </View>
+              </View>
+            </Scroll>
+          </View>
+        </View>
+      </If>
+
+      {/* ==================== RIGHT THUMBNAILS DRAWER ==================== */}
+      <If when={drawer() === "thumbs"}>
+        <View
+          onPress={() => drawer.set("none")}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.34)",
+            flexDirection: "row",
+            justifyContent: "flex-end",
+          }}
+        >
+          <View
+            onPress={() => {}}
+            style={{
+              width: 348,
+              height: "100%",
+              backgroundColor: t().surface1,
+              borderLeftWidth: 1,
+              borderColor: t().borderStrong,
+              boxShadow: "-12px 0 36px rgba(0,0,0,0.40)",
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingLeft: 20,
+                paddingRight: 16,
+                paddingTop: 16,
+                paddingBottom: 16,
+                borderBottomWidth: 1,
+                borderColor: t().borderHairline,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+                <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                  页缩略图
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 12,
+                    color: t().textMuted,
+                    fontFamily: FONT_SANS,
+                    fontVariant: TABULAR_NUMS,
+                  }}
+                >
+                  {`${totalPages()} 页`}
+                </Text>
+              </View>
+              <DrawerCloseBtn theme={t} onPress={() => drawer.set("none")} />
+            </View>
+
+            <Scroll
+              scrollEventThrottle={80}
+              onScroll={(e) => {
+                const distFromBottom = e.contentSize.height - (e.offset.y + e.size.height);
+                if (distFromBottom < 300 && thumbLimit() < totalPages()) {
+                  thumbLimit.set(Math.min(totalPages(), thumbLimit() + 60));
+                }
+              }}
+              style={{ flex: 1 }}
+            >
+              <View style={{ padding: 16, gap: 16 }}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
+                  <Each of={visibleThumbIndices()} key={(i) => i}>
+                    {(idx) => (
+                      <ThumbTile
+                        theme={t}
+                        src={thumbUrl(idx())}
+                        pageNumber={idx() + 1}
+                        active={idx() === currentPage()}
+                        onPress={() => {
+                          goTo(idx());
+                          drawer.set("none");
+                        }}
+                      />
+                    )}
+                  </Each>
+                </View>
+
+                <If when={thumbLimit() < totalPages()}>
+                  <View
+                    focusable
+                    focusVisibleStyle={focusRingStyle(t())}
+                    onPress={() => thumbLimit.set(Math.min(totalPages(), thumbLimit() + 80))}
+                    style={{
+                      ...MOTION_INTERACTIVE,
+                      height: 36,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: t().border,
+                      backgroundColor: t().surface2,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: "500",
+                        color: t().textSecondary,
+                        fontFamily: FONT_SANS,
+                        fontVariant: TABULAR_NUMS,
+                      }}
+                    >
+                      {`加载更多（已显示 ${thumbLimit()} / ${totalPages()} 页）`}
+                    </Text>
+                  </View>
+                </If>
+              </View>
+            </Scroll>
+          </View>
+        </View>
+      </If>
+
+      {/* ==================== RIGHT BOOKMARKS DRAWER ==================== */}
+      <If when={drawer() === "bookmarks"}>
+        <View
+          onPress={() => drawer.set("none")}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.34)",
+            flexDirection: "row",
+            justifyContent: "flex-end",
+          }}
+        >
+          <View
+            onPress={() => {}}
+            style={{
+              width: 348,
+              height: "100%",
+              backgroundColor: t().surface1,
+              borderLeftWidth: 1,
+              borderColor: t().borderStrong,
+              boxShadow: "-12px 0 36px rgba(0,0,0,0.40)",
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingLeft: 20,
+                paddingRight: 16,
+                paddingTop: 16,
+                paddingBottom: 16,
+                borderBottomWidth: 1,
+                borderColor: t().borderHairline,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+                <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                  本书书签
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 12,
+                    color: t().textMuted,
+                    fontFamily: FONT_SANS,
+                    fontVariant: TABULAR_NUMS,
+                  }}
+                >
+                  {`${bookmarks().length} 条`}
+                </Text>
+              </View>
+              <DrawerCloseBtn theme={t} onPress={() => drawer.set("none")} />
+            </View>
+
+            <View
+              style={{
+                padding: 16,
+                flexDirection: "row",
+                gap: 8,
+                borderBottomWidth: 1,
+                borderColor: t().borderHairline,
+              }}
+            >
+              <Input
+                value={bmNote()}
+                onChange={(e) => bmNote.set(e.value)}
+                onSubmit={() => void addNoteBookmark()}
+                placeholder={`备注第 ${currentPage() + 1} 页`}
+                style={{
+                  flex: 1,
+                  height: 36,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: t().border,
+                  backgroundColor: t().surface2,
+                  color: t().textPrimary,
+                  paddingLeft: 12,
+                  paddingRight: 12,
+                  fontSize: 13,
+                  fontFamily: FONT_SANS,
+                }}
+              />
+              <View
+                focusable
+                focusVisibleStyle={focusRingStyle(t())}
+                onPress={() => void addNoteBookmark()}
+                style={{
+                  ...MOTION_INTERACTIVE,
+                  height: 36,
+                  paddingLeft: 16,
+                  paddingRight: 16,
+                  borderRadius: 8,
+                  backgroundColor: t().accent,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: "500", color: t().accentInk, fontFamily: FONT_SANS }}>
+                  添加
+                </Text>
+              </View>
+            </View>
+
+            <Scroll style={{ flex: 1 }}>
+              <View style={{ padding: 16, gap: 8 }}>
+                <If when={bookmarks().length === 0}>
+                  <View style={{ paddingTop: 32, paddingBottom: 32, alignItems: "center", gap: 8 }}>
+                    <MaaiIcon name="bookmark" size={24} color={t().textMuted} />
+                    <Text style={{ fontSize: 13, lineHeight: 20, color: t().textSecondary, fontFamily: FONT_SANS }}>
+                      暂无书签，按 B 键或点击顶部书签按钮即可收藏当前页。
+                    </Text>
+                  </View>
+                </If>
+                <Each of={bookmarks()} key={(b) => b.id}>
+                  {(bm) => (
+                    <DrawerBookmarkRow
+                      theme={t}
+                      bookmark={bm}
+                      totalPages={totalPages()}
+                      onJump={() => {
+                        goTo(bm().page);
+                        drawer.set("none");
+                      }}
+                      onDelete={() => {
+                        void callNative<BookmarkRecord[]>("delete_bookmark", {
+                          id: bm().id,
+                          bookId: s().bookId,
+                        }).then((next) => bookmarks.set(next));
+                      }}
+                    />
+                  )}
+                </Each>
+              </View>
+            </Scroll>
+          </View>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function HudIconBtn(props: {
+  theme: () => ThemeTokens;
+  icon: IconName;
+  tooltip: string;
+  active?: boolean;
+  filled?: boolean;
+  onPress: () => void;
+}) {
+  const t = () => props.theme();
+  const hovered = signal(false);
+  const pressed = signal(false);
+  return (
+    <View
+      focusable
+      focusVisibleStyle={focusRingStyle(t(), true)}
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => {
+        hovered.set(false);
+        pressed.set(false);
+      }}
+      onPressDown={() => pressed.set(true)}
+      onPressUp={() => pressed.set(false)}
+      onPress={props.onPress}
+      tooltip={
+        <Tooltip placement="bottom" delay={260} style={tooltipStyle(t(), true)}>
+          <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>{props.tooltip}</Text>
+        </Tooltip>
+      }
+      style={{
+        ...MOTION_INTERACTIVE,
+        width: 32,
+        height: 32,
+        borderRadius: 8,
+        backgroundColor: props.active
+          ? t().hudActiveBg
+          : hovered()
+          ? t().hudSurface
+          : "transparent",
+        transform: pressed() ? "scale(0.96)" : "scale(1)",
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      <MaaiIcon
+        name={props.icon}
+        size={16}
+        filled={props.filled}
+        hover={hovered()}
+        color={props.active ? t().hudActiveText : hovered() ? t().hudText : t().hudSecondary}
+      />
+    </View>
+  );
+}
+
+function HudDockBtn(props: {
+  theme: () => ThemeTokens;
+  icon: IconName;
+  label: string;
+  tooltip?: string;
+  active?: boolean;
+  onPress: () => void;
+}) {
+  const t = () => props.theme();
+  const hovered = signal(false);
+  const pressed = signal(false);
+  return (
+    <View
+      focusable
+      focusVisibleStyle={focusRingStyle(t(), true)}
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => {
+        hovered.set(false);
+        pressed.set(false);
+      }}
+      onPressDown={() => pressed.set(true)}
+      onPressUp={() => pressed.set(false)}
+      onPress={props.onPress}
+      tooltip={
+        props.tooltip ? (
+          <Tooltip placement="top" delay={260} style={tooltipStyle(t(), true)}>
+            <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>{props.tooltip}</Text>
+          </Tooltip>
+        ) : undefined
+      }
+      style={{
+        ...MOTION_INTERACTIVE,
+        height: 32,
+        paddingLeft: 10,
+        paddingRight: 10,
+        borderRadius: 8,
+        backgroundColor: props.active
+          ? t().hudActiveBg
+          : hovered()
+          ? t().hudSurface
+          : "transparent",
+        transform: pressed() ? "scale(0.97)" : "scale(1)",
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+      }}
+    >
+      <MaaiIcon
+        name={props.icon}
+        size={16}
+        hover={hovered()}
+        color={props.active ? t().hudActiveText : hovered() ? t().hudText : t().hudSecondary}
+      />
+      <Text
+        style={{
+          fontSize: 12,
+          fontWeight: "500",
+          color: props.active ? t().hudActiveText : hovered() ? t().hudText : t().hudSecondary,
+          fontFamily: FONT_SANS,
+          fontVariant: TABULAR_NUMS,
+        }}
+      >
+        {props.label}
+      </Text>
+    </View>
+  );
+}
+
+function HudMenuEntry(props: {
+  theme: () => ThemeTokens;
+  icon: IconName;
+  label: string;
+  active?: boolean;
+  onSelect: () => void;
+}) {
+  const t = () => props.theme();
+  const hovered = signal(false);
+  return (
+    <MenuItem
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
+      onSelect={props.onSelect}
+      style={{
+        height: 32,
+        paddingLeft: 10,
+        paddingRight: 12,
+        borderRadius: 6,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 10,
+        backgroundColor: props.active ? t().hudActiveBg : "transparent",
+      }}
+    >
+      <MaaiIcon
+        name={props.icon}
+        size={16}
+        hover={hovered()}
+        color={props.active ? t().hudActiveText : t().hudSecondary}
+      />
+      <Text
+        style={{
+          fontSize: 13,
+          fontWeight: "400",
+          color: props.active ? t().hudActiveText : t().hudText,
+          fontFamily: FONT_SANS,
+        }}
+      >
+        {props.label}
+      </Text>
+    </MenuItem>
+  );
+}
+
+function DrawerCloseBtn(props: { theme: () => ThemeTokens; onPress: () => void }) {
+  const t = () => props.theme();
+  const hovered = signal(false);
+  const pressed = signal(false);
+  return (
+    <View
+      focusable
+      focusVisibleStyle={focusRingStyle(t())}
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => {
+        hovered.set(false);
+        pressed.set(false);
+      }}
+      onPressDown={() => pressed.set(true)}
+      onPressUp={() => pressed.set(false)}
+      onPress={props.onPress}
+      style={{
+        ...MOTION_INTERACTIVE,
+        width: 32,
+        height: 32,
+        borderRadius: 8,
+        backgroundColor: hovered() ? t().surface2 : "transparent",
+        transform: pressed() ? "scale(0.96)" : "scale(1)",
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      <MaaiIcon name="x" size={16} hover={hovered()} color={hovered() ? t().textPrimary : t().textMuted} />
+    </View>
+  );
+}
+
+function ThumbTile(props: {
+  theme: () => ThemeTokens;
+  src: string;
+  pageNumber: number;
+  active: boolean;
+  onPress: () => void;
+}) {
+  const t = () => props.theme();
+  const hovered = signal(false);
+  return (
+    <View
+      focusable
+      focusVisibleStyle={focusRingStyle(t())}
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
+      onPress={props.onPress}
+      style={{
+        ...MOTION_INTERACTIVE,
+        width: 96,
+        borderRadius: 8,
+        overflow: "hidden",
+        backgroundColor: t().surface2,
+        borderWidth: props.active ? 2 : 1,
+        borderColor: props.active ? t().accent : hovered() ? t().borderStrong : t().borderHairline,
+      }}
+    >
+      <Image src={props.src} fadeDuration={0} style={{ width: 96, height: 128, objectFit: "cover" }} />
+      <View style={{ paddingTop: 4, paddingBottom: 4, alignItems: "center" }}>
+        <Text
+          style={{
+            fontSize: 11,
+            fontWeight: props.active ? "600" : "400",
+            color: props.active ? t().accentText : t().textMuted,
+            fontFamily: FONT_SANS,
+            fontVariant: TABULAR_NUMS,
+          }}
+        >
+          {`${props.pageNumber}`}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+function DrawerBookmarkRow(props: {
+  theme: () => ThemeTokens;
+  bookmark: () => BookmarkRecord;
+  totalPages: number;
+  onJump: () => void;
+  onDelete: () => void;
+}) {
+  const t = () => props.theme();
+  const hovered = signal(false);
+  const delHovered = signal(false);
+  const pageTitle = () => `第 ${props.bookmark().page + 1} 页`;
+  const hasCustomLabel = () => {
+    const raw = (props.bookmark().label || "").trim();
+    return Boolean(raw && raw !== pageTitle());
+  };
+  return (
+    <View
+      focusable
+      focusVisibleStyle={focusRingStyle(t())}
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
+      onPress={props.onJump}
+      style={{
+        ...MOTION_INTERACTIVE,
+        padding: 12,
+        borderRadius: 10,
+        backgroundColor: hovered() ? t().surface3 : t().surface2,
+        borderWidth: 1,
+        borderColor: hovered() ? t().borderStrong : t().borderHairline,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 8,
+      }}
+    >
+      <View style={{ flex: 1, gap: 2 }}>
+        <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
+          {hasCustomLabel() ? props.bookmark().label! : pageTitle()}
+        </Text>
+        <Text
+          style={{
+            fontSize: 12,
+            color: t().textMuted,
+            fontFamily: FONT_SANS,
+            fontVariant: TABULAR_NUMS,
+          }}
+        >
+          {`第 ${props.bookmark().page + 1} / ${props.totalPages} 页`}
+        </Text>
+      </View>
+      <View
+        focusable
+        focusVisibleStyle={focusRingStyle(t())}
+        onMouseEnter={() => delHovered.set(true)}
+        onMouseLeave={() => delHovered.set(false)}
+        onPress={props.onDelete}
+        style={{
+          ...MOTION_INTERACTIVE,
+          width: 32,
+          height: 32,
+          borderRadius: 8,
+          backgroundColor: delHovered() ? t().dangerSoft : "transparent",
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <MaaiIcon name="trash" size={16} hover={delHovered()} color={delHovered() ? t().danger : t().textMuted} />
+      </View>
+    </View>
+  );
+}
+
+function SwitchRow(props: {
+  theme: () => ThemeTokens;
+  label: string;
+  desc?: string;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+}) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+      <View style={{ flex: 1, gap: 2 }}>
+        <Text style={{ fontSize: 14, fontWeight: "500", color: props.theme().textPrimary, fontFamily: FONT_SANS }}>
+          {props.label}
+        </Text>
+        <If when={props.desc}>
+          <Text
+            style={{
+              fontSize: 12,
+              lineHeight: 18,
+              color: props.theme().textSecondary,
+              fontFamily: FONT_SANS,
+            }}
+          >
+            {props.desc}
+          </Text>
+        </If>
+      </View>
+      <Switch
+        checked={props.checked}
+        onChange={({ checked }) => props.onChange(checked)}
+        trackStyle={{
+          width: 44,
+          height: 24,
+          borderRadius: 12,
+          padding: 2,
+          backgroundColor: props.checked ? props.theme().accent : props.theme().surface3,
+        }}
+        thumbStyle={{
+          width: 20,
+          height: 20,
+          borderRadius: 10,
+          backgroundColor: "#ffffff",
+          transform: props.checked ? "translateX(20px)" : "translateX(0px)",
+        }}
+      />
+    </View>
+  );
+}
+
+function SettingSlider(props: {
+  theme: () => ThemeTokens;
+  label: string;
+  value: () => number;
+  min: number;
+  max: number;
+  suffix: string;
+  format?: (v: number) => string;
+  onChange: (v: number) => void;
+}) {
+  return (
+    <View style={{ gap: 6 }}>
+      <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+        <Text style={{ fontSize: 13, color: props.theme().textPrimary, fontFamily: FONT_SANS }}>
+          {props.label}
+        </Text>
+        <Text
+          style={{
+            fontSize: 13,
+            fontWeight: "500",
+            color: props.theme().textSecondary,
+            fontFamily: FONT_SANS,
+            fontVariant: TABULAR_NUMS,
+          }}
+        >
+          {props.format ? props.format(props.value()) : `${props.value()}${props.suffix}`}
+        </Text>
+      </View>
+      <Slider
+        value={props.value()}
+        min={props.min}
+        max={props.max}
+        onChange={({ value }) => props.onChange(Array.isArray(value) ? value[0] : value)}
+        trackStyle={{ height: 24, justifyContent: "center" }}
+        indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: props.theme().surface3 }}
+        rangeStyle={{ height: 4, borderRadius: 2, backgroundColor: props.theme().accent }}
+        thumbStyle={{ width: 16, height: 16, borderRadius: 8, backgroundColor: props.theme().accent }}
+      />
+    </View>
+  );
+}

@@ -1,0 +1,1127 @@
+//! Async Rust bridge exposing `maai-core` & `maai-server` to NSH TSX UI.
+//!
+//! All disk/archive/network/SQLite operations run off the UI thread via `blocking(...)`
+//! so the Direct2D/Win32 UI stays 100% responsive even during huge folder imports!
+
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+    time::Duration,
+};
+
+use maai_core::{
+    archive::BookSession,
+    comic_info::ComicInfoMeta,
+    library::{now_ms, BookmarkRecord},
+    organize::OrganizeOp,
+    pipeline::transcode_enhanced,
+    remote::{lan::LanClient, webdav::WebDavClient, RemoteSourceConfig},
+    source::BookSource,
+    Core, CoreConfig,
+};
+use maai_server::{start_server, ServerConfig, ServerHandle};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use nsh_core::prelude::*;
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+
+struct RuntimeState {
+    core: Arc<Core>,
+    rt: tokio::runtime::Runtime,
+    local_base_url: String,
+    _local_server: ServerHandle,
+    lan_server: Mutex<Option<ServerHandle>>,
+    /// Active filesystem watcher for auto-watched library folders.
+    watcher: Mutex<Option<RecommendedWatcher>>,
+    /// Set to true when watched folders auto-import new content; polled cleanly by UI.
+    library_dirty: Arc<AtomicBool>,
+    /// Generation counter for cancelling superseded prewarm jobs on rapid page turns.
+    prewarm_gen: Arc<AtomicU64>,
+    /// Bounded concurrency gate so prewarm never spawns unbounded OS threads.
+    prewarm_sem: Arc<tokio::sync::Semaphore>,
+}
+
+static STATE: OnceLock<Result<Arc<RuntimeState>, String>> = OnceLock::new();
+
+fn app_dirs() -> (PathBuf, PathBuf) {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("MaaiReader");
+    (base.join("data"), base.join("cache"))
+}
+
+fn state() -> Result<Arc<RuntimeState>, String> {
+    STATE
+        .get_or_init(|| {
+            let (data_dir, cache_dir) = app_dirs();
+            let core = Core::open(CoreConfig::desktop_default(data_dir, cache_dir))
+                .map_err(|e| format!("failed to open maai-core: {e}"))?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
+
+            // Start an internal loopback-only maai-server on an ephemeral port so NSH <Image>
+            // loads covers & pages directly off the main thread with zero base64 / JS overhead!
+            let local_cfg = ServerConfig {
+                bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                server_name: "Maai-Local".into(),
+                token: String::new(),
+                advertise_mdns: false,
+                ..ServerConfig::default()
+            };
+            let local_server = rt.block_on(start_server(Arc::clone(&core), local_cfg))?;
+            let local_base_url = format!("http://127.0.0.1:{}", local_server.addr.port());
+
+            let st = Arc::new(RuntimeState {
+                core,
+                rt,
+                local_base_url,
+                _local_server: local_server,
+                lan_server: Mutex::new(None),
+                watcher: Mutex::new(None),
+                library_dirty: Arc::new(AtomicBool::new(false)),
+                prewarm_gen: Arc::new(AtomicU64::new(0)),
+                prewarm_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+            });
+            rebuild_watchers(&st);
+            Ok(st)
+        })
+        .clone()
+}
+
+fn get_or_open_local_session(st: &RuntimeState, book_id: &str, path: &Path) -> Result<Arc<BookSession>, String> {
+    if !path.exists() {
+        return Err(format!("源文件不存在或已被移动：{}", path.display()));
+    }
+    st.core
+        .get_or_open_local_session(book_id, path)
+        .map_err(|e| e.to_string())
+}
+
+fn load_watched_folders(core: &Core) -> Vec<String> {
+    core.library
+        .get_setting("watched_folders")
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn rebuild_watchers(st: &Arc<RuntimeState>) {
+    let folders = load_watched_folders(&st.core);
+    let mut guard = st.watcher.lock();
+    *guard = None;
+    if folders.is_empty() {
+        return;
+    }
+
+    let core_for_cb = Arc::clone(&st.core);
+    let dirty_flag = Arc::clone(&st.library_dirty);
+    let folders_for_cb = folders.clone();
+    let rescan_pending = Arc::new(AtomicBool::new(false));
+    let rescan_flag = Arc::clone(&rescan_pending);
+
+    let Ok(mut watcher) = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        if !matches!(
+            ev.kind,
+            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+        ) {
+            return;
+        }
+        // Debounce bursts of file writes into one background scan after 1.5s
+        if !rescan_flag.swap(true, Ordering::SeqCst) {
+            let core_inner = Arc::clone(&core_for_cb);
+            let dirty_inner = Arc::clone(&dirty_flag);
+            let flag_inner = Arc::clone(&rescan_flag);
+            let dirs = folders_for_cb.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                flag_inner.store(false, Ordering::SeqCst);
+                let mut any = false;
+                for dir in dirs {
+                    let p = Path::new(&dir);
+                    if p.exists() {
+                        if let Ok(list) = core_inner.library.import_local_path(p) {
+                            if !list.is_empty() {
+                                any = true;
+                            }
+                        }
+                    }
+                }
+                if any {
+                    dirty_inner.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+    }) else {
+        return;
+    };
+
+    for dir in &folders {
+        let p = Path::new(dir);
+        if p.exists() {
+            let _ = watcher.watch(p, RecursiveMode::Recursive);
+        }
+    }
+    *guard = Some(watcher);
+}
+
+fn decode_file_uri(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("file://") {
+        if let Ok(u) = url::Url::parse(raw) {
+            if let Ok(p) = u.to_file_path() {
+                return p;
+            }
+        }
+        let cleaned = rest.trim_start_matches('/');
+        #[cfg(windows)]
+        {
+            return PathBuf::from(cleaned.replace('/', "\\"));
+        }
+        #[cfg(not(windows))]
+        {
+            return PathBuf::from(format!("/{cleaned}"));
+        }
+    }
+    PathBuf::from(raw)
+}
+
+#[native_module("maai-native")]
+fn native(registry: &mut Registry) {
+    registry.module::<MaaiApi>();
+}
+
+/// Async native API bridge to `maai-core` and `maai-server`.
+#[module]
+pub struct MaaiApi;
+
+#[module]
+impl MaaiApi {
+    /// Dispatch a JSON RPC command asynchronously off the UI thread.
+    pub async fn call(action: String, payload_json: String) -> Result<String, String> {
+        blocking(move || dispatch(&action, &payload_json))
+            .await
+            .map_err(|e| format!("task join error: {e}"))?
+    }
+}
+
+fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
+    let st = state()?;
+    let payload: Value = if payload_json.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(payload_json).map_err(|e| format!("invalid json: {e}"))?
+    };
+
+    match action {
+        "bootstrap" => {
+            let books = st
+                .core
+                .library
+                .list_books(None, 5000, 0)
+                .map_err(|e| e.to_string())?;
+            let bookmarks = st
+                .core
+                .library
+                .list_all_bookmarks()
+                .unwrap_or_default();
+            let remotes = st
+                .core
+                .library
+                .list_remote_sources()
+                .map_err(|e| e.to_string())?;
+            let watched = load_watched_folders(&st.core);
+            let reader_settings: Value = st
+                .core
+                .library
+                .get_setting("reader_settings")
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            let library_prefs: Value = st
+                .core
+                .library
+                .get_setting("library_prefs")
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            let dark = st
+                .core
+                .library
+                .get_setting("theme.dark")
+                .is_some_and(|v| v == "1");
+            let palette = st
+                .core
+                .library
+                .get_setting("theme.palette")
+                .unwrap_or_else(|| "washi".into());
+            let lan_guard = st.lan_server.lock();
+            let lan_info = lan_guard.as_ref().map(|h| {
+                json!({
+                    "running": true,
+                    "port": h.addr.port(),
+                    "token": h.token,
+                    "name": h.server_name,
+                })
+            });
+            to_json(json!({
+                "localBaseUrl": st.local_base_url,
+                "books": books,
+                "bookmarks": bookmarks,
+                "remoteSources": remotes,
+                "watchedFolders": watched,
+                "readerSettings": reader_settings,
+                "libraryPrefs": library_prefs,
+                "themeDark": dark,
+                "themePalette": palette,
+                "lan": lan_info.unwrap_or_else(|| json!({ "running": false })),
+            }))
+        }
+
+        "poll_watch_events" => {
+            let dirty = st.library_dirty.swap(false, Ordering::SeqCst);
+            to_json(json!({ "dirty": dirty }))
+        }
+
+        "list_all_bookmarks" => {
+            let list = st
+                .core
+                .library
+                .list_all_bookmarks()
+                .map_err(|e| e.to_string())?;
+            to_json(list)
+        }
+
+        "import_paths" => {
+            let raw_paths: Vec<String> = payload
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut imported = Vec::new();
+            for raw in raw_paths {
+                let path = decode_file_uri(&raw);
+                if path.exists() {
+                    if let Ok(mut list) = st.core.library.import_local_path(&path) {
+                        imported.append(&mut list);
+                    }
+                }
+            }
+            to_json(json!({ "imported": imported }))
+        }
+
+        "list_books" => {
+            let q = payload.get("query").and_then(Value::as_str);
+            let books = st
+                .core
+                .library
+                .list_books(q, 5000, 0)
+                .map_err(|e| e.to_string())?;
+            to_json(books)
+        }
+
+        "pick_and_import_file" => {
+            let picked = rfd::FileDialog::new()
+                .add_filter(
+                    "漫画格式",
+                    &[
+                        "cbz", "zip", "cbr", "rar", "cb7", "7z", "epub", "mobi", "azw3", "pdf",
+                    ],
+                )
+                .pick_files();
+            let Some(files) = picked else {
+                return to_json(json!({ "cancelled": true, "imported": [] }));
+            };
+            let mut imported = Vec::new();
+            for f in files {
+                if let Ok(mut list) = st.core.library.import_local_path(&f) {
+                    imported.append(&mut list);
+                }
+            }
+            to_json(json!({ "cancelled": false, "imported": imported }))
+        }
+
+        "pick_and_import_folder" => {
+            let picked = rfd::FileDialog::new().pick_folder();
+            let Some(dir) = picked else {
+                return to_json(json!({ "cancelled": true, "imported": [] }));
+            };
+            let imported = st
+                .core
+                .library
+                .import_local_path(&dir)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "cancelled": false, "imported": imported }))
+        }
+
+        "open_book" => {
+            let book_id = payload
+                .get("bookId")
+                .and_then(Value::as_str)
+                .ok_or("missing bookId")?;
+            let book = st
+                .core
+                .library
+                .get_book(book_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("book not found")?;
+            let session = get_or_open_local_session(&st, book_id, Path::new(&book.source_path))?;
+            let total = session.page_count();
+            // Probe first 30 pages dimensions rapidly (microseconds for ZIP/Dir) for spread detection
+            for i in 0..total.min(40) {
+                let _ = session.probe_page_dimensions(i);
+            }
+            let _ = st.core.library.update_progress(
+                book_id,
+                book.current_page,
+                Some(total as u32),
+                book.scroll_offset,
+            );
+            let bookmarks = st
+                .core
+                .library
+                .list_bookmarks(book_id)
+                .unwrap_or_default();
+            to_json(json!({
+                "book": book,
+                "pages": session.pages(),
+                "pageCount": total,
+                "bookmarks": bookmarks,
+                "baseUrl": st.local_base_url,
+            }))
+        }
+
+        "probe_page_dims" => {
+            let book_id = payload
+                .get("bookId")
+                .and_then(Value::as_str)
+                .ok_or("missing bookId")?;
+            let start = payload.get("start").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let count = payload.get("count").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let book = st
+                .core
+                .library
+                .get_book(book_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("book not found")?;
+            let session = get_or_open_local_session(&st, book_id, Path::new(&book.source_path))?;
+            let end = (start + count).min(session.page_count());
+            let mut dims = Vec::new();
+            for i in start..end {
+                if let Some((w, h)) = session.probe_page_dimensions(i) {
+                    dims.push(json!({ "index": i, "width": w, "height": h }));
+                }
+            }
+            to_json(dims)
+        }
+
+        "update_progress" => {
+            let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?;
+            let page = payload.get("page").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let total = payload.get("total").and_then(Value::as_u64).map(|v| v as u32);
+            let scroll = payload.get("scrollOffset").and_then(Value::as_f64).unwrap_or(0.0);
+            st.core
+                .library
+                .update_progress(book_id, page, total, scroll)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "ok": true }))
+        }
+
+        "toggle_favorite" => {
+            let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?;
+            let fav = st
+                .core
+                .library
+                .toggle_favorite(book_id)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "favorite": fav }))
+        }
+
+        "delete_book" => {
+            let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?;
+            st.core.evict_local_session(book_id);
+            st.core.library.delete_book(book_id).map_err(|e| e.to_string())?;
+            to_json(json!({ "ok": true }))
+        }
+
+        "reset_progress" => {
+            let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?;
+            st.core.library.reset_progress(book_id).map_err(|e| e.to_string())?;
+            to_json(json!({ "ok": true }))
+        }
+
+        "update_book_meta" => {
+            let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?;
+            let title = payload.get("title").and_then(Value::as_str).unwrap_or("Untitled");
+            let series = payload.get("series").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+            let author = payload.get("author").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+            let summary = payload.get("summary").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+            let tags: Vec<String> = payload
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            st.core
+                .library
+                .update_book_meta(book_id, title, series, author, summary, &tags, None)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "ok": true }))
+        }
+
+        "set_theme" => {
+            let dark = payload.get("dark").and_then(Value::as_bool).unwrap_or(false);
+            let palette = payload.get("palette").and_then(Value::as_str).unwrap_or("washi");
+            let _ = st.core.library.set_setting("theme.dark", if dark { "1" } else { "0" });
+            let _ = st.core.library.set_setting("theme.palette", palette);
+            to_json(json!({ "ok": true }))
+        }
+
+        "put_bookmark" => {
+            let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?.to_string();
+            let page = payload.get("page").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let label = payload.get("label").and_then(Value::as_str).map(str::to_string);
+            let bm = BookmarkRecord {
+                id: format!("bm-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                book_id: book_id.clone(),
+                page,
+                scroll_offset: 0.0,
+                label,
+                created_at: now_ms(),
+            };
+            st.core.library.put_bookmark(&bm).map_err(|e| e.to_string())?;
+            let list = st.core.library.list_bookmarks(&book_id).unwrap_or_default();
+            to_json(list)
+        }
+
+        "delete_bookmark" => {
+            let id = payload.get("id").and_then(Value::as_str).ok_or("missing id")?;
+            let book_id = payload.get("bookId").and_then(Value::as_str).unwrap_or("");
+            st.core.library.delete_bookmark(id).map_err(|e| e.to_string())?;
+            let list = if !book_id.is_empty() {
+                st.core.library.list_bookmarks(book_id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            to_json(list)
+        }
+
+        "scrape_metadata" => {
+            let q = payload.get("query").and_then(Value::as_str).unwrap_or("").to_string();
+            let source = payload.get("source").and_then(Value::as_str).unwrap_or("bangumi").to_string();
+            let res = st
+                .rt
+                .block_on(maai_core::metadata::search_manga_metadata(q, source))?;
+            to_json(res)
+        }
+
+        "save_metadata_cover" => {
+            let url = payload.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+            let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?.to_string();
+            let rev = st.rt.block_on(maai_core::metadata::save_metadata_cover_for_comics(
+                &st.core.library,
+                url,
+                book_id.clone(),
+                vec![book_id],
+            ))?;
+            to_json(json!({ "rev": rev }))
+        }
+
+        "toggle_lan_share" => {
+            let enable = payload.get("enable").and_then(Value::as_bool).unwrap_or(false);
+            let mut guard = st.lan_server.lock();
+            if enable {
+                if guard.is_none() {
+                    let handle = st
+                        .rt
+                        .block_on(start_server(Arc::clone(&st.core), ServerConfig::default()))?;
+                    *guard = Some(handle);
+                }
+                let h = guard.as_ref().unwrap();
+                to_json(json!({
+                    "running": true,
+                    "port": h.addr.port(),
+                    "token": h.token,
+                    "name": h.server_name,
+                }))
+            } else {
+                if let Some(h) = guard.take() {
+                    h.stop();
+                }
+                to_json(json!({ "running": false }))
+            }
+        }
+
+        "save_remote_source" => {
+            let cfg: RemoteSourceConfig =
+                serde_json::from_value(payload).map_err(|e| format!("invalid remote config: {e}"))?;
+            st.core.library.save_remote_source(&cfg).map_err(|e| e.to_string())?;
+            let all = st.core.library.list_remote_sources().map_err(|e| e.to_string())?;
+            to_json(all)
+        }
+
+        "delete_remote_source" => {
+            let id = payload.get("id").and_then(Value::as_str).ok_or("missing id")?;
+            st.core.library.delete_remote_source(id).map_err(|e| e.to_string())?;
+            let all = st.core.library.list_remote_sources().map_err(|e| e.to_string())?;
+            to_json(all)
+        }
+
+        "browse_remote" => {
+            let source_id = payload.get("sourceId").and_then(Value::as_str).ok_or("missing sourceId")?;
+            let rel_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
+            let all = st.core.library.list_remote_sources().map_err(|e| e.to_string())?;
+            let cfg = all
+                .into_iter()
+                .find(|r| r.id() == source_id)
+                .ok_or("remote source not found")?;
+            match cfg {
+                RemoteSourceConfig::WebDav { base_url, username, password, .. } => {
+                    let client = WebDavClient::new(&base_url, username, password).map_err(|e| e.to_string())?;
+                    let entries = st.rt.block_on(client.list_dir(rel_path)).map_err(|e| e.to_string())?;
+                    to_json(entries)
+                }
+                RemoteSourceConfig::Smb { host, share, .. } => {
+                    // On Windows, SMB shares are directly accessible via UNC paths (\\host\share).
+                    let unc = format!(r"\\{host}\{share}");
+                    let target = if rel_path.is_empty() {
+                        PathBuf::from(&unc)
+                    } else {
+                        PathBuf::from(&unc).join(rel_path.replace('/', "\\"))
+                    };
+                    let mut entries = Vec::new();
+                    for item in std::fs::read_dir(&target).map_err(|e| format!("无法访问 {unc}: {e}"))? {
+                        if let Ok(ent) = item {
+                            let name = ent.file_name().to_string_lossy().to_string();
+                            let meta = ent.metadata().ok();
+                            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                            let p = if rel_path.is_empty() { name.clone() } else { format!("{rel_path}/{name}") };
+                            entries.push(maai_core::remote::RemoteEntry { name, path: p, is_dir, size });
+                        }
+                    }
+                    to_json(entries)
+                }
+                RemoteSourceConfig::MaaiServer { base_url, token, .. } => {
+                    let client = LanClient::new(base_url, token).map_err(|e| e.to_string())?;
+                    let books = st.rt.block_on(client.list_books(None)).map_err(|e| e.to_string())?;
+                    let entries: Vec<Value> = books
+                        .into_iter()
+                        .map(|b| json!({
+                            "name": b.title,
+                            "path": b.id,
+                            "isDir": false,
+                            "size": b.page_count,
+                        }))
+                        .collect();
+                    to_json(entries)
+                }
+            }
+        }
+
+        "open_remote_book" => {
+            let source_id = payload.get("sourceId").and_then(Value::as_str).ok_or("missing sourceId")?;
+            let remote_path = payload.get("path").and_then(Value::as_str).ok_or("missing path")?;
+            let all = st.core.library.list_remote_sources().map_err(|e| e.to_string())?;
+            let cfg = all
+                .into_iter()
+                .find(|r| r.id() == source_id)
+                .ok_or("remote source not found")?;
+            let display_name = remote_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(remote_path)
+                .to_string();
+
+            // If connecting to MaaiServer, pages can stream directly from that LAN server!
+            if let RemoteSourceConfig::MaaiServer { base_url, token, .. } = &cfg {
+                let client = LanClient::new(base_url.clone(), token.clone()).map_err(|e| e.to_string())?;
+                let resp = st.rt.block_on(client.get_book_pages(remote_path)).map_err(|e| e.to_string())?;
+                return to_json(json!({
+                    "title": resp.title,
+                    "bookId": remote_path,
+                    "pages": resp.pages,
+                    "pageCount": resp.pages.len(),
+                    "baseUrl": base_url.trim_end_matches('/'),
+                    "token": token,
+                }));
+            }
+
+            let src = match cfg {
+                RemoteSourceConfig::WebDav { id, base_url, username, password, .. } => {
+                    let full_url = if remote_path.starts_with("http") {
+                        remote_path.to_string()
+                    } else if let Ok(base) = url::Url::parse(&base_url) {
+                        base.join(remote_path).map(|u| u.to_string()).unwrap_or(base_url)
+                    } else {
+                        base_url
+                    };
+                    BookSource::RemoteWebDav {
+                        source_id: id,
+                        url: full_url,
+                        username,
+                        password,
+                        display_name,
+                    }
+                }
+                RemoteSourceConfig::Smb { host, share, .. } => {
+                    let unc = PathBuf::from(format!(r"\\{host}\{share}")).join(remote_path.replace('/', "\\"));
+                    BookSource::LocalFile { path: unc }
+                }
+                RemoteSourceConfig::MaaiServer { .. } => unreachable!(),
+            };
+            let session = st
+                .rt
+                .block_on(st.core.open_source(src, None))
+                .map_err(|e| e.to_string())?;
+            let total = session.page_count();
+            for i in 0..total.min(16) {
+                let _ = session.probe_page_dimensions(i);
+            }
+            let sid = format!("rs-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+            let pages = session.pages();
+            let title = session.title.clone();
+            st.core.put_remote_session(sid.clone(), session);
+            to_json(json!({
+                "title": title,
+                "remoteSessionId": sid,
+                "baseUrl": st.local_base_url,
+                "pages": pages,
+                "pageCount": pages.len(),
+            }))
+        }
+
+        "export_backup" => {
+            let Some(path) = rfd::FileDialog::new()
+                .set_file_name("maai-library-backup.json")
+                .add_filter("JSON", &["json"])
+                .save_file()
+            else {
+                return to_json(json!({ "cancelled": true }));
+            };
+            let json_str = st.core.library.export_backup_json().map_err(|e| e.to_string())?;
+            std::fs::write(&path, json_str).map_err(|e| e.to_string())?;
+            to_json(json!({ "cancelled": false, "path": path.to_string_lossy() }))
+        }
+
+        "clear_cache" => {
+            st.core.cache.clear_all().map_err(|e| e.to_string())?;
+            to_json(json!({ "ok": true }))
+        }
+
+        "clear_all_books" => {
+            st.core.library.clear_all_books().map_err(|e| e.to_string())?;
+            to_json(json!({ "ok": true }))
+        }
+
+        "set_cover_from_page" => {
+            let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?;
+            let page = payload.get("page").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let book = st
+                .core
+                .library
+                .get_book(book_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("book not found")?;
+            let session = get_or_open_local_session(&st, book_id, Path::new(&book.source_path))?;
+            let raw = session.read_page_bytes(page).map_err(|e| e.to_string())?;
+            let (thumb, _) = maai_core::pipeline::transcode_resized(&raw, 420, 600, "jpeg", 84)
+                .map_err(|e| e.to_string())?;
+            let rev = st.core.library.write_cover_bytes(book_id, &thumb)?;
+            st.core.library.update_comics_cover_meta(&[book_id.to_string()], Some(book_id), rev)?;
+            to_json(json!({ "rev": rev }))
+        }
+
+        "import_backup" => {
+            let Some(path) = rfd::FileDialog::new()
+                .add_filter("JSON 备份", &["json"])
+                .pick_file()
+            else {
+                return to_json(json!({ "cancelled": true }));
+            };
+            let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取备份失败：{e}"))?;
+            let (books, bookmarks) = st
+                .core
+                .library
+                .import_backup_json(&raw)
+                .map_err(|e| e.to_string())?;
+            rebuild_watchers(&st);
+            to_json(json!({ "cancelled": false, "books": books, "bookmarks": bookmarks }))
+        }
+
+        "save_reader_settings" => {
+            let s = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+            st.core
+                .library
+                .set_setting("reader_settings", &s)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "ok": true }))
+        }
+
+        "save_library_prefs" => {
+            let s = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+            st.core
+                .library
+                .set_setting("library_prefs", &s)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "ok": true }))
+        }
+
+        "update_book_layout" => {
+            let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?;
+            let read_dir = payload.get("readDirection").and_then(Value::as_str);
+            let spread_offset = payload.get("spreadOffset").and_then(Value::as_i64).map(|v| v as i32);
+            let auto_spread = payload.get("autoSpread").and_then(Value::as_bool);
+            st.core
+                .library
+                .update_book_layout(book_id, read_dir, spread_offset, auto_spread)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "ok": true }))
+        }
+
+        "batch_update_books" => {
+            let ids: Vec<String> = payload
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let series = payload.get("series").and_then(Value::as_str);
+            let author = payload.get("author").and_then(Value::as_str);
+            let add_tags: Vec<String> = payload
+                .get("addTags")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let remove_tags: Vec<String> = payload
+                .get("removeTags")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            let updated = st
+                .core
+                .library
+                .batch_update_books(&ids, series, author, &add_tags, &remove_tags)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "updated": updated }))
+        }
+
+        "batch_delete_books" => {
+            let ids: Vec<String> = payload
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            for id in &ids {
+                st.core.evict_local_session(id);
+            }
+            let deleted = st
+                .core
+                .library
+                .batch_delete_books(&ids)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "deleted": deleted }))
+        }
+
+        "organize_files" => {
+            let ops: Vec<OrganizeOp> = serde_json::from_value(
+                payload.get("ops").cloned().unwrap_or_else(|| json!([])),
+            )
+            .map_err(|e| format!("invalid organize ops: {e}"))?;
+            let results = st.rt.block_on(maai_core::organize::execute_library_organize(
+                ops,
+                Some(true),
+                None,
+            ))?;
+            for item in &results {
+                if item.ok {
+                    st.core.evict_local_session(&item.comic_id);
+                    let _ = st
+                        .core
+                        .library
+                        .update_book_source_path(&item.comic_id, &item.new_path);
+                }
+            }
+            to_json(results)
+        }
+
+        "write_comic_info" => {
+            let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?;
+            let book = st
+                .core
+                .library
+                .get_book(book_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("book not found")?;
+            let meta = ComicInfoMeta {
+                title: Some(book.title.clone()),
+                series: book.series.clone(),
+                writer: book.author.clone(),
+                penciller: None,
+                summary: book.summary.clone(),
+                genre: None,
+                tags: if book.tags.is_empty() {
+                    None
+                } else {
+                    Some(book.tags.join(", "))
+                },
+                year: book.year,
+                number: None,
+                language_iso: None,
+                page_count: if book.page_count > 0 {
+                    Some(book.page_count)
+                } else {
+                    None
+                },
+                manga: Some(if book.read_direction == "ltr" {
+                    "No".into()
+                } else {
+                    "YesAndRightToLeft".into()
+                }),
+            };
+            let out_path = maai_core::comic_info::write_comic_info(book.source_path, meta)?;
+            to_json(json!({ "path": out_path }))
+        }
+
+        "reveal_in_explorer" => {
+            let raw_path = payload.get("path").and_then(Value::as_str).ok_or("missing path")?;
+            let p = Path::new(raw_path);
+            if !p.exists() {
+                return Err("源文件或目录不存在".into());
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let win_path = raw_path.replace('/', "\\");
+                if p.is_dir() {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(&win_path)
+                        .spawn();
+                } else {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(format!("/select,{win_path}"))
+                        .spawn();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("open").args(["-R", raw_path]).spawn();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let dir = p.parent().unwrap_or(p);
+                let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+            }
+            to_json(json!({ "ok": true }))
+        }
+
+        "add_watched_folder" => {
+            let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+                return to_json(json!({ "cancelled": true }));
+            };
+            let dir_str = dir.to_string_lossy().to_string();
+            let mut folders = load_watched_folders(&st.core);
+            if !folders.iter().any(|f| f.eq_ignore_ascii_case(&dir_str)) {
+                folders.push(dir_str.clone());
+                let s = serde_json::to_string(&folders).map_err(|e| e.to_string())?;
+                st.core
+                    .library
+                    .set_setting("watched_folders", &s)
+                    .map_err(|e| e.to_string())?;
+                rebuild_watchers(&st);
+            }
+            let imported = st
+                .core
+                .library
+                .import_local_path(&dir)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({
+                "cancelled": false,
+                "folders": folders,
+                "importedCount": imported.len(),
+            }))
+        }
+
+        "remove_watched_folder" => {
+            let target = payload.get("path").and_then(Value::as_str).ok_or("missing path")?;
+            let mut folders = load_watched_folders(&st.core);
+            folders.retain(|f| !f.eq_ignore_ascii_case(target));
+            let s = serde_json::to_string(&folders).map_err(|e| e.to_string())?;
+            st.core
+                .library
+                .set_setting("watched_folders", &s)
+                .map_err(|e| e.to_string())?;
+            rebuild_watchers(&st);
+            to_json(json!({ "folders": folders }))
+        }
+
+        "rescan_watched_folders" => {
+            let folders = load_watched_folders(&st.core);
+            let mut total = 0usize;
+            for dir in &folders {
+                let p = Path::new(dir);
+                if p.exists() {
+                    if let Ok(list) = st.core.library.import_local_path(p) {
+                        total += list.len();
+                    }
+                }
+            }
+            to_json(json!({ "importedCount": total }))
+        }
+
+        "prewarm_pages" => {
+            let book_id = payload.get("bookId").and_then(Value::as_str).unwrap_or("").to_string();
+            let remote_sid = payload.get("remoteSessionId").and_then(Value::as_str).map(str::to_string);
+            let pages: Vec<usize> = payload
+                .get("pages")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_u64).map(|n| n as usize).collect())
+                .unwrap_or_default();
+            let auto_crop = payload.get("autoCrop").and_then(Value::as_bool).unwrap_or(false);
+            let sharpen = payload.get("sharpen").and_then(Value::as_bool).unwrap_or(false);
+            let sharp_strength = if sharpen {
+                payload.get("sharpenStrength").and_then(Value::as_f64).unwrap_or(1.0) as f32
+            } else {
+                0.0
+            };
+            let sharp_radius = payload.get("sharpenRadius").and_then(Value::as_u64).unwrap_or(1).clamp(1, 3) as u32;
+            let sharp_threshold = payload.get("sharpenThreshold").and_then(Value::as_u64).unwrap_or(6).min(40) as u8;
+
+            if (!book_id.is_empty() || remote_sid.is_some()) && !pages.is_empty() {
+                let epoch = st.prewarm_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let st_clone = Arc::clone(&st);
+                let sem = Arc::clone(&st.prewarm_sem);
+                st.rt.spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
+                    if st_clone.prewarm_gen.load(Ordering::SeqCst) != epoch {
+                        return;
+                    }
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let (session, is_pdf) = if let Some(sid) = remote_sid.as_deref() {
+                            match st_clone.core.get_remote_session(sid) {
+                                Some(s) => (s, false),
+                                None => return,
+                            }
+                        } else {
+                            let Ok(Some(book)) = st_clone.core.library.get_book(&book_id) else {
+                                return;
+                            };
+                            let Ok(s) = get_or_open_local_session(
+                                &st_clone,
+                                &book_id,
+                                Path::new(&book.source_path),
+                            ) else {
+                                return;
+                            };
+                            (s, book.format.eq_ignore_ascii_case("pdf"))
+                        };
+
+                        let total = session.page_count();
+                        let needs_enhance = auto_crop || sharp_strength > 0.02;
+                        let cap = if is_pdf || needs_enhance { 2 } else { 4 };
+                        for idx in pages.into_iter().take(cap) {
+                            if st_clone.prewarm_gen.load(Ordering::SeqCst) != epoch {
+                                break;
+                            }
+                            if idx >= total {
+                                continue;
+                            }
+                            let Ok(raw) = session.read_page_bytes(idx) else {
+                                continue;
+                            };
+                            if needs_enhance {
+                                let sharp_key = (sharp_strength.clamp(0.0, 3.5) * 100.0).round() as u32;
+                                let cache_name = format!(
+                                    "srv-p{idx}-w0-c{}-s{sharp_key}-r{sharp_radius}-t{sharp_threshold}-jpeg.bin",
+                                    if auto_crop { 1 } else { 0 }
+                                );
+                                let ram_key = format!("{}:{cache_name}", session.book_key);
+                                if st_clone.core.cache.get_encoded(&ram_key).is_none()
+                                    && st_clone.core.cache.read_disk(&session.book_key, &cache_name).is_none()
+                                {
+                                    if let Ok((out, _)) = transcode_enhanced(
+                                        &raw,
+                                        0,
+                                        8192,
+                                        auto_crop,
+                                        sharp_strength.clamp(0.0, 3.5),
+                                        sharp_radius,
+                                        sharp_threshold,
+                                        "jpeg",
+                                        90,
+                                    ) {
+                                        let _ = st_clone.core.cache.write_disk(&session.book_key, &cache_name, &out);
+                                        st_clone.core.cache.put_encoded(ram_key, Arc::from(out));
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                });
+            }
+            to_json(json!({ "ok": true }))
+        }
+
+        "scrape_missing_covers" => {
+            let groups = payload
+                .get("groups")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut matched = 0usize;
+            let total = groups.len();
+            for g in groups {
+                let name = g.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                let book_ids: Vec<String> = g
+                    .get("bookIds")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                if name.is_empty() || book_ids.is_empty() {
+                    continue;
+                }
+                if let Ok(candidates) = st
+                    .rt
+                    .block_on(maai_core::metadata::search_manga_metadata(
+                        name.to_string(),
+                        "bangumi".to_string(),
+                    ))
+                {
+                    if let Some(cover_url) = candidates.into_iter().find_map(|c| c.cover_url) {
+                        let cover_id = format!("series-{}", book_ids[0]);
+                        if st
+                            .rt
+                            .block_on(maai_core::metadata::save_metadata_cover_for_comics(
+                                &st.core.library,
+                                cover_url,
+                                cover_id,
+                                book_ids,
+                            ))
+                            .is_ok()
+                        {
+                            matched += 1;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(320));
+            }
+            to_json(json!({ "matched": matched, "total": total }))
+        }
+
+        _ => Err(format!("unknown action: {action}")),
+    }
+}
+
+fn to_json<T: serde::Serialize>(value: T) -> Result<String, String> {
+    serde_json::to_string(&value).map_err(|e| e.to_string())
+}

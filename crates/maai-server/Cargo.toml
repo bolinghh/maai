@@ -1,0 +1,23 @@
+[package]
+name = "maai-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "maai-server"
+path = "src/main.rs"
+
+[dependencies]
+maai-core = { path = "../maai-core", default-features = false, features = ["rar", "sevenz", "remote-webdav", "remote-lan", "metadata"] }
+axum.workspace = true
+tower-http.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+mdns-sd.workspace = true
+parking_lot.workspace = true
+uuid.workspace = true
+moka.workspace = true

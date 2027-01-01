@@ -1,0 +1,313 @@
+use std::{
+    io,
+    sync::Arc,
+    time::Duration,
+};
+
+use quick_xml::{events::Event, Reader};
+use reqwest::{
+    header::{CONTENT_LENGTH, RANGE},
+    Method,
+};
+use url::Url;
+
+use crate::{
+    error::{MaaiError, Result},
+    remote::RemoteEntry,
+    source::{BlockCachedSource, RandomAccessRead},
+};
+
+/// WebDAV client supporting PROPFIND directory listing and HTTP Range random-access reads.
+#[derive(Clone)]
+pub struct WebDavClient {
+    http: reqwest::Client,
+    base_url: Url,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+impl WebDavClient {
+    pub fn new(base_url: &str, username: Option<String>, password: Option<String>) -> Result<Self> {
+        let normalized = if base_url.ends_with('/') {
+            base_url.to_string()
+        } else {
+            format!("{base_url}/")
+        };
+        let url = Url::parse(&normalized)
+            .map_err(|e| MaaiError::Remote(format!("invalid WebDAV URL: {e}")))?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .user_agent("MaaiReader/0.2")
+            .build()
+            .map_err(|e| MaaiError::Remote(e.to_string()))?;
+        Ok(Self {
+            http,
+            base_url: url,
+            username,
+            password,
+        })
+    }
+
+    fn resolve_url(&self, rel_path: &str) -> Result<Url> {
+        let trimmed = rel_path.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return Ok(self.base_url.clone());
+        }
+        self.base_url
+            .join(trimmed)
+            .map_err(|e| MaaiError::Remote(format!("invalid WebDAV path: {e}")))
+    }
+
+    fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match (&self.username, &self.password) {
+            (Some(u), p) if !u.is_empty() => req.basic_auth(u, p.as_deref()),
+            _ => req,
+        }
+    }
+
+    /// List files and folders under `rel_path` via WebDAV `PROPFIND (Depth: 1)`.
+    pub async fn list_dir(&self, rel_path: &str) -> Result<Vec<RemoteEntry>> {
+        let url = self.resolve_url(rel_path)?;
+        let method = Method::from_bytes(b"PROPFIND")
+            .map_err(|e| MaaiError::Remote(e.to_string()))?;
+        let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop>
+    <d:resourcetype/>
+    <d:getcontentlength/>
+  </d:prop>
+</d:propfind>"#;
+        let resp = self
+            .auth(
+                self.http
+                    .request(method, url.clone())
+                    .header("Depth", "1")
+                    .header("Content-Type", "application/xml; charset=utf-8")
+                    .body(body),
+            )
+            .send()
+            .await
+            .map_err(|e| MaaiError::Remote(format!("WebDAV PROPFIND failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(MaaiError::Remote(format!(
+                "WebDAV PROPFIND returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let xml = resp
+            .text()
+            .await
+            .map_err(|e| MaaiError::Remote(e.to_string()))?;
+        Ok(parse_propfind_xml(&xml, url.path()))
+    }
+
+    /// Open a remote file as a block-cached `RandomAccessRead` using HTTP `Range` requests.
+    /// Opening a 200 MB remote CBZ only transfers ~64 KB to parse its Central Directory!
+    pub async fn open_range_source(&self, rel_path: &str) -> Result<Arc<dyn RandomAccessRead>> {
+        let url = self.resolve_url(rel_path)?;
+        let resp = self
+            .auth(self.http.head(url.clone()))
+            .send()
+            .await
+            .map_err(|e| MaaiError::Remote(format!("WebDAV HEAD failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(MaaiError::Remote(format!(
+                "WebDAV HEAD returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let len = resp
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| MaaiError::Remote("WebDAV server did not return Content-Length".into()))?;
+
+        let raw = WebDavRangeSource {
+            http: self.http.clone(),
+            url,
+            username: self.username.clone(),
+            password: self.password.clone(),
+            len,
+            rt: tokio::runtime::Handle::current(),
+        };
+        // 128 KB blocks, 16 MB block cache per open remote file
+        Ok(Arc::new(BlockCachedSource::new(
+            raw,
+            128 * 1024,
+            16 * 1024 * 1024,
+        )))
+    }
+}
+
+struct WebDavRangeSource {
+    http: reqwest::Client,
+    url: Url,
+    username: Option<String>,
+    password: Option<String>,
+    len: u64,
+    rt: tokio::runtime::Handle,
+}
+
+impl RandomAccessRead for WebDavRangeSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if offset >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let end = (offset + buf.len() as u64 - 1).min(self.len - 1);
+        let range_header = format!("bytes={offset}-{end}");
+        let http = self.http.clone();
+        let url = self.url.clone();
+        let user = self.username.clone();
+        let pass = self.password.clone();
+
+        let bytes = tokio::task::block_in_place(|| {
+            self.rt.block_on(async move {
+                let mut req = http.get(url).header(RANGE, range_header);
+                if let Some(u) = user.filter(|s| !s.is_empty()) {
+                    req = req.basic_auth(u, pass);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                if !resp.status().is_success() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("WebDAV Range HTTP {}", resp.status()),
+                    ));
+                }
+                resp.bytes()
+                    .await
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
+            })
+        })?;
+
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+}
+
+fn parse_propfind_xml(xml: &str, request_path: &str) -> Vec<RemoteEntry> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut entries = Vec::new();
+
+    let mut in_response = false;
+    let mut current_tag = String::new();
+    let mut href = String::new();
+    let mut is_dir = false;
+    let mut size = 0u64;
+
+    let req_norm = request_path.trim_end_matches('/');
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                if local == "response" {
+                    in_response = true;
+                    href.clear();
+                    is_dir = false;
+                    size = 0;
+                } else if in_response {
+                    if local == "collection" {
+                        is_dir = true;
+                    }
+                    current_tag = local;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                if in_response && local == "collection" {
+                    is_dir = true;
+                }
+            }
+            Ok(Event::Text(t)) if in_response => {
+                if let Ok(text) = t.unescape() {
+                    match current_tag.as_str() {
+                        "href" => href.push_str(text.trim()),
+                        "getcontentlength" => {
+                            if let Ok(v) = text.trim().parse::<u64>() {
+                                size = v;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_ascii_lowercase();
+                if local == "response" && in_response {
+                    in_response = false;
+                    let path_only = Url::parse(&href)
+                        .map(|u| u.path().to_string())
+                        .unwrap_or_else(|_| href.clone());
+                    let norm = path_only.trim_end_matches('/');
+                    if !norm.is_empty() && norm != req_norm {
+                        let name = norm
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(norm)
+                            .to_string();
+                        let decoded_name = percent_decode_utf8(&name);
+                        entries.push(RemoteEntry {
+                            name: decoded_name,
+                            path: path_only,
+                            is_dir,
+                            size,
+                        });
+                    }
+                } else {
+                    current_tag.clear();
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| natord::compare(&a.name, &b.name))
+    });
+    entries
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}

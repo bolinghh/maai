@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/maai-core",
+    "crates/maai-server",
+    "crates/maai-ffi",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.82"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+maai-core = { path = "crates/maai-core" }
+maai-server = { path = "crates/maai-server" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "net", "io-util", "fs", "signal"] }
+rayon = "1.12"
+moka = { version = "0.12", features = ["sync"] }
+parking_lot = "0.12"
+rusqlite = { version = "0.32", features = ["bundled"] }
+zip = { version = "2.4", default-features = false, features = ["deflate", "deflate64", "bzip2", "zstd", "aes-crypto"] }
+unrar = "0.5.8"
+sevenz-rust = { version = "0.6.1", default-features = false, features = ["bzip2", "zstd", "compress", "aes256"] }
+quick-xml = "0.36"
+natord = "1.0"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+zune-jpeg = "0.5"
+imagesize = "0.15"
+fast_image_resize = { version = "6", features = ["image"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "system-proxy"] }
+axum = { version = "0.8", features = ["macros"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+mdns-sd = "0.13"
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+flate2 = "1"
+notify = "6.1"
+smb = "0.13"
+futures-util = "0.3"
+uniffi = "0.29"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = true
+
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 2
+strip = false

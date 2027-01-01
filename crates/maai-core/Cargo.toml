@@ -1,0 +1,41 @@
+[package]
+name = "maai-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["rar", "sevenz", "remote-webdav", "remote-smb", "remote-lan", "metadata"]
+rar = ["dep:unrar"]
+sevenz = ["dep:sevenz-rust"]
+remote-webdav = ["dep:reqwest"]
+remote-smb = ["dep:smb", "dep:futures-util"]
+remote-lan = ["dep:reqwest"]
+metadata = ["dep:reqwest"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+rayon.workspace = true
+moka.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+natord.workspace = true
+image.workspace = true
+zune-jpeg.workspace = true
+imagesize.workspace = true
+fast_image_resize.workspace = true
+flate2.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+unrar = { workspace = true, optional = true }
+sevenz-rust = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+smb = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }

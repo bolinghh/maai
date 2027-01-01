@@ -1,0 +1,796 @@
+import { cleanup, computed, effect, keymap, mount, Scroll, signal, Text, View } from "nsh";
+import { Input } from "nsh/base";
+import { Window } from "nsh/desktop";
+import type {
+  ActiveReaderSession,
+  BookRecord,
+  BookmarkRecord,
+  BootstrapResponse,
+  LanStatus,
+  LibraryPrefs,
+  PageMeta,
+  PaletteId,
+  ReaderSettings,
+  RemoteSourceConfig,
+} from "./src/types";
+import { callNative, DEFAULT_LIBRARY_PREFS, DEFAULT_READER_SETTINGS } from "./src/types";
+import {
+  focusRingStyle,
+  FONT_SANS,
+  MOTION_INTERACTIVE,
+  resolveTheme,
+  TABULAR_NUMS,
+  type ThemeTokens,
+} from "./src/theme";
+import { groupIntoSeries } from "./src/series";
+import { MaaiIcon, type IconName } from "./src/Icons";
+import { LibraryView } from "./src/LibraryView";
+import { ReaderView } from "./src/ReaderView";
+
+type ToastTone = "default" | "success" | "danger";
+
+interface CmdEntry {
+  key: string;
+  kind: "book" | "action";
+  title: string;
+  subtitle: string;
+  meta: string;
+  icon: IconName;
+  run: () => void;
+}
+
+function App() {
+  const localBaseUrl = signal("");
+  const books = signal<BookRecord[]>([]);
+  const allBookmarks = signal<BookmarkRecord[]>([]);
+  const remoteSources = signal<RemoteSourceConfig[]>([]);
+  const watchedFolders = signal<string[]>([]);
+  const readerSettings = signal<ReaderSettings>({ ...DEFAULT_READER_SETTINGS });
+  const libraryPrefs = signal<LibraryPrefs>({ ...DEFAULT_LIBRARY_PREFS });
+  const themeDark = signal(false);
+  const themePalette = signal<PaletteId>("washi");
+  const lan = signal<LanStatus>({ running: false });
+  const importing = signal(false);
+  const activeSession = signal<ActiveReaderSession | null>(null);
+  const toastText = signal("");
+  const toastTone = signal<ToastTone>("default");
+
+  // Ctrl+K Global Command Palette
+  const cmdOpen = signal(false);
+  const cmdQuery = signal("");
+  const cmdSelectedIdx = signal(0);
+
+  const theme = computed(() => resolveTheme(themeDark(), themePalette()));
+
+  let toastTimer: number | undefined;
+  const showToast = (msg: string, tone?: ToastTone) => {
+    const inferred: ToastTone =
+      tone ??
+      (/失败|错误|无效/.test(msg)
+        ? "danger"
+        : /已保存|已完成|已开启|已导入|已恢复|已写回|已添加|扫描完成|刮削完成|整理完成|已还原|已撤销|已设为/.test(msg)
+        ? "success"
+        : "default");
+    toastText.set(msg);
+    toastTone.set(inferred);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastText.set(""), 2600);
+  };
+  cleanup(() => clearTimeout(toastTimer));
+
+  const refreshLibrary = async () => {
+    const [list, bms] = await Promise.all([
+      callNative<BookRecord[]>("list_books"),
+      callNative<BookmarkRecord[]>("list_all_bookmarks").catch(() => [] as BookmarkRecord[]),
+    ]);
+    books.set(list);
+    allBookmarks.set(bms);
+  };
+
+  // Async bootstrap off UI thread
+  const hydrateBootstrap = (res: BootstrapResponse) => {
+    localBaseUrl.set(res.localBaseUrl);
+    books.set(res.books);
+    allBookmarks.set(res.bookmarks ?? []);
+    remoteSources.set(res.remoteSources);
+    watchedFolders.set(res.watchedFolders ?? []);
+    readerSettings.set({ ...DEFAULT_READER_SETTINGS, ...(res.readerSettings ?? {}) });
+    libraryPrefs.set({ ...DEFAULT_LIBRARY_PREFS, ...(res.libraryPrefs ?? {}) });
+    themeDark.set(res.themeDark);
+    themePalette.set(res.themePalette || "washi");
+    lan.set(res.lan);
+  };
+
+  void callNative<BootstrapResponse>("bootstrap")
+    .then(hydrateBootstrap)
+    .catch((err) => showToast(`初始化失败：${String(err)}`, "danger"));
+
+  // Poll watched folder background auto-imports when on library screen
+  let watchPollTimer: number | undefined;
+  effect(() => {
+    clearInterval(watchPollTimer);
+    if (activeSession() || watchedFolders().length === 0) return;
+    watchPollTimer = setInterval(() => {
+      void callNative<{ dirty: boolean }>("poll_watch_events")
+        .then((res) => {
+          if (res.dirty) {
+            void refreshLibrary().then(() => showToast("监听目录发现新漫画，已自动更新书架", "success"));
+          }
+        })
+        .catch(() => {});
+    }, 2800);
+  });
+  cleanup(() => clearInterval(watchPollTimer));
+
+  const setTheme = (dark: boolean, palette: PaletteId) => {
+    themeDark.set(dark);
+    themePalette.set(palette);
+    void callNative("set_theme", { dark, palette }).catch(() => {});
+  };
+
+  const updateReaderSettings = (patch: Partial<ReaderSettings>) => {
+    const merged: ReaderSettings = { ...readerSettings(), ...patch };
+    readerSettings.set(merged);
+    void callNative("save_reader_settings", merged as unknown as Record<string, unknown>).catch(() => {});
+  };
+
+  const updateLibraryPrefs = (patch: Partial<LibraryPrefs>) => {
+    const merged: LibraryPrefs = { ...libraryPrefs(), ...patch };
+    libraryPrefs.set(merged);
+    void callNative("save_library_prefs", merged as unknown as Record<string, unknown>).catch(() => {});
+  };
+
+  const findSiblingsFor = (book: BookRecord): BookRecord[] => {
+    const groups = groupIntoSeries(books(), "title");
+    for (const g of groups) {
+      if (g.books.some((b) => b.id === book.id)) {
+        return g.books;
+      }
+    }
+    return [book];
+  };
+
+  const openBook = async (
+    book: BookRecord,
+    opts?: { initialPage?: number; startAtEnd?: boolean },
+  ) => {
+    try {
+      const res = await callNative<{
+        book: BookRecord;
+        pages: PageMeta[];
+        pageCount: number;
+        bookmarks: BookmarkRecord[];
+        baseUrl: string;
+      }>("open_book", { bookId: book.id });
+
+      const maxPage = Math.max(0, res.pageCount - 1);
+      const initialPage =
+        opts?.initialPage !== undefined
+          ? Math.max(0, Math.min(opts.initialPage, maxPage))
+          : opts?.startAtEnd
+          ? maxPage
+          : Math.min(res.book.currentPage, maxPage);
+
+      activeSession.set({
+        book: res.book,
+        bookId: res.book.id,
+        title: res.book.title,
+        pages: res.pages,
+        pageCount: res.pageCount,
+        baseUrl: res.baseUrl,
+        initialPage,
+        initialScrollOffset: opts?.initialPage !== undefined || opts?.startAtEnd ? 0 : res.book.scrollOffset,
+        rtl: res.book.readDirection !== "ltr",
+        bookmarks: res.bookmarks,
+        siblings: findSiblingsFor(res.book),
+      });
+    } catch (err) {
+      showToast(`打开失败：${String(err)}`, "danger");
+    }
+  };
+
+  const openRemoteBook = async (sourceId: string, path: string) => {
+    showToast("正在连接远端漫画...");
+    try {
+      const res = await callNative<{
+        title: string;
+        bookId?: string;
+        remoteSessionId?: string;
+        pages: PageMeta[];
+        pageCount: number;
+        baseUrl?: string;
+        token?: string;
+      }>("open_remote_book", { sourceId, path });
+      if (res.baseUrl && (res.bookId || res.remoteSessionId)) {
+        activeSession.set({
+          bookId: res.bookId ?? res.remoteSessionId!,
+          remoteSessionId: res.remoteSessionId,
+          title: res.title,
+          pages: res.pages,
+          pageCount: res.pageCount,
+          baseUrl: res.baseUrl,
+          token: res.token,
+          initialPage: 0,
+          initialScrollOffset: 0,
+          rtl: true,
+          bookmarks: [],
+        });
+      } else {
+        showToast("远端书目返回数据不完整，无法打开", "danger");
+      }
+    } catch (err) {
+      showToast(`远端打开失败：${String(err)}`, "danger");
+    }
+  };
+
+  const importFiles = async () => {
+    if (importing()) return;
+    importing.set(true);
+    try {
+      const res = await callNative<{ cancelled: boolean; imported: BookRecord[] }>(
+        "pick_and_import_file"
+      );
+      if (!res.cancelled) {
+        await refreshLibrary();
+        if (res.imported.length === 1) {
+          void openBook(res.imported[0]!);
+        } else if (res.imported.length > 1) {
+          showToast(`已导入 ${res.imported.length} 本漫画`, "success");
+        }
+      }
+    } catch (err) {
+      showToast(`导入失败：${String(err)}`, "danger");
+    } finally {
+      importing.set(false);
+    }
+  };
+
+  const importFolder = async () => {
+    if (importing()) return;
+    importing.set(true);
+    showToast("正在后台扫描漫画目录...");
+    try {
+      const res = await callNative<{ cancelled: boolean; imported: BookRecord[] }>(
+        "pick_and_import_folder"
+      );
+      if (!res.cancelled) {
+        await refreshLibrary();
+        showToast(`扫描完成，共导入 ${res.imported.length} 本漫画`, "success");
+      }
+    } catch (err) {
+      showToast(`目录导入失败：${String(err)}`, "danger");
+    } finally {
+      importing.set(false);
+    }
+  };
+
+  const importPaths = async (paths: string[]) => {
+    if (importing() || paths.length === 0) return;
+    importing.set(true);
+    showToast(`正在导入拖入的 ${paths.length} 个项目...`);
+    try {
+      const res = await callNative<{ imported: BookRecord[] }>("import_paths", { paths });
+      await refreshLibrary();
+      if (res.imported.length === 0) {
+        showToast("未发现支持的漫画文件或图片目录");
+      } else if (res.imported.length === 1) {
+        showToast(`已导入《${res.imported[0]!.title}》`, "success");
+      } else {
+        showToast(`拖拽导入完成，共导入 ${res.imported.length} 本漫画`, "success");
+      }
+    } catch (err) {
+      showToast(`拖拽导入失败：${String(err)}`, "danger");
+    } finally {
+      importing.set(false);
+    }
+  };
+
+  const toggleLan = async (enable: boolean) => {
+    try {
+      const res = await callNative<LanStatus>("toggle_lan_share", { enable });
+      lan.set(res);
+      showToast(res.running ? `局域网共享已开启（端口 ${res.port}）` : "已关闭局域网共享", res.running ? "success" : "default");
+    } catch (err) {
+      showToast(`局域网服务启动失败：${String(err)}`, "danger");
+    }
+  };
+
+  const openCommandPalette = () => {
+    cmdQuery.set("");
+    cmdSelectedIdx.set(0);
+    cmdOpen.set(true);
+  };
+
+  // Global Ctrl+K toggle
+  const unbindCmdK = keymap.bind("mod+k", () => {
+    if (cmdOpen()) {
+      cmdOpen.set(false);
+    } else {
+      openCommandPalette();
+    }
+  });
+  cleanup(unbindCmdK);
+
+  const cmdEntries = computed<CmdEntry[]>(() => {
+    const q = cmdQuery().trim().toLowerCase();
+    const bookMatches: CmdEntry[] = books()
+      .filter(
+        (b) =>
+          !q ||
+          b.title.toLowerCase().includes(q) ||
+          (b.series?.toLowerCase().includes(q) ?? false) ||
+          (b.author?.toLowerCase().includes(q) ?? false) ||
+          b.tags.some((tg) => tg.toLowerCase().includes(q))
+      )
+      .slice(0, 12)
+      .map((b) => ({
+        key: `book-${b.id}`,
+        kind: "book",
+        title: b.title,
+        subtitle: [b.series, b.author].filter(Boolean).join(" · ") || b.sourcePath,
+        meta: b.pageCount > 0 && b.lastReadAt > 0 ? `${b.currentPage + 1}/${b.pageCount}` : b.format.toUpperCase(),
+        icon: "book-open",
+        run: () => {
+          cmdOpen.set(false);
+          void openBook(b);
+        },
+      }));
+
+    const allQuickActions: CmdEntry[] = [
+      {
+        key: "act-import-file",
+        kind: "action",
+        title: "导入漫画文件",
+        subtitle: "选择本地 CBZ / RAR / 7z / EPUB / PDF",
+        meta: "操作",
+        icon: "plus",
+        run: () => {
+          cmdOpen.set(false);
+          void importFiles();
+        },
+      },
+      {
+        key: "act-import-folder",
+        kind: "action",
+        title: "导入本地文件夹",
+        subtitle: "批量扫描目录中的漫画压缩包与图片集",
+        meta: "操作",
+        icon: "folder-plus",
+        run: () => {
+          cmdOpen.set(false);
+          void importFolder();
+        },
+      },
+      {
+        key: "act-theme",
+        kind: "action",
+        title: themeDark() ? "切换至日间和纸模式" : "切换至暗色护眼模式",
+        subtitle: "切换全局界面明暗主题",
+        meta: "外观",
+        icon: themeDark() ? "sun" : "moon",
+        run: () => {
+          setTheme(!themeDark(), themePalette());
+          cmdOpen.set(false);
+        },
+      },
+      {
+        key: "act-lan",
+        kind: "action",
+        title: lan().running ? "关闭局域网共享" : "开启局域网共享",
+        subtitle: lan().running ? `正在广播（端口 ${lan().port}）` : "允许手机 / 平板在同一 Wi-Fi 下直连书库",
+        meta: "网络",
+        icon: "wifi",
+        run: () => {
+          cmdOpen.set(false);
+          void toggleLan(!lan().running);
+        },
+      },
+    ];
+    const quickActions = allQuickActions.filter(
+      (a) => !q || a.title.toLowerCase().includes(q) || a.subtitle.toLowerCase().includes(q)
+    );
+
+    return [...bookMatches, ...quickActions];
+  });
+
+  // Clamp selection index whenever query/matches change
+  effect(() => {
+    const len = cmdEntries().length;
+    if (len === 0) {
+      if (cmdSelectedIdx() !== 0) cmdSelectedIdx.set(0);
+    } else if (cmdSelectedIdx() >= len) {
+      cmdSelectedIdx.set(0);
+    }
+  });
+
+  // Dynamic keyboard bindings ONLY while Command Palette is open (newest wins over Library/Reader)
+  let unbindPaletteKeys: Array<() => void> = [];
+  effect(() => {
+    unbindPaletteKeys.forEach((u) => u());
+    unbindPaletteKeys = [];
+    if (!cmdOpen()) return;
+    unbindPaletteKeys = [
+      keymap.bind("escape", () => cmdOpen.set(false), { overFocused: true }),
+      keymap.bind(
+        "down",
+        () => {
+          const len = cmdEntries().length;
+          if (len > 0) cmdSelectedIdx.set((cmdSelectedIdx() + 1) % len);
+        },
+        { overFocused: true }
+      ),
+      keymap.bind(
+        "up",
+        () => {
+          const len = cmdEntries().length;
+          if (len > 0) cmdSelectedIdx.set((cmdSelectedIdx() - 1 + len) % len);
+        },
+        { overFocused: true }
+      ),
+      keymap.bind(
+        "enter",
+        () => {
+          const target = cmdEntries()[cmdSelectedIdx()];
+          if (target) target.run();
+        },
+        { overFocused: true }
+      ),
+    ];
+  });
+  cleanup(() => unbindPaletteKeys.forEach((u) => u()));
+
+  const toastDotColor = computed(() => {
+    const t = theme();
+    if (toastTone() === "danger") return t.danger;
+    if (toastTone() === "success") return t.success;
+    return t.accent;
+  });
+
+  return (
+    <View style={{ flex: 1, backgroundColor: theme().canvas, position: "relative" }}>
+      <If when={activeSession()}>
+        {(sess) => (
+          <ReaderView
+            session={sess}
+            theme={theme}
+            readerSettings={readerSettings}
+            onUpdateReaderSettings={updateReaderSettings}
+            onOpenSibling={(b, startAtEnd) => void openBook(b, { startAtEnd })}
+            onBack={() => {
+              activeSession.set(null);
+              void refreshLibrary();
+            }}
+            onToast={showToast}
+          />
+        )}
+      </If>
+
+      <If when={!activeSession()}>
+        <LibraryView
+          theme={theme}
+          localBaseUrl={localBaseUrl}
+          books={books}
+          bookmarks={allBookmarks}
+          remoteSources={remoteSources}
+          watchedFolders={watchedFolders}
+          libraryPrefs={libraryPrefs}
+          lan={lan}
+          importing={importing}
+          onSetTheme={setTheme}
+          onUpdateLibraryPrefs={updateLibraryPrefs}
+          onWatchedFoldersChanged={(list) => watchedFolders.set(list)}
+          onRefresh={refreshLibrary}
+          onReloadAll={async () => {
+            const res = await callNative<BootstrapResponse>("bootstrap");
+            hydrateBootstrap(res);
+          }}
+          onOpenBook={(b, initialPage) =>
+            void openBook(b, initialPage !== undefined ? { initialPage } : undefined)
+          }
+          onOpenRemoteBook={(sid, p) => void openRemoteBook(sid, p)}
+          onImportFiles={() => void importFiles()}
+          onImportFolder={() => void importFolder()}
+          onImportPaths={(paths) => void importPaths(paths)}
+          onToggleLan={(en) => void toggleLan(en)}
+          onRemoteSourcesChanged={(list) => remoteSources.set(list)}
+          onOpenCommandPalette={openCommandPalette}
+          onToast={showToast}
+        />
+      </If>
+
+      {/* ==================== GLOBAL CTRL+K COMMAND PALETTE ==================== */}
+      <If when={cmdOpen()}>
+        <View
+          onPress={() => cmdOpen.set(false)}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: theme().scrim,
+            alignItems: "center",
+            paddingTop: 88,
+            paddingLeft: 24,
+            paddingRight: 24,
+          }}
+        >
+          <View
+            onPress={() => {}}
+            style={{
+              width: "100%",
+              maxWidth: 560,
+              height: 448,
+              borderRadius: 16,
+              backgroundColor: theme().surface1,
+              borderWidth: 1,
+              borderColor: theme().borderStrong,
+              boxShadow: theme().shadowOverlay,
+              overflow: "hidden",
+            }}
+          >
+            {/* Search Header */}
+            <View
+              style={{
+                padding: 12,
+                borderBottomWidth: 1,
+                borderColor: theme().borderHairline,
+              }}
+            >
+              <View
+                style={{
+                  height: 40,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme().border,
+                  backgroundColor: theme().surface2,
+                  paddingLeft: 12,
+                  paddingRight: 12,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <MaaiIcon name="search" size={16} color={theme().textMuted} />
+                <Input
+                  autoFocus
+                  value={cmdQuery()}
+                  onChange={(e) => {
+                    cmdQuery.set(e.value);
+                    cmdSelectedIdx.set(0);
+                  }}
+                  onSubmit={() => {
+                    const target = cmdEntries()[cmdSelectedIdx()];
+                    if (target) target.run();
+                  }}
+                  placeholder="搜索书名、系列、作者或快捷操作"
+                  style={{
+                    flex: 1,
+                    height: 36,
+                    borderWidth: 0,
+                    backgroundColor: "transparent",
+                    color: theme().textPrimary,
+                    fontSize: 14,
+                    fontFamily: FONT_SANS,
+                  }}
+                />
+              </View>
+            </View>
+
+            {/* Match List */}
+            <Scroll style={{ flex: 1 }}>
+              <View style={{ padding: 8, gap: 2 }}>
+                <If when={cmdEntries().length === 0}>
+                  <View style={{ paddingTop: 48, paddingBottom: 48, alignItems: "center", gap: 8 }}>
+                    <MaaiIcon name="search" size={24} color={theme().textMuted} />
+                    <Text style={{ fontSize: 13, color: theme().textSecondary, fontFamily: FONT_SANS }}>
+                      {`未找到与「${cmdQuery().trim()}」匹配的书目或操作`}
+                    </Text>
+                  </View>
+                </If>
+                <Each of={cmdEntries()} key={(entry) => entry.key}>
+                  {(entry, idx) => {
+                    const isSelected = () => idx() === cmdSelectedIdx();
+                    return (
+                      <View
+                        focusable
+                        focusVisibleStyle={focusRingStyle(theme())}
+                        onMouseEnter={() => cmdSelectedIdx.set(idx())}
+                        onPress={() => entry().run()}
+                        style={{
+                          ...MOTION_INTERACTIVE,
+                          minHeight: 44,
+                          paddingLeft: 12,
+                          paddingRight: 12,
+                          paddingTop: 8,
+                          paddingBottom: 8,
+                          borderRadius: 8,
+                          backgroundColor: isSelected() ? theme().surface2 : "transparent",
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 12,
+                        }}
+                      >
+                        <MaaiIcon
+                          name={entry().icon}
+                          size={16}
+                          hover={isSelected()}
+                          color={isSelected() ? theme().textPrimary : theme().textMuted}
+                        />
+                        <View style={{ flex: 1, gap: 2 }}>
+                          <Text
+                            style={{
+                              fontSize: 14,
+                              fontWeight: "500",
+                              color: theme().textPrimary,
+                              fontFamily: FONT_SANS,
+                              numberOfLines: 1,
+                              textOverflow: "ellipsis",
+                            }}
+                          >
+                            {entry().title}
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              color: theme().textMuted,
+                              fontFamily: FONT_SANS,
+                              numberOfLines: 1,
+                              textOverflow: "ellipsis",
+                            }}
+                          >
+                            {entry().subtitle}
+                          </Text>
+                        </View>
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: "500",
+                            color: isSelected() ? theme().accentText : theme().textMuted,
+                            fontFamily: FONT_SANS,
+                            fontVariant: TABULAR_NUMS,
+                          }}
+                        >
+                          {entry().meta}
+                        </Text>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            </Scroll>
+
+            {/* Keycap Footer */}
+            <View
+              style={{
+                height: 36,
+                paddingLeft: 16,
+                paddingRight: 16,
+                borderTopWidth: 1,
+                borderColor: theme().borderHairline,
+                backgroundColor: theme().canvas,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 16 }}>
+                <KeycapHint theme={theme} keys="↑↓" label="选择" />
+                <KeycapHint theme={theme} keys="Enter" label="打开" />
+                <KeycapHint theme={theme} keys="Esc" label="关闭" />
+              </View>
+              <Text
+                style={{
+                  fontSize: 12,
+                  color: theme().textMuted,
+                  fontFamily: FONT_SANS,
+                  fontVariant: TABULAR_NUMS,
+                }}
+              >
+                {`${cmdEntries().length} 项`}
+              </Text>
+            </View>
+          </View>
+        </View>
+      </If>
+
+      {/* ==================== TOAST NOTIFICATION (NON-OBSTRUCTIVE) ==================== */}
+      <If when={toastText()}>
+        <View
+          style={{
+            pointerEvents: "none",
+            position: "absolute",
+            top: activeSession() ? 80 : undefined,
+            bottom: activeSession() ? undefined : 24,
+            left: 24,
+            right: 24,
+            alignItems: "center",
+          }}
+        >
+          <View
+            style={{
+              paddingLeft: 16,
+              paddingRight: 16,
+              paddingTop: 10,
+              paddingBottom: 10,
+              borderRadius: 10,
+              backgroundColor: activeSession()
+                ? theme().hudBg
+                : theme().dark
+                ? theme().surface2
+                : "#18181b",
+              borderWidth: 1,
+              borderColor: activeSession()
+                ? theme().hudBorder
+                : theme().dark
+                ? theme().borderStrong
+                : "rgba(255,255,255,0.08)",
+              boxShadow: "0 8px 24px rgba(0,0,0,0.28)",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 10,
+            }}
+          >
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 3,
+                backgroundColor: toastDotColor(),
+              }}
+            />
+            <Text
+              style={{
+                fontSize: 13,
+                fontWeight: "500",
+                color: activeSession() ? theme().hudText : "#f4f4f5",
+                fontFamily: FONT_SANS,
+              }}
+            >
+              {toastText()}
+            </Text>
+          </View>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function KeycapHint(props: { theme: () => ThemeTokens; keys: string; label: string }) {
+  const t = () => props.theme();
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+      <View
+        style={{
+          height: 20,
+          paddingLeft: 6,
+          paddingRight: 6,
+          borderRadius: 4,
+          backgroundColor: t().surface2,
+          borderWidth: 1,
+          borderColor: t().border,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Text style={{ fontSize: 11, fontWeight: "500", color: t().textSecondary, fontFamily: FONT_SANS }}>
+          {props.keys}
+        </Text>
+      </View>
+      <Text style={{ fontSize: 12, color: t().textMuted, fontFamily: FONT_SANS }}>{props.label}</Text>
+    </View>
+  );
+}
+
+mount(() => (
+  <Window
+    id="main"
+    title="Maai · 间合"
+    titleBar={{ style: "hidden" }}
+    defaultSize={{ width: 1360, height: 860 }}
+    defaultPosition="center"
+    minSize={{ width: 880, height: 600 }}
+  >
+    {App}
+  </Window>
+));

@@ -1,52 +1,23 @@
-# Logs
-logs
-*.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-lerna-debug.log*
+# Rust
+/target
+**/target/
+**/*.rs.bk
 
-node_modules
-ocr/.venv/
-ocr/models/
-ocr/__pycache__/
-**/__pycache__/
-*.pyc
-.firecrawl/
-dist
-dist-ssr
-*.local
+# NSH build & generated cache
+apps/nsh/.nsh/
 
-# 本地构建 / 诊断产物
-dist-desktop/
-src-tauri/target/
-src-tauri/gen/
-public_root/pdfjs/
-.qa/
-.impeccable/review/
-.workbuddy/
+# Android / Gradle
+apps/android/.gradle/
+apps/android/.idea/
+apps/android/local.properties
+apps/android/**/build/
+apps/android/app/src/main/jniLibs/
+apps/android/app/src/main/java/uniffi/
+
+# Local test samples, runtime & caches
 testdata/
-/*preview.png
-.env
-.env.*
-!.env.example
-build-*.log
-dev.log
-diag_pdf*.mjs
-_ref_waifu2x.js
-rustup-*.log
-rustc-*.log
-_tree.log
-_next_check.log
-
-# Editor directories and files
-.vscode/*
-!.vscode/extensions.json
-.idea
+*.db
+*.db-wal
+*.db-shm
 .DS_Store
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
-*.sw?
+Thumbs.db

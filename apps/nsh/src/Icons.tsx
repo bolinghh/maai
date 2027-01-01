@@ -1,0 +1,140 @@
+import {
+  ArrowLeft,
+  ArrowLeftRight,
+  ArrowUp,
+  BookMarked,
+  BookOpen,
+  BookStack,
+  Bookmark,
+  ChartBar,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Columns2,
+  Command,
+  Contrast,
+  Download,
+  ExternalLink,
+  FileText,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  FolderUp,
+  Globe,
+  Grid,
+  HardDrive,
+  Image as ImageIcon,
+  Layers,
+  LineIcon,
+  List,
+  ListChecks,
+  Lock,
+  Maximize,
+  Minus,
+  Moon,
+  MoreHorizontal,
+  Palette,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RotateCcw,
+  RotateCw,
+  Search,
+  Server,
+  Settings,
+  Sliders,
+  Square,
+  Star,
+  Sun,
+  Tag,
+  Trash,
+  Undo,
+  Upload,
+  Wifi,
+  X,
+  ZoomIn,
+} from "kubai-icons-nsh/line";
+
+const ICON_MAP = {
+  "arrow-left": ArrowLeft,
+  "arrow-left-right": ArrowLeftRight,
+  "arrow-up": ArrowUp,
+  "book-marked": BookMarked,
+  "book-open": BookOpen,
+  books: BookStack,
+  bookmark: Bookmark,
+  "bar-chart": ChartBar,
+  check: Check,
+  "chevron-down": ChevronDown,
+  "chevron-left": ChevronLeft,
+  "chevron-right": ChevronRight,
+  clock: Clock,
+  "columns-2": Columns2,
+  command: Command,
+  contrast: Contrast,
+  download: Download,
+  "external-link": ExternalLink,
+  "file-text": FileText,
+  folder: Folder,
+  "folder-open": FolderOpen,
+  "folder-plus": FolderPlus,
+  "folder-up": FolderUp,
+  globe: Globe,
+  grid: Grid,
+  "hard-drive": HardDrive,
+  image: ImageIcon,
+  layers: Layers,
+  list: List,
+  "list-checks": ListChecks,
+  lock: Lock,
+  maximize: Maximize,
+  minus: Minus,
+  moon: Moon,
+  "more-horizontal": MoreHorizontal,
+  palette: Palette,
+  pause: Pause,
+  edit: Pencil,
+  play: Play,
+  plus: Plus,
+  "rotate-ccw": RotateCcw,
+  "rotate-cw": RotateCw,
+  search: Search,
+  server: Server,
+  settings: Settings,
+  sliders: Sliders,
+  square: Square,
+  star: Star,
+  sun: Sun,
+  tag: Tag,
+  trash: Trash,
+  undo: Undo,
+  upload: Upload,
+  wifi: Wifi,
+  x: X,
+  "zoom-in": ZoomIn,
+} as const;
+
+export type IconName = keyof typeof ICON_MAP;
+
+export function MaaiIcon(props: {
+  name: IconName;
+  size?: number;
+  color?: string;
+  filled?: boolean;
+  hover?: boolean;
+  strokeWidth?: number;
+}) {
+  return (
+    <LineIcon
+      icon={ICON_MAP[props.name]}
+      size={props.size ?? 16}
+      color={props.color}
+      variant={props.filled ? "fill" : "outline"}
+      hover={props.hover}
+      strokeWidth={props.strokeWidth ?? 1.5}
+    />
+  );
+}
