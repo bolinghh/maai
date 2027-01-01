@@ -15,6 +15,7 @@ pub mod scheduler;
 pub mod source;
 
 use std::{
+    collections::HashMap,
     fs,
     io,
     path::{Path, PathBuf},
@@ -24,15 +25,37 @@ use std::{
 pub(crate) use archive::is_image_name;
 
 use moka::sync::Cache;
+use parking_lot::{Condvar, Mutex};
 
 use crate::{
     archive::BookSession,
     cache::CacheManager,
     error::Result,
-    library::LibraryDb,
+    library::{sniff_image_mime, LibraryDb},
+    pipeline::{probe_dimensions, slice_tall_image_to_jpegs, transcode_enhanced, transcode_viewport_fast},
     scheduler::DecodeScheduler,
     source::BookSource,
 };
+
+/// Shared rendering parameters for both `maai-server` HTTP delivery and `maai-native` background prewarm.
+#[derive(Debug, Clone, Default)]
+pub struct PageDeliveryOpts {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub format: String,
+    pub quality: u8,
+    pub auto_crop: bool,
+    pub sharpen_strength: f32,
+    pub sharpen_radius: u32,
+    pub sharpen_threshold: u8,
+    /// When true, small viewport-sized images pass through untouched with 0ms CPU;
+    /// oversized scans or > 3 MB files downscale once into compact cached JPEG.
+    pub smart: bool,
+    /// Optional 0-based vertical tile index for ultra-tall stitched webtoon strips.
+    pub slice_index: Option<u32>,
+    /// Tile height in scaled pixels (default 2400).
+    pub slice_height: u32,
+}
 
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
@@ -56,8 +79,8 @@ impl CoreConfig {
         Self {
             data_dir,
             cache_dir,
-            raw_ram_bytes: 128 * 1024 * 1024,
-            frame_ram_bytes: 384 * 1024 * 1024,
+            raw_ram_bytes: 48 * 1024 * 1024,
+            frame_ram_bytes: 64 * 1024 * 1024,
             disk_cache_bytes: 4 * 1024 * 1024 * 1024,
             decode_workers: (cores / 2).clamp(2, 8),
         }
@@ -75,6 +98,43 @@ impl CoreConfig {
     }
 }
 
+/// Lightweight blocking concurrency gate (max 2) for heavy image decode/downscale/slicing
+/// so simultaneous giant pages never allocate 6x 150 MB pixel buffers at once.
+struct HeavyDecodeGate {
+    active: Mutex<usize>,
+    cvar: Condvar,
+    max: usize,
+}
+
+struct HeavyDecodePermit<'a>(&'a HeavyDecodeGate);
+
+impl Drop for HeavyDecodePermit<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.0.active.lock();
+        *guard = guard.saturating_sub(1);
+        self.0.cvar.notify_one();
+    }
+}
+
+impl HeavyDecodeGate {
+    fn new(max: usize) -> Self {
+        Self {
+            active: Mutex::new(0),
+            cvar: Condvar::new(),
+            max: max.max(1),
+        }
+    }
+
+    fn acquire(&self) -> HeavyDecodePermit<'_> {
+        let mut guard = self.active.lock();
+        while *guard >= self.max {
+            self.cvar.wait(&mut guard);
+        }
+        *guard += 1;
+        HeavyDecodePermit(self)
+    }
+}
+
 /// Top-level facade shared across desktop, mobile, and `maai-server`.
 pub struct Core {
     pub library: Arc<LibraryDb>,
@@ -84,6 +144,9 @@ pub struct Core {
     pub sessions: Cache<String, Arc<BookSession>>,
     /// Bounded LRU cache of open remote (WebDAV / SMB / LAN) sessions streamed via local proxy.
     pub remote_sessions: Cache<String, Arc<BookSession>>,
+    heavy_decode_gate: HeavyDecodeGate,
+    /// Per-page lock map ensuring simultaneous slice requests for the same tall webtoon decode it only ONCE.
+    slice_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Core {
@@ -99,15 +162,208 @@ impl Core {
             Arc::clone(&cache),
             cfg.decode_workers,
         ));
-        let sessions = Cache::builder().max_capacity(16).build();
-        let remote_sessions = Cache::builder().max_capacity(8).build();
+        let sessions = Cache::builder().max_capacity(2).build();
+        let remote_sessions = Cache::builder().max_capacity(2).build();
         Ok(Arc::new(Self {
             library,
             cache,
             scheduler,
             sessions,
             remote_sessions,
+            heavy_decode_gate: HeavyDecodeGate::new(2),
+            slice_locks: Mutex::new(HashMap::new()),
         }))
+    }
+
+    fn slice_lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self.slice_locks.lock();
+        if map.len() > 64 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Unified page delivery pipeline shared by `maai-server` HTTP and `maai-native` background prewarm:
+    /// - Fast L2c RAM & L3 Disk cache lookup (zero semaphore wait)
+    /// - Smart zero-touch pass-through for normal viewport-sized pages (`<= 3 MB`)
+    /// - RGB-direct SIMD downscale for huge high-res scans (bounded to 2 concurrent heavy decodes)
+    /// - Single-decode horizontal tiling for ultra-tall stitched webtoons
+    pub fn render_page_for_delivery(
+        &self,
+        session: &BookSession,
+        index: usize,
+        opts: &PageDeliveryOpts,
+    ) -> Result<(Arc<[u8]>, String)> {
+        const SMART_PASSTHROUGH_MAX_BYTES: usize = 3 * 1024 * 1024;
+
+        let width = opts.max_width;
+        let height = opts.max_height;
+        let quality = if opts.quality == 0 { 88 } else { opts.quality.clamp(50, 95) };
+        let auto_crop = opts.auto_crop;
+        let sharp = opts.sharpen_strength.clamp(0.0, 3.5);
+        let srad = opts.sharpen_radius.clamp(1, 3);
+        let sthr = opts.sharpen_threshold.min(40);
+        let has_enhance = auto_crop || sharp > 0.02;
+
+        // 1. Vertical tile slicing path for ultra-tall stitched webtoons (decodes source ONCE for all tiles!)
+        if let Some(tile_idx) = opts.slice_index {
+            let target_w = if width > 0 { width } else { 1440 };
+            let tile_h = if opts.slice_height > 0 { opts.slice_height.clamp(1024, 4096) } else { 2400 };
+            let tile_name = format!("slice-p{index}-w{target_w}-sh{tile_h}-t{tile_idx}.jpg");
+            let ram_key = format!("{}:{tile_name}", session.book_key);
+
+            if let Some(hit) = self.cache.get_encoded(&ram_key) {
+                return Ok((hit, "image/jpeg".to_string()));
+            }
+            if let Some(disk_hit) = self.cache.read_disk(&session.book_key, &tile_name) {
+                let arc: Arc<[u8]> = Arc::from(disk_hit);
+                self.cache.put_encoded(ram_key, Arc::clone(&arc));
+                return Ok((arc, "image/jpeg".to_string()));
+            }
+
+            let lock_key = format!("{}:p{index}-w{target_w}-sh{tile_h}", session.book_key);
+            let page_lock = self.slice_lock_for(&lock_key);
+            let _page_guard = page_lock.lock();
+
+            // Double-check cache in case a sibling tile request just sliced this page
+            if let Some(hit) = self.cache.get_encoded(&ram_key) {
+                return Ok((hit, "image/jpeg".to_string()));
+            }
+            if let Some(disk_hit) = self.cache.read_disk(&session.book_key, &tile_name) {
+                let arc: Arc<[u8]> = Arc::from(disk_hit);
+                self.cache.put_encoded(ram_key, Arc::clone(&arc));
+                return Ok((arc, "image/jpeg".to_string()));
+            }
+
+            let _permit = self.heavy_decode_gate.acquire();
+            let raw = session.read_page_bytes(index)?;
+            let (tiles, _, _) = slice_tall_image_to_jpegs(&raw, target_w, tile_h, quality)?;
+            drop(raw);
+            drop(_permit);
+            self.cache.evict_raw(&session.book_key, index);
+
+            let mut selected: Option<Arc<[u8]>> = None;
+            let last_idx = tiles.len().saturating_sub(1);
+            let wanted = (tile_idx as usize).min(last_idx);
+            for (k, bytes) in tiles.into_iter().enumerate() {
+                let name = format!("slice-p{index}-w{target_w}-sh{tile_h}-t{k}.jpg");
+                let _ = self.cache.write_disk(&session.book_key, &name, &bytes);
+                if k == wanted {
+                    let arc: Arc<[u8]> = Arc::from(bytes);
+                    self.cache.put_encoded(ram_key.clone(), Arc::clone(&arc));
+                    selected = Some(arc);
+                }
+            }
+            let out = selected.ok_or_else(|| error::MaaiError::Decode("empty vertical slice".into()))?;
+            return Ok((out, "image/jpeg".to_string()));
+        }
+
+        // 2. Smart viewport delivery path (pass-through normal pages at 0ms; fast RGB-downscale huge scans!)
+        if opts.smart && !has_enhance && opts.format.is_empty() {
+            let max_w = if width > 0 { width } else { 2200 };
+            let max_h = if height > 0 { height } else { max_w.saturating_mul(2).max(2800) };
+            let cache_name = format!("svp-p{index}-w{max_w}-h{max_h}-q{quality}.jpg");
+            let ram_key = format!("{}:{cache_name}", session.book_key);
+
+            if let Some(hit) = self.cache.get_encoded(&ram_key) {
+                return Ok((hit, "image/jpeg".to_string()));
+            }
+            if let Some(disk_hit) = self.cache.read_disk(&session.book_key, &cache_name) {
+                let arc: Arc<[u8]> = Arc::from(disk_hit);
+                self.cache.put_encoded(ram_key, Arc::clone(&arc));
+                return Ok((arc, "image/jpeg".to_string()));
+            }
+
+            let raw = session.read_page_bytes(index)?;
+            let within_dims = match probe_dimensions(&raw) {
+                Some((ow, oh)) => {
+                    let is_tall = oh > ow.saturating_mul(3);
+                    if is_tall {
+                        ow <= (max_w as f32 * 1.15) as u32 && oh <= 8192
+                    } else {
+                        ow <= (max_w as f32 * 1.15) as u32 && oh <= (max_h as f32 * 1.15) as u32
+                    }
+                }
+                None => false,
+            };
+            if within_dims && raw.len() <= SMART_PASSTHROUGH_MAX_BYTES {
+                let mime = sniff_image_mime(&raw).to_string();
+                return Ok((raw, mime));
+            }
+
+            let (out, out_mime) = {
+                let _permit = self.heavy_decode_gate.acquire();
+                transcode_viewport_fast(&raw, max_w, max_h, quality)?
+            };
+            if raw.len() > SMART_PASSTHROUGH_MAX_BYTES {
+                self.cache.evict_raw(&session.book_key, index);
+            }
+            let _ = self.cache.write_disk(&session.book_key, &cache_name, &out);
+            let arc: Arc<[u8]> = Arc::from(out);
+            self.cache.put_encoded(ram_key, Arc::clone(&arc));
+            return Ok((arc, out_mime.to_string()));
+        }
+
+        // 3. Explicit transcode / enhancement path (thumbs, auto-crop, USM sharpen, explicit format/width)
+        let needs_process = width > 0 || !opts.format.is_empty() || has_enhance;
+        if needs_process {
+            let out_fmt = if opts.format.is_empty() { "jpeg" } else { opts.format.as_str() };
+            let sharp_key = (sharp * 100.0).round() as u32;
+            let cache_name = format!(
+                "srv-p{index}-w{width}-c{}-s{sharp_key}-r{srad}-t{sthr}-{out_fmt}.bin",
+                if auto_crop { 1 } else { 0 }
+            );
+            let ram_key = format!("{}:{cache_name}", session.book_key);
+
+            if let Some(hit) = self.cache.get_encoded(&ram_key) {
+                let mime = sniff_image_mime(&hit).to_string();
+                return Ok((hit, mime));
+            }
+            if let Some(disk_hit) = self.cache.read_disk(&session.book_key, &cache_name) {
+                let mime = sniff_image_mime(&disk_hit).to_string();
+                let arc: Arc<[u8]> = Arc::from(disk_hit);
+                self.cache.put_encoded(ram_key, Arc::clone(&arc));
+                return Ok((arc, mime));
+            }
+
+            let raw = session.read_page_bytes(index)?;
+            let (out, out_mime) = {
+                let _permit = self.heavy_decode_gate.acquire();
+                if !has_enhance && out_fmt.eq_ignore_ascii_case("jpeg") {
+                    let max_h = if height > 0 {
+                        height
+                    } else if width > 0 {
+                        width.saturating_mul(4).max(4096)
+                    } else {
+                        8192
+                    };
+                    transcode_viewport_fast(&raw, width, max_h, quality)?
+                } else {
+                    let max_h = if height > 0 {
+                        height
+                    } else if width > 0 {
+                        width.saturating_mul(4).max(4096)
+                    } else {
+                        8192
+                    };
+                    transcode_enhanced(&raw, width, max_h, auto_crop, sharp, srad, sthr, out_fmt, quality)?
+                }
+            };
+            if raw.len() > SMART_PASSTHROUGH_MAX_BYTES {
+                self.cache.evict_raw(&session.book_key, index);
+            }
+            let _ = self.cache.write_disk(&session.book_key, &cache_name, &out);
+            let arc: Arc<[u8]> = Arc::from(out);
+            self.cache.put_encoded(ram_key, Arc::clone(&arc));
+            return Ok((arc, out_mime.to_string()));
+        }
+
+        // 4. Raw lossless original pass-through (zoomed in >140%, Original Size, or Loupe)
+        let raw = session.read_page_bytes(index)?;
+        let mime = sniff_image_mime(&raw).to_string();
+        Ok((raw, mime))
     }
 
     /// Fetch an already-open local `BookSession` or open and cache it (shared across UI bridge & HTTP server).
@@ -137,6 +393,22 @@ impl Core {
     /// Evict a local session (e.g., after file reorganization or book deletion).
     pub fn evict_local_session(&self, book_id: &str) {
         self.sessions.invalidate(book_id);
+        self.sessions.run_pending_tasks();
+    }
+
+    /// Drop all open book sessions except an optional active `keep_book_id`, freeing
+    /// PDFium documents, archive entry tables, and file handles immediately.
+    pub fn trim_sessions(&self, keep_book_id: Option<&str>) {
+        let kept = keep_book_id.and_then(|id| self.sessions.get(id).map(|s| (id.to_string(), s)));
+        self.sessions.invalidate_all();
+        if let Some((id, s)) = kept {
+            self.sessions.insert(id, s);
+        }
+        self.sessions.run_pending_tasks();
+        if keep_book_id.is_none() {
+            self.remote_sessions.invalidate_all();
+            self.remote_sessions.run_pending_tasks();
+        }
     }
 
     /// Open a local book directly (fast path for double-click / CLI file association: skips library queries).

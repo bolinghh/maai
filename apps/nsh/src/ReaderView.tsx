@@ -18,7 +18,7 @@ import type {
   PageEnhancementOpts,
   ReaderSettings,
 } from "./types";
-import { callNative, pageUrlFor, thumbUrlFor } from "./types";
+import { callNative, coverUrlFor, pageUrlFor, thumbUrlFor } from "./types";
 import {
   focusRingStyle,
   FONT_SANS,
@@ -29,11 +29,14 @@ import {
   type ThemeTokens,
 } from "./theme";
 import { MaaiIcon, type IconName } from "./Icons";
+import { WindowControls } from "./WindowControls";
 
 export interface ReaderViewProps {
   session: () => ActiveReaderSession;
   theme: () => ThemeTokens;
   readerSettings: () => ReaderSettings;
+  initialStageW?: number;
+  initialStageH?: number;
   onUpdateReaderSettings: (patch: Partial<ReaderSettings>) => void;
   onOpenSibling: (book: BookRecord, startAtEnd?: boolean) => void;
   onBack: () => void;
@@ -42,7 +45,10 @@ export interface ReaderViewProps {
 
 const AUTO_SCROLL_SPEEDS = [0.5, 1.0, 1.5, 2.0, 3.0];
 const HUD_IDLE_MS = 2500;
-const WEBTOON_OVERSCAN = 4;
+const WEBTOON_OVERSCAN = 2;
+const WEBTOON_SLICE_THRESHOLD = 4096;
+const WEBTOON_SLICE_TARGET_W = 1440;
+const WEBTOON_SLICE_H = 2400;
 
 interface ShortcutGroup {
   title: string;
@@ -112,8 +118,9 @@ export function ReaderView(props: ReaderViewProps) {
   const autoCrop = signal(rs().autoCrop);
   const loupeZoom = signal(rs().loupeZoom);
 
-  // Runtime-measured page aspect ratios
+  // Runtime-measured page aspect ratios + true original pixel dimensions (from header probes)
   const loadedRatios = signal<Record<number, number>>({});
+  const probedOrigDims = signal<Record<number, { w: number; h: number }>>({});
 
   // Webtoon auto-scroll + scroll tracking + offset restoration
   let webtoonScrollRef: ScrollRef | undefined;
@@ -123,11 +130,19 @@ export function ReaderView(props: ReaderViewProps) {
   const webtoonScrollY = signal(0);
   const webtoonMaxY = signal(0);
 
-  // Zero-flicker double-buffered previous page URLs & layout snapshot
+  // Zero-flicker atomic double-buffered spread swap & scroll-direction pre-decode state
   const prevPrimaryUrl = signal<string | null>(null);
   const prevSecondaryUrl = signal<string | null>(null);
   const prevSpreadSizes = signal<{ w1: number; w2: number; h: number } | null>(null);
-  const activeLoadedUrl = signal("");
+  const activePrimaryLoadedUrl = signal("");
+  const activeSecondaryLoadedUrl = signal("");
+  const activeLoadFailed = signal(false);
+  const hasShownFirstPage = signal(false);
+  const lastTurnDir = signal<1 | -1>(1);
+  const predecodePage = signal(s().initialPage);
+  const probedChunks = new Set<number>();
+  let wheelDeltaAccum = 0;
+  let lastWheelTs = 0;
 
   // HUD, Idle Auto-Hide & Drawers
   const hudVisible = signal(true);
@@ -152,8 +167,8 @@ export function ReaderView(props: ReaderViewProps) {
   const loupeOn = signal(false);
   const mouseX = signal(0);
   const mouseY = signal(0);
-  const stageW = signal(1280);
-  const stageH = signal(800);
+  const stageW = signal(props.initialStageW && props.initialStageW > 100 ? props.initialStageW : 1280);
+  const stageH = signal(props.initialStageH && props.initialStageH > 100 ? props.initialStageH : 800);
   const dragging = signal(false);
   const dragMoved = signal(false);
   const lastDragX = signal(0);
@@ -216,22 +231,33 @@ export function ReaderView(props: ReaderViewProps) {
       chapterSwitching = false;
       lastOverscrollDir = null;
       webtoonRestoredFor = "";
+      probedChunks.clear();
       queueMicrotask(() => {
         currentPage.set(sess.initialPage);
+        predecodePage.set(sess.initialPage);
+        lastTurnDir.set(1);
         rtl.set(sess.rtl);
         spreadOffset.set(sess.book?.spreadOffset ?? 0);
         autoSpread.set(sess.book?.autoSpread ?? true);
         bookmarks.set(sess.bookmarks);
         loadedRatios.set({});
+        probedOrigDims.set({});
         panX.set(0);
         panY.set(0);
         endBannerDismissed.set(false);
         prevPrimaryUrl.set(null);
         prevSecondaryUrl.set(null);
         prevSpreadSizes.set(null);
+        activePrimaryLoadedUrl.set("");
+        activeSecondaryLoadedUrl.set("");
+        activeLoadFailed.set(false);
+        hasShownFirstPage.set(false);
         webtoonScrollY.set(sess.initialScrollOffset ?? 0);
         thumbLimit.set(Math.max(60, sess.initialPage + 24));
         webtoonScrollRef?.scrollTo({ y: sess.initialScrollOffset ?? 0, animated: false });
+        setTimeout(() => {
+          void callNative("release_reader_memory", { keepBookId: sess.bookId }).catch(() => {});
+        }, 150);
       });
     }
   });
@@ -327,12 +353,34 @@ export function ReaderView(props: ReaderViewProps) {
     return idx >= 0 && idx + 1 < siblings().length ? siblings()[idx + 1]! : null;
   });
 
+  // Infer this volume's typical single-page aspect ratio (median of known pages) so unprobed pages never jump from 0.707
+  const bookDefaultAspect = computed(() => {
+    const samples: number[] = [];
+    const pages = s().pages;
+    for (let i = 0; i < pages.length && samples.length < 32; i++) {
+      const p = pages[i];
+      if (p && p.width && p.height && p.height > 0) {
+        const r = p.width / p.height;
+        if (r >= 0.45 && r <= 1.15) samples.push(r);
+      }
+    }
+    const measured = loadedRatios();
+    for (const key in measured) {
+      if (samples.length >= 32) break;
+      const r = measured[key as unknown as number];
+      if (r && r >= 0.45 && r <= 1.15) samples.push(r);
+    }
+    if (samples.length === 0) return 0.707;
+    samples.sort((a, b) => a - b);
+    return samples[samples.length >> 1]!;
+  });
+
   const pageAspect = (idx: number): number => {
     const p = s().pages[idx];
     if (p && p.width && p.height && p.height > 0) return p.width / p.height;
     const measured = loadedRatios()[idx];
     if (measured && measured > 0.1) return measured;
-    return 0.707;
+    return bookDefaultAspect();
   };
 
   const recordMeasuredSize = (idx: number, w: number, h: number) => {
@@ -350,8 +398,7 @@ export function ReaderView(props: ReaderViewProps) {
     return pageAspect(idx) > 1.25;
   };
 
-  const activeSpreadSizes = computed(() => {
-    const idx = currentPage();
+  const spreadSizesFor = (idx: number) => {
     const r1 = pageAspect(idx);
     const r2 = pageAspect(idx + 1);
     const availH = Math.max(200, stageH() - 16);
@@ -362,7 +409,9 @@ export function ReaderView(props: ReaderViewProps) {
       w2: Math.max(80, Math.round(h * r2)),
       h: Math.max(120, Math.round(h)),
     };
-  });
+  };
+
+  const activeSpreadSizes = computed(() => spreadSizesFor(currentPage()));
 
   const showingDouble = computed(() => {
     if (!doublePage() || webtoon()) return false;
@@ -380,97 +429,312 @@ export function ReaderView(props: ReaderViewProps) {
 
   const isBookmarked = computed(() => bookmarks().some((b) => b.page === currentPage()));
 
-  const enhanceOpts = computed<PageEnhancementOpts>(() => ({
-    autoCrop: autoCrop(),
-    sharpen: sharpen(),
-    sharpenStrength: sharpenStrength(),
-    sharpenRadius: sharpenRadius(),
-    sharpenThreshold: sharpenThreshold(),
-  }));
+  const getOrigDims = (idx: number): { w: number; h: number } | null => {
+    const p = s().pages[idx];
+    if (p && p.width && p.height && p.height > 0) return { w: p.width, h: p.height };
+    const probed = probedOrigDims()[idx];
+    if (probed && probed.w > 0 && probed.h > 0) return probed;
+    return null;
+  };
 
-  const pageUrl = (idx: number) =>
-    pageUrlFor(s().baseUrl, s().bookId, idx, s().token, enhanceOpts(), s().remoteSessionId);
+  const isHeavyPage = (idx: number): boolean => {
+    const d = getOrigDims(idx);
+    if (d && d.w * d.h > 6_000_000) return true;
+    const p = s().pages[idx];
+    if (p && p.size > 4_000_000) return true;
+    return false;
+  };
+
+  const isHeavyBook = computed(() => {
+    if (s().book?.format.toLowerCase() === "pdf") return true;
+    const cur = currentPage();
+    return isHeavyPage(cur) || isHeavyPage(cur + 1);
+  });
+
+  // Use smart viewport-sized JPEG delivery during normal reading (0ms pass-through for normal pages,
+  // 10-20x faster & lower RAM for huge 4K-8K PNG/scans); switch to full original when zooming or using Loupe.
+  const wantsOriginalRes = computed(() => zoom() > 1.35 || fitMode() === 2 || loupeOn());
+
+  const enhanceOpts = computed<PageEnhancementOpts>(() => {
+    const base: PageEnhancementOpts = {
+      autoCrop: autoCrop(),
+      sharpen: sharpen(),
+      sharpenStrength: sharpenStrength(),
+      sharpenRadius: sharpenRadius(),
+      sharpenThreshold: sharpenThreshold(),
+    };
+    if (wantsOriginalRes()) return base;
+    if (webtoon()) return { ...base, smart: true, maxWidth: WEBTOON_SLICE_TARGET_W, maxHeight: 8192 };
+    if (doublePage()) return { ...base, smart: true, maxWidth: 1600, maxHeight: 2400 };
+    return { ...base, smart: true, maxWidth: 2200, maxHeight: 2800 };
+  });
+
+  const pageUrl = (idx: number, sliceIndex?: number) => {
+    const base = enhanceOpts();
+    const opts =
+      sliceIndex !== undefined && sliceIndex >= 0
+        ? { ...base, smart: true, maxWidth: WEBTOON_SLICE_TARGET_W, slice: sliceIndex, sliceH: WEBTOON_SLICE_H }
+        : base.smart && doublePage() && !webtoon() && isWidePage(idx)
+        ? { ...base, maxWidth: 2400, maxHeight: 2400 }
+        : base;
+    return pageUrlFor(s().baseUrl, s().bookId, idx, s().token, opts, s().remoteSessionId);
+  };
 
   const thumbUrl = (idx: number) =>
     thumbUrlFor(s().baseUrl, s().bookId, idx, s().token, s().remoteSessionId);
 
   const primaryUrl = computed(() => pageUrl(currentPage()));
   const secondaryUrl = computed(() => (showingDouble() ? pageUrl(currentPage() + 1) : null));
+  // Both pages of a spread must finish loading before atomic swap clears the previous spread backdrop
+  const activeSpreadReady = computed(() => {
+    const pReady = activePrimaryLoadedUrl() === primaryUrl();
+    const sec = secondaryUrl();
+    if (!sec) return pReady;
+    return pReady && activeSecondaryLoadedUrl() === sec;
+  });
+  const maybeCommitSpread = () => {
+    if (activeSpreadReady()) {
+      if (!hasShownFirstPage()) hasShownFirstPage.set(true);
+      if (prevPrimaryUrl()) {
+        prevPrimaryUrl.set(null);
+        prevSecondaryUrl.set(null);
+        prevSpreadSizes.set(null);
+      }
+    }
+  };
+  // Instant 0ms cover preview on page 0 when the shelf cover was auto-generated from page 0
+  const instantCoverPlaceholder = computed(() => {
+    const sess = s();
+    const b = sess.book;
+    if (!b || currentPage() !== 0) return undefined;
+    if (autoCrop() || sharpen()) return undefined;
+    if (!b.coverId || b.coverId.startsWith("auto-")) {
+      return coverUrlFor(sess.baseUrl, b);
+    }
+    return undefined;
+  });
 
-  // Windowed Webtoon Layout (mounts only ~10 visible <Image> nodes even for 300-page books!)
+  // Hidden pixel pre-decode items: forces NSH WIC decode into L4 cache at exact display size bucket.
+  // Normal books pre-decode 2 spreads ahead (4 pages); heavy/huge-scan books throttle to 1 spread (1-2 pages)
+  // so huge images never spike RAM or compete with the visible spread.
+  const predecodeItems = computed(() => {
+    if (webtoon() || !hasShownFirstPage()) return [] as Array<{ index: number; url: string; w: number; h: number }>;
+    const sess = s();
+    const total = sess.pageCount;
+    const base = predecodePage();
+    const cur = currentPage();
+    const isDouble = doublePage();
+    const heavy = isHeavyBook();
+    const dir = lastTurnDir();
+    const candidates: number[] = isDouble
+      ? heavy
+        ? dir === 1
+          ? [base + 2, base + 3]
+          : [base - 1, base - 2]
+        : dir === 1
+        ? [base + 2, base + 3, base + 4, base + 5]
+        : [base - 1, base - 2, base - 3, base - 4]
+      : heavy
+      ? dir === 1
+        ? [base + 1]
+        : [base - 1]
+      : dir === 1
+      ? [base + 1, base + 2, base + 3, base - 1]
+      : [base - 1, base - 2, base - 3, base + 1];
+
+    const seen = new Set<number>([cur]);
+    if (showingDouble()) seen.add(cur + 1);
+    const out: Array<{ index: number; url: string; w: number; h: number }> = [];
+    const singleW = fitMode() === 1 ? stageW() : stageW() - 16;
+    const singleH = fitMode() === 1 ? Math.round(stageW() * 1.42) : stageH() - 16;
+
+    for (const idx of candidates) {
+      if (idx < 0 || idx >= total || seen.has(idx)) continue;
+      seen.add(idx);
+      let w = singleW;
+      let h = singleH;
+      if (isDouble && !isWidePage(idx)) {
+        const pairStart = idx % 2 === cur % 2 ? idx : Math.max(0, idx - 1);
+        const sz = spreadSizesFor(pairStart);
+        w = idx === pairStart ? sz.w1 : sz.w2;
+        h = sz.h;
+      }
+      out.push({
+        index: idx,
+        url: pageUrl(idx),
+        w,
+        h,
+      });
+    }
+    return out;
+  });
+
+  // Windowed Webtoon Layout with automatic vertical slicing for ultra-tall stitched strips (origH > 4096px)
+  // so 20,000px+ long PNGs only mount the 2-4 visible 2400px tiles on screen!
+  interface WebtoonSegment {
+    key: string;
+    pageIndex: number;
+    sliceIndex: number;
+    height: number;
+    offset: number;
+    marginBottom: number;
+  }
   const webtoonTargetW = computed(() => Math.min(stageW() - 32, Math.round(960 * zoom())));
   const webtoonLayout = computed(() => {
     const total = totalPages();
     const w = webtoonTargetW();
     const pages = s().pages;
+    const origMap = probedOrigDims();
     const ratios = loadedRatios();
+    const allowSlice = !wantsOriginalRes() && !autoCrop() && !sharpen();
     const gap = 4;
-    const heights: number[] = new Array(total);
-    const offsets: number[] = new Array(total);
+    const segments: WebtoonSegment[] = [];
+    const pageOffsets: number[] = new Array(total);
     let y = 0;
+
     for (let i = 0; i < total; i++) {
+      pageOffsets[i] = y;
       const m = pages[i];
-      const r =
+      const orig =
         m && m.width && m.height && m.height > 0
-          ? m.width / m.height
-          : ratios[i] && ratios[i]! > 0.1
-          ? ratios[i]!
-          : 0.72;
-      const h = Math.max(120, Math.round(w / r));
-      offsets[i] = y;
-      heights[i] = h;
-      y += h + gap;
+          ? { w: m.width, h: m.height }
+          : origMap[i] ?? null;
+
+      if (allowSlice && orig && orig.h > WEBTOON_SLICE_THRESHOLD && orig.h > orig.w * 2.2) {
+        const tileW = Math.min(orig.w, WEBTOON_SLICE_TARGET_W);
+        const scaledH = Math.max(1, Math.round(orig.h * (tileW / orig.w)));
+        const tileCount = Math.ceil(scaledH / WEBTOON_SLICE_H);
+        for (let k = 0; k < tileCount; k++) {
+          const tilePxH = Math.min(WEBTOON_SLICE_H, scaledH - k * WEBTOON_SLICE_H);
+          const dispH = Math.max(32, Math.round((w * tilePxH) / tileW));
+          const isLastTile = k === tileCount - 1;
+          const mb = isLastTile ? gap : 0;
+          segments.push({
+            key: `p${i}-s${k}`,
+            pageIndex: i,
+            sliceIndex: k,
+            height: dispH,
+            offset: y,
+            marginBottom: mb,
+          });
+          y += dispH + mb;
+        }
+      } else {
+        const r =
+          orig && orig.h > 0
+            ? orig.w / orig.h
+            : ratios[i] && ratios[i]! > 0.1
+            ? ratios[i]!
+            : bookDefaultAspect();
+        const h = Math.max(120, Math.round(w / r));
+        segments.push({
+          key: `p${i}`,
+          pageIndex: i,
+          sliceIndex: -1,
+          height: h,
+          offset: y,
+          marginBottom: gap,
+        });
+        y += h + gap;
+      }
     }
-    return { heights, offsets, totalHeight: Math.max(0, y - gap) };
+    return { segments, pageOffsets, totalHeight: Math.max(0, y - gap) };
   });
 
   const webtoonWindow = computed(() => {
-    const { heights, offsets, totalHeight } = webtoonLayout();
-    const total = heights.length;
+    const { segments, totalHeight } = webtoonLayout();
+    const total = segments.length;
     if (total === 0) {
-      return { indices: [] as number[], topSpacer: 0, bottomSpacer: 0 };
+      return { items: [] as WebtoonSegment[], topSpacer: 0, bottomSpacer: 0 };
     }
     const scrollY = Math.max(0, webtoonScrollY() - 64);
     const viewH = Math.max(400, stageH());
     const minY = Math.max(0, scrollY - viewH);
     const maxY = scrollY + viewH * 2;
 
-    // Binary search for first page whose bottom >= minY
+    // Binary search for first segment whose bottom >= minY
     let lo = 0;
     let hi = total - 1;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (offsets[mid]! + heights[mid]! < minY) lo = mid + 1;
+      const seg = segments[mid]!;
+      if (seg.offset + seg.height + seg.marginBottom < minY) lo = mid + 1;
       else hi = mid;
     }
     const start = Math.max(0, lo - WEBTOON_OVERSCAN);
     let end = lo;
-    while (end < total - 1 && offsets[end]! <= maxY) {
+    while (end < total - 1 && segments[end]!.offset <= maxY) {
       end++;
     }
     end = Math.min(total - 1, end + WEBTOON_OVERSCAN);
 
-    const indices: number[] = [];
-    for (let i = start; i <= end; i++) indices.push(i);
-    const topSpacer = start > 0 ? offsets[start]! : 0;
-    const endBottom = offsets[end]! + heights[end]!;
+    const items = segments.slice(start, end + 1);
+    const topSpacer = start > 0 ? segments[start]!.offset : 0;
+    const lastSeg = segments[end]!;
+    const endBottom = lastSeg.offset + lastSeg.height + lastSeg.marginBottom;
     const bottomSpacer = Math.max(0, totalHeight - endBottom);
-    return { indices, topSpacer, bottomSpacer };
+    return { items, topSpacer, bottomSpacer };
   });
 
   const snapshotBeforeTurn = () => {
+    // Only overwrite the previous backdrop if the current spread has finished rendering;
+    // during fast wheel bursts this keeps the last loaded spread pinned instead of flashing black!
+    if (!activeSpreadReady()) return;
     const cur = primaryUrl();
     if (cur) prevPrimaryUrl.set(cur);
     prevSecondaryUrl.set(secondaryUrl());
     prevSpreadSizes.set(showingDouble() ? activeSpreadSizes() : null);
   };
 
-  // Debounced progress save + Rust cancellable bounded prewarm + Image.prefetch
+  // Proactively probe page dimensions in 40-page chunks (header-only, microseconds) so double-page
+  // spread widths, heavy-image detection, and tall-webtoon slicing are exact BEFORE scrolling onto them!
+  effect(() => {
+    const sess = s();
+    const page = currentPage();
+    if (!sess.book || (!webtoon() && !hasShownFirstPage())) return;
+    const chunk = Math.floor(page / 40);
+    const targets = [chunk, chunk + 1].filter((c) => c >= 0 && c * 40 < sess.pageCount && !probedChunks.has(c));
+    if (targets.length === 0) return;
+    const bookId = sess.bookId;
+    for (const c of targets) {
+      probedChunks.add(c);
+      void callNative<Array<{ index: number; width: number; height: number }>>("probe_page_dims", {
+        bookId,
+        start: c * 40,
+        count: 40,
+      })
+        .then((list) => {
+          if (s().bookId !== bookId || !list || list.length === 0) return;
+          const nextRatios = { ...loadedRatios() };
+          const nextOrig = { ...probedOrigDims() };
+          let ratiosChanged = false;
+          let origChanged = false;
+          for (const item of list) {
+            if (item.width > 10 && item.height > 10) {
+              const prevOrig = nextOrig[item.index];
+              if (!prevOrig || prevOrig.w !== item.width || prevOrig.h !== item.height) {
+                nextOrig[item.index] = { w: item.width, h: item.height };
+                origChanged = true;
+              }
+              const r = item.width / item.height;
+              if (!nextRatios[item.index] || Math.abs(nextRatios[item.index]! - r) > 0.01) {
+                nextRatios[item.index] = r;
+                ratiosChanged = true;
+              }
+            }
+          }
+          if (origChanged) probedOrigDims.set(nextOrig);
+          if (ratiosChanged) loadedRatios.set(nextRatios);
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Debounced progress persistence
   let saveTimer: number | undefined;
   effect(() => {
     const page = currentPage();
     const sess = s();
-    const opts = enhanceOpts();
     clearTimeout(saveTimer);
     if (sess.book) {
       saveTimer = setTimeout(() => {
@@ -482,27 +746,56 @@ export function ReaderView(props: ReaderViewProps) {
         }).catch(() => {});
       }, 260);
     }
-
-    const prefetchIndices = [page + 1, page + 2, page + 3, page + 4, page - 1].filter(
-      (i) => i >= 0 && i < sess.pageCount
-    );
-    for (const i of prefetchIndices) {
-      Image.prefetch?.(pageUrlFor(sess.baseUrl, sess.bookId, i, sess.token, opts, sess.remoteSessionId));
-    }
-    if ((sess.book || sess.remoteSessionId) && prefetchIndices.length > 0) {
-      void callNative("prewarm_pages", {
-        bookId: sess.book ? sess.bookId : "",
-        remoteSessionId: sess.remoteSessionId,
-        pages: prefetchIndices,
-        autoCrop: opts.autoCrop,
-        sharpen: opts.sharpen,
-        sharpenStrength: opts.sharpenStrength,
-        sharpenRadius: opts.sharpenRadius,
-        sharpenThreshold: opts.sharpenThreshold,
-      }).catch(() => {});
-    }
   });
   cleanup(() => clearTimeout(saveTimer));
+
+  // Sync pixel pre-decode anchor + Rust L2 raw prewarm (starts immediately after first page renders;
+  // stays active during fast scrolling with a tiny 30ms settle so rapid wheel bursts stay ahead of the user!)
+  let prefetchTimer: number | undefined;
+  effect(() => {
+    const page = currentPage();
+    const sess = s();
+    const opts = enhanceOpts();
+    const isWebtoon = webtoon();
+    const isDouble = doublePage();
+    const dir = lastTurnDir();
+    const firstReady = hasShownFirstPage();
+    clearTimeout(prefetchTimer);
+
+    if (!isWebtoon && !firstReady) {
+      return;
+    }
+
+    const step = isDouble && !isWebtoon ? 2 : 1;
+    const heavy = isHeavyBook();
+    const countAhead = heavy ? (isDouble && !isWebtoon ? 2 : 2) : 6;
+    const rawPrewarm: number[] = [];
+    for (let k = 0; k < countAhead; k++) {
+      const idx = dir === 1 ? page + step + k : page - 1 - k;
+      if (idx >= 0 && idx < sess.pageCount) rawPrewarm.push(idx);
+    }
+
+    prefetchTimer = setTimeout(() => {
+      if (predecodePage() !== page) predecodePage.set(page);
+      if (rawPrewarm.length > 0 && (sess.book || sess.remoteSessionId)) {
+        void callNative("prewarm_pages", {
+          bookId: sess.book ? sess.bookId : "",
+          remoteSessionId: sess.remoteSessionId,
+          pages: rawPrewarm,
+          maxWidth: opts.maxWidth ?? 0,
+          maxHeight: opts.maxHeight ?? 0,
+          smart: Boolean(opts.smart),
+          webtoon: isWebtoon,
+          autoCrop: opts.autoCrop,
+          sharpen: opts.sharpen,
+          sharpenStrength: opts.sharpenStrength,
+          sharpenRadius: opts.sharpenRadius,
+          sharpenThreshold: opts.sharpenThreshold,
+        }).catch(() => {});
+      }
+    }, 30);
+  });
+  cleanup(() => clearTimeout(prefetchTimer));
 
   const persistBookLayout = (patch: {
     readDirection?: string;
@@ -541,13 +834,16 @@ export function ReaderView(props: ReaderViewProps) {
   const goTo = (target: number) => {
     const clamped = Math.max(0, Math.min(totalPages() - 1, target));
     if (clamped !== currentPage()) {
+      const dir: 1 | -1 = clamped > currentPage() ? 1 : -1;
       snapshotBeforeTurn();
+      lastTurnDir.set(dir);
+      activeLoadFailed.set(false);
       currentPage.set(clamped);
       panX.set(0);
       panY.set(0);
       lastOverscrollDir = null;
       if (webtoon()) {
-        const y = webtoonLayout().offsets[clamped] ?? 0;
+        const y = webtoonLayout().pageOffsets[clamped] ?? 0;
         webtoonScrollY.set(y);
         webtoonScrollRef?.scrollTo({ y, animated: false });
       }
@@ -865,30 +1161,48 @@ export function ReaderView(props: ReaderViewProps) {
         dragging.set(false);
         scrubbing.set(false);
       }}
-      onWheel={(e) => {
-        const dy = e.delta.y;
-        if (webtoon()) {
-          if (e.modifiers.control) {
-            applyZoomAt(zoom() + (dy < 0 ? 0.15 : -0.15), mouseX(), mouseY());
+    >
+      {/* Dedicated stage container isolates wheel events from side drawers and modals */}
+      <View
+        style={{ flex: 1, position: "relative", overflow: "hidden" }}
+        onWheel={(e) => {
+          if (drawer() !== "none" || shortcutsOpen() || jumpOpen()) return;
+          const dy = e.delta.y;
+          if (webtoon()) {
+            if (e.modifiers.control) {
+              applyZoomAt(zoom() + (dy < 0 ? 0.15 : -0.15), mouseX(), mouseY());
+              return;
+            }
+            if (dy > 0 && webtoonMaxY() > 0 && webtoonScrollY() >= webtoonMaxY() - 28) {
+              triggerBoundaryChapterSwitch("next");
+            } else if (dy < 0 && webtoonScrollY() <= 14) {
+              triggerBoundaryChapterSwitch("prev");
+            }
             return;
           }
-          if (dy > 0 && webtoonMaxY() > 0 && webtoonScrollY() >= webtoonMaxY() - 28) {
-            triggerBoundaryChapterSwitch("next");
-          } else if (dy < 0 && webtoonScrollY() <= 14) {
-            triggerBoundaryChapterSwitch("prev");
+          if (e.modifiers.control || zoom() > 1.05) {
+            const delta = dy < 0 ? 0.15 : -0.15;
+            applyZoomAt(zoom() + delta, mouseX(), mouseY());
+          } else if (e.deltaMode === "points") {
+            // Smooth touchpad scroll: accumulate delta so subtle gestures flip cleanly 1 spread at a time
+            const now = Date.now();
+            if (now - lastWheelTs > 220) wheelDeltaAccum = 0;
+            lastWheelTs = now;
+            wheelDeltaAccum += dy;
+            if (wheelDeltaAccum >= 36) {
+              wheelDeltaAccum = 0;
+              nextPage(true);
+            } else if (wheelDeltaAccum <= -36) {
+              wheelDeltaAccum = 0;
+              prevPage(true);
+            }
+          } else if (dy > 0) {
+            nextPage(true);
+          } else if (dy < 0) {
+            prevPage(true);
           }
-          return;
-        }
-        if (e.modifiers.control || zoom() > 1.05) {
-          const delta = dy < 0 ? 0.15 : -0.15;
-          applyZoomAt(zoom() + delta, mouseX(), mouseY());
-        } else if (dy > 0) {
-          nextPage(true);
-        } else if (dy < 0) {
-          prevPage(true);
-        }
-      }}
-    >
+        }}
+      >
       {/* ==================== WEBTOON MODE (WINDOWED VIRTUALIZATION) ==================== */}
       <If when={webtoon()}>
         <Scroll
@@ -901,17 +1215,20 @@ export function ReaderView(props: ReaderViewProps) {
             const maxY = Math.max(0, e.contentSize.height - e.size.height);
             webtoonScrollY.set(y);
             webtoonMaxY.set(maxY);
-            // Accurate page index lookup against cumulative layout offsets
-            const { offsets } = webtoonLayout();
-            const probeY = Math.max(0, y - 64 + stageH() * 0.35);
-            let lo = 0;
-            let hi = Math.max(0, offsets.length - 1);
-            while (lo < hi) {
-              const mid = (lo + hi + 1) >> 1;
-              if (offsets[mid]! <= probeY) lo = mid;
-              else hi = mid - 1;
+            // Accurate page index lookup against cumulative segment layout offsets
+            const { segments } = webtoonLayout();
+            if (segments.length > 0) {
+              const probeY = Math.max(0, y - 64 + stageH() * 0.35);
+              let lo = 0;
+              let hi = segments.length - 1;
+              while (lo < hi) {
+                const mid = (lo + hi + 1) >> 1;
+                if (segments[mid]!.offset <= probeY) lo = mid;
+                else hi = mid - 1;
+              }
+              const hitPage = segments[lo]!.pageIndex;
+              if (hitPage !== currentPage()) currentPage.set(hitPage);
             }
-            if (lo !== currentPage()) currentPage.set(lo);
           }}
           style={{ flex: 1 }}
         >
@@ -920,7 +1237,6 @@ export function ReaderView(props: ReaderViewProps) {
               alignItems: "center",
               paddingTop: 64,
               paddingBottom: 120,
-              gap: 4,
               filter: cssFilter(),
             }}
             onPress={() => {
@@ -936,23 +1252,25 @@ export function ReaderView(props: ReaderViewProps) {
               <View style={{ width: webtoonTargetW(), height: webtoonWindow().topSpacer }} />
             </If>
 
-            {/* Visible Window Pages Only */}
-            <Each of={webtoonWindow().indices} key={(i) => i}>
-              {(idx) => {
-                const h = () => webtoonLayout().heights[idx()] ?? Math.round(webtoonTargetW() / 0.72);
-                return (
-                  <Image
-                    src={pageUrl(idx())}
-                    fadeDuration={0}
-                    onLoad={(e) => recordMeasuredSize(idx(), e.size.width, e.size.height)}
-                    style={{
-                      width: webtoonTargetW(),
-                      height: h(),
-                      objectFit: "contain",
-                    }}
-                  />
-                );
-              }}
+            {/* Visible Window Pages & Ultra-Tall Vertical Slices Only */}
+            <Each of={webtoonWindow().items} key={(seg) => seg.key}>
+              {(seg) => (
+                <Image
+                  src={pageUrl(seg().pageIndex, seg().sliceIndex >= 0 ? seg().sliceIndex : undefined)}
+                  fadeDuration={0}
+                  onLoad={(e) => {
+                    if (seg().sliceIndex < 0) {
+                      recordMeasuredSize(seg().pageIndex, e.size.width, e.size.height);
+                    }
+                  }}
+                  style={{
+                    width: webtoonTargetW(),
+                    height: seg().height,
+                    marginBottom: seg().marginBottom,
+                    objectFit: "contain",
+                  }}
+                />
+              )}
             </Each>
 
             {/* Bottom Virtual Spacer */}
@@ -1037,8 +1355,37 @@ export function ReaderView(props: ReaderViewProps) {
             }
           }}
         >
-          {/* Previous frame backdrop shown ONLY while the next frame is decoding */}
-          <If when={prevPrimaryUrl() && activeLoadedUrl() !== primaryUrl()}>
+          {/* Hidden pixel pre-decode layer (WIC-decodes next 2 spreads into L4 cache at exact display size) */}
+          <If when={predecodeItems().length > 0}>
+            <View
+              style={{
+                pointerEvents: "none",
+                position: "absolute",
+                top: 0,
+                left: 0,
+                opacity: 0,
+                overflow: "hidden",
+              }}
+            >
+              <Each of={predecodeItems()} key={(item) => item.url}>
+                {(item) => (
+                  <Image
+                    src={item().url}
+                    fadeDuration={0}
+                    onLoad={(e) => recordMeasuredSize(item().index, e.size.width, e.size.height)}
+                    style={{
+                      width: item().w,
+                      height: item().h,
+                      objectFit: fitMode() === 2 ? "none" : "contain",
+                    }}
+                  />
+                )}
+              </Each>
+            </View>
+          </If>
+
+          {/* Previous frame backdrop stays visible until BOTH pages of the new spread are ready (atomic swap!) */}
+          <If when={prevPrimaryUrl() && !activeSpreadReady() && !activeLoadFailed()}>
             <View
               style={{
                 pointerEvents: "none",
@@ -1070,6 +1417,11 @@ export function ReaderView(props: ReaderViewProps) {
                     ? Math.round(stageW() * 1.42)
                     : stageH() - 16,
                   objectFit: fitMode() === 2 ? "none" : "contain",
+                  objectPosition: prevSpreadSizes()
+                    ? rtl()
+                      ? "left center"
+                      : "right center"
+                    : "center",
                 }}
               />
               <If when={prevSpreadSizes() && prevSecondaryUrl()}>
@@ -1081,6 +1433,7 @@ export function ReaderView(props: ReaderViewProps) {
                       width: prevSpreadSizes()!.w2,
                       height: prevSpreadSizes()!.h,
                       objectFit: "contain",
+                      objectPosition: rtl() ? "right center" : "left center",
                     }}
                   />
                 )}
@@ -1088,9 +1441,10 @@ export function ReaderView(props: ReaderViewProps) {
             </View>
           </If>
 
-          {/* Active current page(s) — flush spine in double-page mode */}
+          {/* Active current page(s) — inner edges pinned flush to center spine via objectPosition, atomic reveal */}
           <View
             style={{
+              opacity: prevPrimaryUrl() && !activeSpreadReady() && !activeLoadFailed() ? 0 : 1,
               flexDirection: rtl() ? "row-reverse" : "row",
               alignItems: "center",
               justifyContent: "center",
@@ -1101,10 +1455,17 @@ export function ReaderView(props: ReaderViewProps) {
           >
             <Image
               src={primaryUrl()}
+              placeholder={instantCoverPlaceholder()}
               fadeDuration={0}
               onLoad={(e) => {
-                activeLoadedUrl.set(primaryUrl());
                 recordMeasuredSize(currentPage(), e.size.width, e.size.height);
+                activePrimaryLoadedUrl.set(primaryUrl());
+                activeLoadFailed.set(false);
+                maybeCommitSpread();
+              }}
+              onError={() => {
+                activeLoadFailed.set(true);
+                hasShownFirstPage.set(true);
               }}
               style={{
                 width: showingDouble()
@@ -1118,6 +1479,11 @@ export function ReaderView(props: ReaderViewProps) {
                   ? Math.round(stageW() * 1.42)
                   : stageH() - 16,
                 objectFit: fitMode() === 2 ? "none" : "contain",
+                objectPosition: showingDouble()
+                  ? rtl()
+                    ? "left center"
+                    : "right center"
+                  : "center",
               }}
             />
             <If when={secondaryUrl()}>
@@ -1125,18 +1491,78 @@ export function ReaderView(props: ReaderViewProps) {
                 <Image
                   src={sec()}
                   fadeDuration={0}
-                  onLoad={(e) => recordMeasuredSize(currentPage() + 1, e.size.width, e.size.height)}
+                  onLoad={(e) => {
+                    recordMeasuredSize(currentPage() + 1, e.size.width, e.size.height);
+                    activeSecondaryLoadedUrl.set(sec());
+                    maybeCommitSpread();
+                  }}
+                  onError={() => {
+                    activeSecondaryLoadedUrl.set(sec());
+                    maybeCommitSpread();
+                  }}
                   style={{
                     width: activeSpreadSizes().w2,
                     height: activeSpreadSizes().h,
                     objectFit: "contain",
+                    objectPosition: rtl() ? "right center" : "left center",
                   }}
                 />
               )}
             </If>
           </View>
+
+          {/* Subtle darkroom loading / error feedback so opening a large volume never looks like a dead black screen */}
+          <If when={!activeSpreadReady() && !prevPrimaryUrl() && !instantCoverPlaceholder()}>
+            <View
+              style={{
+                pointerEvents: "none",
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <View
+                style={{
+                  paddingLeft: 16,
+                  paddingRight: 16,
+                  paddingTop: 10,
+                  paddingBottom: 10,
+                  borderRadius: 10,
+                  backgroundColor: t().hudBg,
+                  borderWidth: 1,
+                  borderColor: t().hudBorder,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <MaaiIcon
+                  name={activeLoadFailed() ? "x" : "image"}
+                  size={15}
+                  color={activeLoadFailed() ? t().danger : t().hudSecondary}
+                />
+                <Text
+                  style={{
+                    fontSize: 13,
+                    color: activeLoadFailed() ? t().hudText : t().hudSecondary,
+                    fontFamily: FONT_SANS,
+                    fontVariant: TABULAR_NUMS,
+                  }}
+                >
+                  {activeLoadFailed()
+                    ? `第 ${currentPage() + 1} 页加载失败，请翻页或检查源文件`
+                    : `正在加载第 ${currentPage() + 1} 页...`}
+                </Text>
+              </View>
+            </View>
+          </If>
         </View>
       </If>
+      </View>
 
       {/* ==================== CHAPTER-END FLOATING NEXT CHAPTER BANNER ==================== */}
       <If when={!webtoon() && atLastPage() && nextChapter() && !endBannerDismissed()}>
@@ -1255,6 +1681,11 @@ export function ReaderView(props: ReaderViewProps) {
                     ? Math.round(stageW() * 1.42)
                     : stageH() - 16,
                   objectFit: fitMode() === 2 ? "none" : "contain",
+                  objectPosition: showingDouble()
+                    ? rtl()
+                      ? "left center"
+                      : "right center"
+                    : "center",
                 }}
               />
               <If when={secondaryUrl()}>
@@ -1266,6 +1697,7 @@ export function ReaderView(props: ReaderViewProps) {
                       width: activeSpreadSizes().w2,
                       height: activeSpreadSizes().h,
                       objectFit: "contain",
+                      objectPosition: rtl() ? "right center" : "left center",
                     }}
                   />
                 )}
@@ -1310,9 +1742,10 @@ export function ReaderView(props: ReaderViewProps) {
         </View>
       </If>
 
-      {/* Invisible drag strip at top edge when HUD is hidden so window stays draggable */}
+      {/* Invisible drag strip at top edge when HUD is hidden; wakes HUD cleanly on hover */}
       <If when={!hudShown()}>
         <TitleBar
+          onMouseEnter={wakeHud}
           style={{
             position: "absolute",
             top: 0,
@@ -1353,18 +1786,22 @@ export function ReaderView(props: ReaderViewProps) {
           <View
             style={{
               flex: 1,
+              height: "100%",
               flexDirection: "row",
               alignItems: "center",
               paddingLeft: 12,
-              paddingRight: 12,
+              paddingRight: 0,
               gap: 4,
+              overflow: "hidden",
             }}
           >
-            <HudIconBtn theme={t} icon="arrow-left" tooltip="返回书架 (Esc)" onPress={props.onBack} />
+            <View style={{ flexShrink: 0 }}>
+              <HudIconBtn theme={t} icon="arrow-left" tooltip="返回书架 (Esc)" onPress={props.onBack} />
+            </View>
 
-            {/* Chapter switcher when part of a multi-volume series */}
+            {/* Chapter switcher when part of a multi-volume series (shrinkable!) */}
             <If when={siblings().length > 1}>
-              <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <View style={{ flex: 1, minWidth: 0, flexShrink: 1, flexDirection: "row", alignItems: "center", gap: 4, overflow: "hidden" }}>
                 <HudIconBtn
                   theme={t}
                   icon="chevron-left"
@@ -1375,61 +1812,65 @@ export function ReaderView(props: ReaderViewProps) {
                     else props.onToast("已经是第一话");
                   }}
                 />
-                <Menu
-                  placement="bottom"
-                  align="start"
-                  offset={8}
-                  popupStyle={darkMenuPopupStyle()}
-                  trigger={
-                    <View
-                      focusable
-                      focusVisibleStyle={focusRingStyle(t(), true)}
-                      onMouseEnter={() => chapterTriggerHovered.set(true)}
-                      onMouseLeave={() => chapterTriggerHovered.set(false)}
-                      style={{
-                        ...MOTION_INTERACTIVE,
-                        flex: 1,
-                        maxWidth: 460,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 8,
-                        paddingLeft: 8,
-                        paddingRight: 8,
-                        paddingTop: 4,
-                        paddingBottom: 4,
-                        borderRadius: 8,
-                        backgroundColor: chapterTriggerHovered() ? t().hudSurface : "transparent",
-                      }}
-                    >
-                      <View style={{ flex: 1, gap: 1 }}>
-                        <Text
-                          style={{
-                            fontSize: 13,
-                            fontWeight: "500",
-                            color: t().hudText,
-                            fontFamily: FONT_SANS,
-                            numberOfLines: 1,
-                            textOverflow: "ellipsis",
-                          }}
-                        >
-                          {s().title}
-                        </Text>
-                        <Text
-                          style={{
-                            fontSize: 11,
-                            color: t().hudMuted,
-                            fontFamily: FONT_SANS,
-                            fontVariant: TABULAR_NUMS,
-                            numberOfLines: 1,
-                          }}
-                        >
-                          {formatLabel()}
-                        </Text>
+                <View style={{ flex: 1, minWidth: 0, flexShrink: 1, overflow: "hidden" }}>
+                  <Menu
+                    placement="bottom"
+                    align="start"
+                    offset={8}
+                    popupStyle={darkMenuPopupStyle()}
+                    trigger={
+                      <View
+                        focusable
+                        focusVisibleStyle={focusRingStyle(t(), true)}
+                        onMouseEnter={() => chapterTriggerHovered.set(true)}
+                        onMouseLeave={() => chapterTriggerHovered.set(false)}
+                        style={{
+                          ...MOTION_INTERACTIVE,
+                          flex: 1,
+                          minWidth: 0,
+                          flexShrink: 1,
+                          maxWidth: 460,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 8,
+                          paddingLeft: 8,
+                          paddingRight: 8,
+                          paddingTop: 4,
+                          paddingBottom: 4,
+                          borderRadius: 8,
+                          backgroundColor: chapterTriggerHovered() ? t().hudSurface : "transparent",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <View style={{ flex: 1, minWidth: 0, flexShrink: 1, gap: 1, overflow: "hidden" }}>
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              fontWeight: "500",
+                              color: t().hudText,
+                              fontFamily: FONT_SANS,
+                              numberOfLines: 1,
+                              textOverflow: "ellipsis",
+                            }}
+                          >
+                            {s().title}
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              color: t().hudMuted,
+                              fontFamily: FONT_SANS,
+                              fontVariant: TABULAR_NUMS,
+                              numberOfLines: 1,
+                            }}
+                          >
+                            {formatLabel()}
+                          </Text>
+                        </View>
+                        <MaaiIcon name="chevron-down" size={14} color={t().hudMuted} />
                       </View>
-                      <MaaiIcon name="chevron-down" size={14} color={t().hudMuted} />
-                    </View>
-                  }
-                >
+                    }
+                  >
                   <Each of={siblings()} key={(b) => b.id}>
                     {(chap) => (
                       <MenuItem
@@ -1468,6 +1909,7 @@ export function ReaderView(props: ReaderViewProps) {
                     )}
                   </Each>
                 </Menu>
+                </View>
                 <HudIconBtn
                   theme={t}
                   icon="chevron-right"
@@ -1482,7 +1924,7 @@ export function ReaderView(props: ReaderViewProps) {
             </If>
 
             <If when={siblings().length <= 1}>
-              <View style={{ flex: 1, paddingLeft: 8, paddingRight: 8, gap: 1 }}>
+              <View style={{ flex: 1, minWidth: 0, flexShrink: 1, paddingLeft: 8, paddingRight: 8, gap: 1, overflow: "hidden" }}>
                 <Text
                   style={{
                     fontSize: 13,
@@ -1509,6 +1951,8 @@ export function ReaderView(props: ReaderViewProps) {
               </View>
             </If>
 
+            {/* Right HUD Actions + In-Flow Darkroom Window Controls (never shrink or collide) */}
+            <View style={{ flexDirection: "row", alignItems: "center", height: "100%", gap: 4, flexShrink: 0 }}>
             {/* Clickable tabular page counter */}
             <View
               focusable
@@ -1642,6 +2086,9 @@ export function ReaderView(props: ReaderViewProps) {
               active={drawer() === "settings"}
               onPress={() => drawer.set(drawer() === "settings" ? "none" : "settings")}
             />
+
+            <WindowControls theme={t} darkroom />
+            </View>
           </View>
         </TitleBar>
 
@@ -2143,13 +2590,13 @@ export function ReaderView(props: ReaderViewProps) {
         </View>
       </If>
 
-      {/* ==================== RIGHT SLIDE-OVER SETTINGS DRAWER ==================== */}
+      {/* ==================== RIGHT SLIDE-OVER SETTINGS DRAWER (BELOW 48px TOP BAR) ==================== */}
       <If when={drawer() === "settings"}>
         <View
           onPress={() => drawer.set("none")}
           style={{
             position: "absolute",
-            top: 0,
+            top: 48,
             left: 0,
             right: 0,
             bottom: 0,
@@ -2393,13 +2840,13 @@ export function ReaderView(props: ReaderViewProps) {
         </View>
       </If>
 
-      {/* ==================== RIGHT THUMBNAILS DRAWER ==================== */}
+      {/* ==================== RIGHT THUMBNAILS DRAWER (BELOW 48px TOP BAR) ==================== */}
       <If when={drawer() === "thumbs"}>
         <View
           onPress={() => drawer.set("none")}
           style={{
             position: "absolute",
-            top: 0,
+            top: 48,
             left: 0,
             right: 0,
             bottom: 0,
@@ -2513,13 +2960,13 @@ export function ReaderView(props: ReaderViewProps) {
         </View>
       </If>
 
-      {/* ==================== RIGHT BOOKMARKS DRAWER ==================== */}
+      {/* ==================== RIGHT BOOKMARKS DRAWER (BELOW 48px TOP BAR) ==================== */}
       <If when={drawer() === "bookmarks"}>
         <View
           onPress={() => drawer.set("none")}
           style={{
             position: "absolute",
-            top: 0,
+            top: 48,
             left: 0,
             right: 0,
             bottom: 0,
@@ -2842,16 +3289,23 @@ function DrawerCloseBtn(props: { theme: () => ThemeTokens; onPress: () => void }
       onPress={props.onPress}
       style={{
         ...MOTION_INTERACTIVE,
-        width: 32,
-        height: 32,
-        borderRadius: 8,
-        backgroundColor: hovered() ? t().surface2 : "transparent",
-        transform: pressed() ? "scale(0.96)" : "scale(1)",
+        height: 28,
+        paddingLeft: 10,
+        paddingRight: 10,
+        borderRadius: 6,
+        borderWidth: 1,
+        borderColor: hovered() ? t().borderStrong : t().border,
+        backgroundColor: hovered() ? t().surface3 : t().surface2,
+        transform: pressed() ? "scale(0.97)" : "scale(1)",
+        flexDirection: "row",
         alignItems: "center",
         justifyContent: "center",
+        gap: 4,
       }}
     >
-      <MaaiIcon name="x" size={16} hover={hovered()} color={hovered() ? t().textPrimary : t().textMuted} />
+      <Text style={{ fontSize: 12, fontWeight: "500", color: hovered() ? t().textPrimary : t().textSecondary, fontFamily: FONT_SANS }}>
+        收起
+      </Text>
     </View>
   );
 }

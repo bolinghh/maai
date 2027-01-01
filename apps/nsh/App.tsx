@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, keymap, mount, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, keymap, mount, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Window } from "nsh/desktop";
 import type {
@@ -22,7 +22,7 @@ import {
   TABULAR_NUMS,
   type ThemeTokens,
 } from "./src/theme";
-import { groupIntoSeries } from "./src/series";
+import { groupIntoSeries, resolvedSeriesOf } from "./src/series";
 import { MaaiIcon, type IconName } from "./src/Icons";
 import { LibraryView } from "./src/LibraryView";
 import { ReaderView } from "./src/ReaderView";
@@ -52,6 +52,8 @@ function App() {
   const lan = signal<LanStatus>({ running: false });
   const importing = signal(false);
   const activeSession = signal<ActiveReaderSession | null>(null);
+  const viewportW = signal(1360);
+  const viewportH = signal(860);
   const toastText = signal("");
   const toastTone = signal<ToastTone>("default");
 
@@ -61,6 +63,11 @@ function App() {
   const cmdSelectedIdx = signal(0);
 
   const theme = computed(() => resolveTheme(themeDark(), themePalette()));
+
+  // Keep native window chrome / menus / scrollbars synced with active Darkroom Reader or theme mode
+  effect(() => {
+    setColorScheme(activeSession() || themeDark() ? "dark" : "light");
+  });
 
   let toastTimer: number | undefined;
   const showToast = (msg: string, tone?: ToastTone) => {
@@ -141,13 +148,11 @@ function App() {
   };
 
   const findSiblingsFor = (book: BookRecord): BookRecord[] => {
-    const groups = groupIntoSeries(books(), "title");
-    for (const g of groups) {
-      if (g.books.some((b) => b.id === book.id)) {
-        return g.books;
-      }
-    }
-    return [book];
+    const key = resolvedSeriesOf(book).toLowerCase();
+    const sameSeries = books().filter((b) => resolvedSeriesOf(b).toLowerCase() === key);
+    if (sameSeries.length <= 1) return [book];
+    const grouped = groupIntoSeries(sameSeries, "title");
+    return grouped[0]?.books ?? [book];
   };
 
   const openBook = async (
@@ -155,13 +160,19 @@ function App() {
     opts?: { initialPage?: number; startAtEnd?: boolean },
   ) => {
     try {
+      const requestedInitial =
+        opts?.initialPage !== undefined
+          ? opts.initialPage
+          : opts?.startAtEnd
+          ? Math.max(0, (book.pageCount || 1) - 1)
+          : book.currentPage;
       const res = await callNative<{
         book: BookRecord;
         pages: PageMeta[];
         pageCount: number;
         bookmarks: BookmarkRecord[];
         baseUrl: string;
-      }>("open_book", { bookId: book.id });
+      }>("open_book", { bookId: book.id, initialPage: requestedInitial });
 
       const maxPage = Math.max(0, res.pageCount - 1);
       const initialPage =
@@ -447,18 +458,30 @@ function App() {
   });
 
   return (
-    <View style={{ flex: 1, backgroundColor: theme().canvas, position: "relative" }}>
+    <View
+      onLayout={(e) => {
+        if (e.bounds.size.width > 200) viewportW.set(e.bounds.size.width);
+        if (e.bounds.size.height > 200) viewportH.set(e.bounds.size.height);
+      }}
+      style={{ flex: 1, backgroundColor: theme().canvas, position: "relative" }}
+    >
       <If when={activeSession()}>
         {(sess) => (
           <ReaderView
             session={sess}
             theme={theme}
             readerSettings={readerSettings}
+            initialStageW={viewportW()}
+            initialStageH={viewportH()}
             onUpdateReaderSettings={updateReaderSettings}
             onOpenSibling={(b, startAtEnd) => void openBook(b, { startAtEnd })}
             onBack={() => {
               activeSession.set(null);
               void refreshLibrary();
+              // Reclaim unleased manga bitmaps, encoded buffers, and book session after ReaderView unmounts
+              setTimeout(() => {
+                void callNative("release_reader_memory", {}).catch(() => {});
+              }, 80);
             }}
             onToast={showToast}
           />
@@ -700,7 +723,7 @@ function App() {
           style={{
             pointerEvents: "none",
             position: "absolute",
-            top: activeSession() ? 80 : undefined,
+            top: activeSession() ? 64 : undefined,
             bottom: activeSession() ? undefined : 24,
             left: 24,
             right: 24,
@@ -786,7 +809,7 @@ mount(() => (
   <Window
     id="main"
     title="Maai · 间合"
-    titleBar={{ style: "hidden" }}
+    titleBar={{ style: "hidden", controls: "app", height: 48 }}
     defaultSize={{ width: 1360, height: 860 }}
     defaultPosition="center"
     minSize={{ width: 880, height: 600 }}

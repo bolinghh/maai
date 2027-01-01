@@ -1,5 +1,5 @@
 import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
-import type { ViewStyle } from "nsh";
+import type { ScrollRef, ViewStyle } from "nsh";
 import { ContextMenu, Input, Menu, MenuItem, MenuSeparator, Switch, TitleBar, Tooltip } from "nsh/base";
 import logoImg from "../assets/logo.png";
 import type {
@@ -29,6 +29,7 @@ import {
 import { groupIntoSeries } from "./series";
 import { MaaiIcon, type IconName } from "./Icons";
 import { BatchEditModal, OrganizeLibraryModal } from "./LibraryModals";
+import { WindowControls } from "./WindowControls";
 
 export interface LibraryViewProps {
   theme: () => ThemeTokens;
@@ -56,7 +57,7 @@ export interface LibraryViewProps {
   onToast: (msg: string) => void;
 }
 
-const DENSITY_MIN_WIDTH: Record<GridDensity, number> = {
+const DENSITY_CARD_WIDTH: Record<GridDensity, number> = {
   compact: 152,
   comfortable: 184,
   spacious: 220,
@@ -93,8 +94,15 @@ export function LibraryView(props: LibraryViewProps) {
   });
   cleanup(() => clearTimeout(searchDebounceTimer));
 
-  // Measured main shelf width for flush responsive grid columns
+  // Measured main shelf width (for toolbar responsive breakpoints only)
   const shelfContainerW = signal(1060);
+
+  // Horizontal wheel-scroll support for "继续阅读" strip on compact windows
+  let recentScrollRef: ScrollRef | undefined;
+  const recentScrollX = signal(0);
+  const recentScrollMaxX = signal(0);
+  const recentViewportW = signal(960);
+  const recentHovered = signal(false);
 
   // Progressive pagination for large libraries
   const visibleLimit = signal(72);
@@ -240,6 +248,13 @@ export function LibraryView(props: LibraryViewProps) {
       .sort((a, b) => b.lastReadAt - a.lastReadAt)
       .slice(0, 8)
   );
+  const recentEffectiveMaxX = computed(() =>
+    Math.max(
+      recentScrollMaxX(),
+      Math.max(0, recentBooks().length * 172 - 16 - recentViewportW())
+    )
+  );
+  const recentHasOverflow = computed(() => recentEffectiveMaxX() > 2);
 
   const filteredBooks = computed(() => {
     const sh = shelf();
@@ -268,16 +283,9 @@ export function LibraryView(props: LibraryViewProps) {
   const visibleGroups = computed(() => seriesGroups().slice(0, visibleLimit()));
   const allSeriesCount = computed(() => groupIntoSeries(props.books(), "recent").length);
 
-  // Responsive card width aligned flush to container edges
+  // Stable fixed card width per density so resizing the window smoothly reflows columns without stretching covers
   const gridGap = computed(() => (prefs().gridDensity === "compact" ? 16 : 20));
-  const activeCardWidth = computed(() => {
-    const gap = gridGap();
-    const minW = DENSITY_MIN_WIDTH[prefs().gridDensity] ?? 184;
-    const avail = Math.max(320, shelfContainerW() - 48);
-    const cols = Math.max(2, Math.floor((avail + gap) / (minW + gap)));
-    const exact = Math.floor((avail - gap * (cols - 1)) / cols);
-    return Math.max(140, Math.min(280, exact));
-  });
+  const activeCardWidth = computed(() => DENSITY_CARD_WIDTH[prefs().gridDensity] ?? 184);
 
   const organizeTargetBooks = computed(() => {
     const sel = selectedIds();
@@ -634,6 +642,7 @@ export function LibraryView(props: LibraryViewProps) {
       <View
         style={{
           width: 248,
+          flexShrink: 0,
           backgroundColor: t().surface1,
           borderRightWidth: 1,
           borderColor: t().borderHairline,
@@ -813,12 +822,12 @@ export function LibraryView(props: LibraryViewProps) {
 
       {/* ==================== RIGHT MAIN AREA ==================== */}
       <View
-        style={{ flex: 1, flexDirection: "column" }}
+        style={{ flex: 1, minWidth: 0, flexShrink: 1, flexDirection: "column", overflow: "hidden" }}
         onLayout={(e) => {
           if (e.bounds.size.width > 200) shelfContainerW.set(e.bounds.size.width);
         }}
       >
-        {/* Integrated Custom TitleBar Toolbar (56px, clears OS window controls automatically) */}
+        {/* Integrated Custom TitleBar Toolbar (56px, in-flow WindowControls never overlap!) */}
         <TitleBar
           style={{
             height: 56,
@@ -831,28 +840,36 @@ export function LibraryView(props: LibraryViewProps) {
           <View
             style={{
               flex: 1,
-              paddingLeft: 24,
-              paddingRight: 16,
+              minWidth: 0,
+              flexShrink: 1,
+              height: "100%",
+              paddingLeft: shelfContainerW() < 740 ? 12 : 20,
+              paddingRight: 0,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
-              gap: 16,
+              gap: shelfContainerW() < 740 ? 8 : 12,
+              overflow: "hidden",
             }}
           >
-          {/* Search Box with inline clear & Ctrl+K keycap */}
+          {/* Flexible Search Box (shrinks gracefully on narrow windows so controls never collide) */}
           <View
             style={{
-              width: 320,
+              flex: 1,
+              minWidth: 88,
+              maxWidth: 320,
+              flexShrink: 1,
               height: 36,
               borderRadius: 8,
               borderWidth: 1,
               borderColor: t().border,
               backgroundColor: t().surface1,
-              paddingLeft: 12,
+              paddingLeft: 10,
               paddingRight: 6,
               flexDirection: "row",
               alignItems: "center",
               gap: 8,
+              overflow: "hidden",
             }}
           >
             <MaaiIcon name="search" size={16} color={t().textMuted} />
@@ -862,9 +879,17 @@ export function LibraryView(props: LibraryViewProps) {
                 search.set(e.value);
                 visibleLimit.set(72);
               }}
-              placeholder="搜索书名、系列、作者或标签"
+              placeholder={
+                shelfContainerW() < 700
+                  ? "搜索"
+                  : shelfContainerW() < 800
+                  ? "搜索书库"
+                  : "搜索书名、系列、作者或标签"
+              }
               style={{
                 flex: 1,
+                minWidth: 40,
+                flexShrink: 1,
                 height: 32,
                 borderWidth: 0,
                 backgroundColor: "transparent",
@@ -889,45 +914,57 @@ export function LibraryView(props: LibraryViewProps) {
                   borderRadius: 4,
                   alignItems: "center",
                   justifyContent: "center",
+                  flexShrink: 0,
                 }}
               >
                 <MaaiIcon name="x" size={14} color={t().textMuted} />
               </View>
             </If>
-            <View
-              focusable
-              focusVisibleStyle={focusRingStyle(t())}
-              onMouseEnter={() => kbdHovered.set(true)}
-              onMouseLeave={() => kbdHovered.set(false)}
-              onPress={props.onOpenCommandPalette}
-              tooltip={
-                <Tooltip placement="bottom" delay={260} style={tooltipStyle(t())}>
-                  <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>
-                    打开快速命令面板
-                  </Text>
-                </Tooltip>
-              }
-              style={{
-                ...MOTION_INTERACTIVE,
-                height: 22,
-                paddingLeft: 6,
-                paddingRight: 6,
-                borderRadius: 4,
-                backgroundColor: kbdHovered() ? t().surface3 : t().surface2,
-                borderWidth: 1,
-                borderColor: t().borderHairline,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Text style={{ fontSize: 11, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
-                Ctrl+K
-              </Text>
-            </View>
+            <If when={shelfContainerW() >= 900}>
+              <View
+                focusable
+                focusVisibleStyle={focusRingStyle(t())}
+                onMouseEnter={() => kbdHovered.set(true)}
+                onMouseLeave={() => kbdHovered.set(false)}
+                onPress={props.onOpenCommandPalette}
+                tooltip={
+                  <Tooltip placement="bottom" delay={260} style={tooltipStyle(t())}>
+                    <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>
+                      打开快速命令面板
+                    </Text>
+                  </Tooltip>
+                }
+                style={{
+                  ...MOTION_INTERACTIVE,
+                  height: 22,
+                  paddingLeft: 6,
+                  paddingRight: 6,
+                  borderRadius: 4,
+                  backgroundColor: kbdHovered() ? t().surface3 : t().surface2,
+                  borderWidth: 1,
+                  borderColor: t().borderHairline,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                }}
+              >
+                <Text style={{ fontSize: 11, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                  Ctrl+K
+                </Text>
+              </View>
+            </If>
           </View>
 
-          {/* Right Action Cluster: View Controls (promoted from scroll body) + Import + Overflow */}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          {/* Right Action Cluster + In-Flow Native Window Controls */}
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              height: "100%",
+              gap: shelfContainerW() < 740 ? 6 : 8,
+              flexShrink: 0,
+            }}
+          >
             <If when={isBookshelfView()}>
               <Menu
                 placement="bottom"
@@ -964,7 +1001,7 @@ export function LibraryView(props: LibraryViewProps) {
                 <MenuEntry theme={t} icon={sortBy() === "added" ? "check" : "plus"} label="按导入时间" onSelect={() => sortBy.set("added")} />
               </Menu>
 
-              <If when={prefs().viewMode === "grid"}>
+              <If when={prefs().viewMode === "grid" && shelfContainerW() >= 820}>
                 <View
                   onMouseEnter={() => densityHovered.set(true)}
                   onMouseLeave={() => densityHovered.set(false)}
@@ -995,87 +1032,89 @@ export function LibraryView(props: LibraryViewProps) {
                 </View>
               </If>
 
-              {/* Grid / List toggle */}
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  height: 36,
-                  padding: 4,
-                  borderRadius: 8,
-                  backgroundColor: t().surface2,
-                  borderWidth: 1,
-                  borderColor: t().borderHairline,
-                  gap: 2,
-                }}
-              >
+              {/* Grid / List toggle (moves into overflow menu on narrow windows < 700px) */}
+              <If when={shelfContainerW() >= 700}>
                 <View
-                  focusable
-                  focusVisibleStyle={focusRingStyle(t())}
-                  onMouseEnter={() => gridViewHovered.set(true)}
-                  onMouseLeave={() => gridViewHovered.set(false)}
-                  onPress={() => props.onUpdateLibraryPrefs({ viewMode: "grid" })}
-                  tooltip={
-                    <Tooltip placement="bottom" delay={260} style={tooltipStyle(t())}>
-                      <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>封面网格</Text>
-                    </Tooltip>
-                  }
                   style={{
-                    ...MOTION_INTERACTIVE,
-                    width: 28,
-                    height: 28,
-                    borderRadius: 6,
-                    backgroundColor: prefs().viewMode === "grid" ? t().surface1 : "transparent",
+                    flexDirection: "row",
                     alignItems: "center",
-                    justifyContent: "center",
+                    height: 36,
+                    padding: 4,
+                    borderRadius: 8,
+                    backgroundColor: t().surface2,
+                    borderWidth: 1,
+                    borderColor: t().borderHairline,
+                    gap: 2,
                   }}
                 >
-                  <MaaiIcon
-                    name="grid"
-                    size={16}
-                    hover={gridViewHovered()}
-                    color={prefs().viewMode === "grid" ? t().textPrimary : t().textMuted}
-                  />
+                  <View
+                    focusable
+                    focusVisibleStyle={focusRingStyle(t())}
+                    onMouseEnter={() => gridViewHovered.set(true)}
+                    onMouseLeave={() => gridViewHovered.set(false)}
+                    onPress={() => props.onUpdateLibraryPrefs({ viewMode: "grid" })}
+                    tooltip={
+                      <Tooltip placement="bottom" delay={260} style={tooltipStyle(t())}>
+                        <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>封面网格</Text>
+                      </Tooltip>
+                    }
+                    style={{
+                      ...MOTION_INTERACTIVE,
+                      width: 28,
+                      height: 28,
+                      borderRadius: 6,
+                      backgroundColor: prefs().viewMode === "grid" ? t().surface1 : "transparent",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <MaaiIcon
+                      name="grid"
+                      size={16}
+                      hover={gridViewHovered()}
+                      color={prefs().viewMode === "grid" ? t().textPrimary : t().textMuted}
+                    />
+                  </View>
+                  <View
+                    focusable
+                    focusVisibleStyle={focusRingStyle(t())}
+                    onMouseEnter={() => listViewHovered.set(true)}
+                    onMouseLeave={() => listViewHovered.set(false)}
+                    onPress={() => props.onUpdateLibraryPrefs({ viewMode: "list" })}
+                    tooltip={
+                      <Tooltip placement="bottom" delay={260} style={tooltipStyle(t())}>
+                        <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>紧凑列表</Text>
+                      </Tooltip>
+                    }
+                    style={{
+                      ...MOTION_INTERACTIVE,
+                      width: 28,
+                      height: 28,
+                      borderRadius: 6,
+                      backgroundColor: prefs().viewMode === "list" ? t().surface1 : "transparent",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <MaaiIcon
+                      name="list"
+                      size={16}
+                      hover={listViewHovered()}
+                      color={prefs().viewMode === "list" ? t().textPrimary : t().textMuted}
+                    />
+                  </View>
                 </View>
-                <View
-                  focusable
-                  focusVisibleStyle={focusRingStyle(t())}
-                  onMouseEnter={() => listViewHovered.set(true)}
-                  onMouseLeave={() => listViewHovered.set(false)}
-                  onPress={() => props.onUpdateLibraryPrefs({ viewMode: "list" })}
-                  tooltip={
-                    <Tooltip placement="bottom" delay={260} style={tooltipStyle(t())}>
-                      <Text style={{ fontSize: 12, color: "#f4f4f5", fontFamily: FONT_SANS }}>紧凑列表</Text>
-                    </Tooltip>
-                  }
-                  style={{
-                    ...MOTION_INTERACTIVE,
-                    width: 28,
-                    height: 28,
-                    borderRadius: 6,
-                    backgroundColor: prefs().viewMode === "list" ? t().surface1 : "transparent",
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <MaaiIcon
-                    name="list"
-                    size={16}
-                    hover={listViewHovered()}
-                    color={prefs().viewMode === "list" ? t().textPrimary : t().textMuted}
-                  />
-                </View>
-              </View>
 
-              <View
-                style={{
-                  width: 1,
-                  height: 20,
-                  backgroundColor: t().borderHairline,
-                  marginLeft: 4,
-                  marginRight: 4,
-                }}
-              />
+                <View
+                  style={{
+                    width: 1,
+                    height: 20,
+                    backgroundColor: t().borderHairline,
+                    marginLeft: 2,
+                    marginRight: 2,
+                  }}
+                />
+              </If>
             </If>
 
             {/* Primary Import Menu */}
@@ -1093,8 +1132,8 @@ export function LibraryView(props: LibraryViewProps) {
                   style={{
                     ...MOTION_INTERACTIVE,
                     height: 36,
-                    paddingLeft: 12,
-                    paddingRight: 12,
+                    paddingLeft: shelfContainerW() < 740 ? 10 : 12,
+                    paddingRight: shelfContainerW() < 740 ? 10 : 12,
                     borderRadius: 8,
                     backgroundColor: t().accent,
                     opacity: importHovered() ? 0.92 : 1,
@@ -1105,7 +1144,7 @@ export function LibraryView(props: LibraryViewProps) {
                 >
                   <MaaiIcon name="plus" size={16} hover={importHovered()} color={t().accentInk} />
                   <Text style={{ fontSize: 13, fontWeight: "500", color: t().accentInk, fontFamily: FONT_SANS }}>
-                    {props.importing() ? "导入中..." : "导入漫画"}
+                    {props.importing() ? "导入中..." : shelfContainerW() < 740 ? "导入" : "导入漫画"}
                   </Text>
                   <MaaiIcon name="chevron-down" size={14} hover={importHovered()} color={t().accentInk} />
                 </View>
@@ -1148,6 +1187,16 @@ export function LibraryView(props: LibraryViewProps) {
                 </View>
               }
             >
+              <If when={isBookshelfView() && shelfContainerW() < 700}>
+                <MenuEntry
+                  theme={t}
+                  icon={prefs().viewMode === "grid" ? "list" : "grid"}
+                  label={prefs().viewMode === "grid" ? "切换为紧凑列表" : "切换为封面网格"}
+                  onSelect={() =>
+                    props.onUpdateLibraryPrefs({ viewMode: prefs().viewMode === "grid" ? "list" : "grid" })
+                  }
+                />
+              </If>
               <MenuEntry theme={t} icon="bar-chart" label="阅读统计" onSelect={() => statsOpen.set(true)} />
               <MenuEntry
                 theme={t}
@@ -1187,6 +1236,8 @@ export function LibraryView(props: LibraryViewProps) {
                 }}
               />
             </Menu>
+
+            <WindowControls theme={t} />
           </View>
           </View>
         </TitleBar>
@@ -1601,6 +1652,7 @@ export function LibraryView(props: LibraryViewProps) {
         {/* ==================== MAIN BOOKSHELF ==================== */}
         <If when={isBookshelfView()}>
           <Scroll
+            scrollable={!(recentHovered() && recentHasOverflow())}
             scrollEventThrottle={80}
             onScroll={(e) => {
               const distFromBottom = e.contentSize.height - (e.offset.y + e.size.height);
@@ -1629,7 +1681,37 @@ export function LibraryView(props: LibraryViewProps) {
                       {`最近 ${recentBooks().length} 本`}
                     </Text>
                   </View>
-                  <Scroll horizontal style={{ height: 280 }}>
+                  <View
+                    onMouseEnter={() => recentHovered.set(true)}
+                    onMouseLeave={() => recentHovered.set(false)}
+                    onLayout={(e) => {
+                      if (e.bounds.size.width > 100) recentViewportW.set(e.bounds.size.width);
+                    }}
+                    onWheel={(e) => {
+                      const maxX = recentEffectiveMaxX();
+                      if (maxX <= 2) return;
+                      const primaryDelta =
+                        Math.abs(e.delta.y) >= Math.abs(e.delta.x) ? e.delta.y : e.delta.x;
+                      if (Math.abs(primaryDelta) < 0.001) return;
+                      const px = e.deltaMode === "lines" ? primaryDelta * 56 : primaryDelta;
+                      const nextX = Math.max(0, Math.min(maxX, recentScrollX() + px));
+                      recentScrollX.set(nextX);
+                      recentScrollRef?.scrollTo({ x: nextX, animated: false });
+                    }}
+                  >
+                  <Scroll
+                    ref={(r) => {
+                      recentScrollRef = r;
+                    }}
+                    horizontal
+                    fadingEdgeLength={{ start: 20, end: 20 }}
+                    scrollEventThrottle={32}
+                    onScroll={(e) => {
+                      recentScrollX.set(e.offset.x);
+                      recentScrollMaxX.set(Math.max(0, e.contentSize.width - e.size.width));
+                    }}
+                    style={{ height: 280 }}
+                  >
                     <View style={{ flexDirection: "row", gap: 16, paddingBottom: 8 }}>
                       <Each of={recentBooks()} key={(b) => `recent-${b.id}`}>
                         {(b) => (
@@ -1657,6 +1739,7 @@ export function LibraryView(props: LibraryViewProps) {
                       </Each>
                     </View>
                   </Scroll>
+                  </View>
                 </View>
               </If>
 

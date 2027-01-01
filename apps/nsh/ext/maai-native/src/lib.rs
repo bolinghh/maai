@@ -18,10 +18,9 @@ use maai_core::{
     comic_info::ComicInfoMeta,
     library::{now_ms, BookmarkRecord},
     organize::OrganizeOp,
-    pipeline::transcode_enhanced,
     remote::{lan::LanClient, webdav::WebDavClient, RemoteSourceConfig},
     source::BookSource,
-    Core, CoreConfig,
+    Core, CoreConfig, PageDeliveryOpts,
 };
 use maai_server::{start_server, ServerConfig, ServerHandle};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -43,6 +42,8 @@ struct RuntimeState {
     prewarm_gen: Arc<AtomicU64>,
     /// Bounded concurrency gate so prewarm never spawns unbounded OS threads.
     prewarm_sem: Arc<tokio::sync::Semaphore>,
+    /// Last actively opened local book ID so switching books immediately releases previous RAM.
+    last_book_id: Mutex<Option<String>>,
 }
 
 static STATE: OnceLock<Result<Arc<RuntimeState>, String>> = OnceLock::new();
@@ -59,6 +60,12 @@ fn app_dirs() -> (PathBuf, PathBuf) {
 fn state() -> Result<Arc<RuntimeState>, String> {
     STATE
         .get_or_init(|| {
+            // Keep NSH's process-wide decoded bitmap & encoded image budgets tightly bounded
+            // (128 MiB comfortably holds visible + 2 pre-decoded HiDPI spreads, cleared on book switch/exit).
+            nsh_core::image::budget().set_limit(128 << 20);
+            #[cfg(not(target_arch = "wasm32"))]
+            nsh_core::image::loader::loader().set_encoded_limit(16 << 20);
+
             let (data_dir, cache_dir) = app_dirs();
             let core = Core::open(CoreConfig::desktop_default(data_dir, cache_dir))
                 .map_err(|e| format!("failed to open maai-core: {e}"))?;
@@ -90,6 +97,7 @@ fn state() -> Result<Arc<RuntimeState>, String> {
                 library_dirty: Arc::new(AtomicBool::new(false)),
                 prewarm_gen: Arc::new(AtomicU64::new(0)),
                 prewarm_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+                last_book_id: Mutex::new(None),
             });
             rebuild_watchers(&st);
             Ok(st)
@@ -375,11 +383,55 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 .get_book(book_id)
                 .map_err(|e| e.to_string())?
                 .ok_or("book not found")?;
+
+            // Cancel previous book's prewarm & reclaim old book RAM/bitmaps on book switch
+            st.prewarm_gen.fetch_add(1, Ordering::SeqCst);
+            let switched_book = {
+                let mut prev = st.last_book_id.lock();
+                let changed = prev.as_deref() != Some(book_id);
+                *prev = Some(book_id.to_string());
+                changed
+            };
+            if switched_book {
+                st.core.trim_sessions(Some(book_id));
+                st.core.cache.clear_raw_ram();
+                nsh_core::image::budget().clear();
+                #[cfg(not(target_arch = "wasm32"))]
+                nsh_core::image::loader::loader().clear();
+            }
+
             let session = get_or_open_local_session(&st, book_id, Path::new(&book.source_path))?;
             let total = session.page_count();
-            // Probe first 30 pages dimensions rapidly (microseconds for ZIP/Dir) for spread detection
-            for i in 0..total.min(40) {
-                let _ = session.probe_page_dimensions(i);
+            let req_page = payload
+                .get("initialPage")
+                .and_then(Value::as_u64)
+                .map(|p| p as usize)
+                .unwrap_or(book.current_page as usize);
+            let start = if total > 0 { req_page.min(total - 1) } else { 0 };
+
+            // Probe dimensions for opening + next spread (up to 4 pages) so initial & first-turn
+            // aspect ratios are exact without delaying RPC return, and warm page `start` into L2 RAM.
+            if total > 0 {
+                let win_end = (start + 4).min(total);
+                for i in start..win_end {
+                    let _ = session.probe_page_dimensions(i);
+                }
+                if matches!(
+                    session.kind,
+                    maai_core::archive::BookKind::Directory
+                        | maai_core::archive::BookKind::Zip
+                        | maai_core::archive::BookKind::Epub
+                        | maai_core::archive::BookKind::Mobi
+                ) {
+                    let _ = session.read_page_bytes(start);
+                    if start + 1 < total {
+                        let s_bg = Arc::clone(&session);
+                        let next_idx = start + 1;
+                        st.rt.spawn_blocking(move || {
+                            let _ = s_bg.read_page_bytes(next_idx);
+                        });
+                    }
+                }
             }
             let _ = st.core.library.update_progress(
                 book_id,
@@ -399,6 +451,26 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 "bookmarks": bookmarks,
                 "baseUrl": st.local_base_url,
             }))
+        }
+
+        "release_reader_memory" => {
+            let keep = payload
+                .get("keepBookId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            st.prewarm_gen.fetch_add(1, Ordering::SeqCst);
+            if keep.is_none() {
+                *st.last_book_id.lock() = None;
+                st.core.trim_sessions(None);
+                st.core.cache.clear_raw_ram();
+            } else {
+                st.core.trim_sessions(keep);
+            }
+            // Drops every unleased decoded bitmap & encoded buffer in NSH (never touches visible views)
+            nsh_core::image::budget().clear();
+            #[cfg(not(target_arch = "wasm32"))]
+            nsh_core::image::loader::loader().clear();
+            to_json(json!({ "ok": true }))
         }
 
         "probe_page_dims" => {
@@ -984,6 +1056,10 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_u64).map(|n| n as usize).collect())
                 .unwrap_or_default();
+            let max_width = payload.get("maxWidth").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let max_height = payload.get("maxHeight").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let smart = payload.get("smart").and_then(Value::as_bool).unwrap_or(false);
+            let is_webtoon = payload.get("webtoon").and_then(Value::as_bool).unwrap_or(false);
             let auto_crop = payload.get("autoCrop").and_then(Value::as_bool).unwrap_or(false);
             let sharpen = payload.get("sharpen").and_then(Value::as_bool).unwrap_or(false);
             let sharp_strength = if sharpen {
@@ -1027,7 +1103,20 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
 
                         let total = session.page_count();
                         let needs_enhance = auto_crop || sharp_strength > 0.02;
-                        let cap = if is_pdf || needs_enhance { 2 } else { 4 };
+                        let cap = if is_pdf || needs_enhance { 2 } else { 6 };
+                        let delivery_opts = PageDeliveryOpts {
+                            max_width,
+                            max_height,
+                            format: String::new(),
+                            quality: 88,
+                            auto_crop,
+                            sharpen_strength: sharp_strength,
+                            sharpen_radius: sharp_radius,
+                            sharpen_threshold: sharp_threshold,
+                            smart,
+                            slice_index: None,
+                            slice_height: 2400,
+                        };
                         for idx in pages.into_iter().take(cap) {
                             if st_clone.prewarm_gen.load(Ordering::SeqCst) != epoch {
                                 break;
@@ -1035,35 +1124,21 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                             if idx >= total {
                                 continue;
                             }
-                            let Ok(raw) = session.read_page_bytes(idx) else {
-                                continue;
-                            };
-                            if needs_enhance {
-                                let sharp_key = (sharp_strength.clamp(0.0, 3.5) * 100.0).round() as u32;
-                                let cache_name = format!(
-                                    "srv-p{idx}-w0-c{}-s{sharp_key}-r{sharp_radius}-t{sharp_threshold}-jpeg.bin",
-                                    if auto_crop { 1 } else { 0 }
-                                );
-                                let ram_key = format!("{}:{cache_name}", session.book_key);
-                                if st_clone.core.cache.get_encoded(&ram_key).is_none()
-                                    && st_clone.core.cache.read_disk(&session.book_key, &cache_name).is_none()
-                                {
-                                    if let Ok((out, _)) = transcode_enhanced(
-                                        &raw,
-                                        0,
-                                        8192,
-                                        auto_crop,
-                                        sharp_strength.clamp(0.0, 3.5),
-                                        sharp_radius,
-                                        sharp_threshold,
-                                        "jpeg",
-                                        90,
-                                    ) {
-                                        let _ = st_clone.core.cache.write_disk(&session.book_key, &cache_name, &out);
-                                        st_clone.core.cache.put_encoded(ram_key, Arc::from(out));
+                            let mut opts = delivery_opts.clone();
+                            // In webtoon mode, proactively slice upcoming ultra-tall strips onto disk in 1 pass
+                            if is_webtoon && !needs_enhance {
+                                if let Some((ow, oh)) = session.probe_page_dimensions(idx) {
+                                    if oh > 4096 && (oh as f32) > (ow as f32) * 2.2 {
+                                        opts.max_width = 1440;
+                                        opts.slice_index = Some(0);
+                                        opts.slice_height = 2400;
                                     }
                                 }
                             }
+                            // Pre-transcode viewport JPEG / slices (or pass-through raw bytes) into L2c/L3 cache
+                            let _ = st_clone
+                                .core
+                                .render_page_for_delivery(&session, idx, &opts);
                         }
                     })
                     .await;

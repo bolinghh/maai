@@ -491,6 +491,7 @@ impl BookSession {
             natord::compare(&an, &bn)
         });
 
+        // Avoid N synchronous stat + header-read syscalls on open; dimensions are probed lazily around initial_page
         let pages = files
             .iter()
             .enumerate()
@@ -499,16 +500,13 @@ impl BookSession {
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                let size = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                // Ultra-fast header-only probe for local directories
-                let dims = imagesize::size(p).ok().map(|s| (s.width as u32, s.height as u32));
                 PageMeta {
                     index: i,
                     mime: guess_mime_from_name(&name).to_string(),
                     name,
-                    size,
-                    width: dims.map(|(w, _)| w),
-                    height: dims.map(|(_, h)| h),
+                    size: 0,
+                    width: None,
+                    height: None,
                 }
             })
             .collect();
@@ -670,7 +668,15 @@ impl BookSession {
         }
 
         let shared: Arc<[u8]> = Arc::from(bytes);
-        self.cache.put_raw(&self.book_key, index, Arc::clone(&shared));
+        // Bypass `raw_ram` for huge single pages (> 4 MB in Directory where OS page cache already holds it,
+        // or > 6 MB for archives) so giant scans never evict the entire L2 raw cache or double-buffer in heap.
+        let ram_limit = match &self.backend {
+            BookBackend::Directory(_) => 4 * 1024 * 1024,
+            _ => 6 * 1024 * 1024,
+        };
+        if shared.len() <= ram_limit {
+            self.cache.put_raw(&self.book_key, index, Arc::clone(&shared));
+        }
         Ok(shared)
     }
 
@@ -712,6 +718,7 @@ impl BookSession {
             None => unrar::Archive::new(local_path).open_for_processing(),
         }
         .map_err(|e| MaaiError::Archive(e.to_string()))?;
+        let is_solid = archive.is_solid();
 
         let mut target_data: Option<Vec<u8>> = None;
         while let Some(header) = archive
@@ -720,18 +727,27 @@ impl BookSession {
         {
             let name = header.entry().filename.to_string_lossy().to_string();
             if let Some(&idx) = index_by_name.get(name.as_str()) {
-                let disk_name = format!("p-{idx}.bin");
-                let already = self.cache.disk_path(&self.book_key, &disk_name).is_file();
-                if !already || idx == target_index {
+                // Non-solid RAR: seek directly over all other entries in O(1) without decompressing!
+                if !is_solid && idx != target_index {
+                    archive = header
+                        .skip()
+                        .map_err(|e| MaaiError::Archive(e.to_string()))?;
+                    continue;
+                }
+                let already_ram = self.cache.get_raw(&self.book_key, idx).is_some();
+                if idx == target_index || (is_solid && !already_ram) {
                     let (data, next) = header
                         .read()
                         .map_err(|e| MaaiError::Archive(e.to_string()))?;
-                    let _ = self.cache.write_disk(&self.book_key, &disk_name, &data);
                     if idx == target_index {
+                        let _ = self
+                            .cache
+                            .write_disk(&self.book_key, &format!("p-{idx}.bin"), &data);
                         target_data = Some(data);
-                        // Stop early once target page is ready so Page 0 appears immediately!
                         return Ok(target_data.unwrap());
                     }
+                    // For solid archives, stash passed entries in L2 RAM (zero blocking disk writes!)
+                    self.cache.put_raw(&self.book_key, idx, Arc::from(data));
                     archive = next;
                     continue;
                 }
@@ -768,13 +784,15 @@ impl BookSession {
                 if let Some(&idx) = index_by_name.get(entry.name()) {
                     let mut data = Vec::with_capacity(entry.size().min(MAX_PAGE_BYTES) as usize);
                     r.take(MAX_PAGE_BYTES + 1).read_to_end(&mut data)?;
-                    let _ = self
-                        .cache
-                        .write_disk(&self.book_key, &format!("p-{idx}.bin"), &data);
                     if idx == target_index {
+                        let _ = self
+                            .cache
+                            .write_disk(&self.book_key, &format!("p-{idx}.bin"), &data);
                         target_data = Some(data);
                         return Ok(false); // Stop early once target page is decoded!
                     }
+                    // Stash intermediate solid entries into L2 RAM without blocking on N disk writes
+                    self.cache.put_raw(&self.book_key, idx, Arc::from(data));
                 }
                 Ok(true)
             })

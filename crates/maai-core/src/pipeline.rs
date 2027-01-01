@@ -3,7 +3,7 @@ use std::io::Cursor;
 use fast_image_resize::{
     images::Image as FirImage, FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
 };
-use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageFormat, RgbaImage};
+use image::{codecs::jpeg::JpegEncoder, DynamicImage, ExtendedColorType, ImageFormat, RgbaImage};
 use rayon::prelude::*;
 use zune_jpeg::{
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
@@ -90,6 +90,130 @@ fn decode_jpeg_simd(bytes: &[u8]) -> Result<RgbaImage> {
         .ok_or_else(|| MaaiError::Decode("missing jpeg info".into()))?;
     RgbaImage::from_raw(info.width as u32, info.height as u32, pixels)
         .ok_or_else(|| MaaiError::Decode("rgba buffer size mismatch".into()))
+}
+
+/// Fast RGB-only decode (3 bytes/px, avoids RGBA allocation + `to_rgb8` copy for viewport JPEG downscaling).
+pub fn decode_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    if is_jpeg(bytes) {
+        if let Ok(rgb) = decode_jpeg_rgb_simd(bytes) {
+            return Ok(rgb);
+        }
+    }
+    let dyn_img = image::load_from_memory(bytes)
+        .map_err(|e| MaaiError::Decode(format!("failed to decode image: {e}")))?;
+    let rgb = dyn_img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    Ok((w, h, rgb.into_raw()))
+}
+
+fn decode_jpeg_rgb_simd(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let pixels = decoder
+        .decode()
+        .map_err(|e| MaaiError::Decode(format!("zune-jpeg rgb decode failed: {e:?}")))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| MaaiError::Decode("missing jpeg info".into()))?;
+    let expected = (info.width as usize)
+        .saturating_mul(info.height as usize)
+        .saturating_mul(3);
+    if pixels.len() != expected {
+        return Err(MaaiError::Decode("rgb buffer size mismatch".into()));
+    }
+    Ok((info.width as u32, info.height as u32, pixels))
+}
+
+fn resize_rgb_simd(
+    src_w: u32,
+    src_h: u32,
+    src_rgb: Vec<u8>,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>> {
+    if dst_w == src_w && dst_h == src_h {
+        return Ok(src_rgb);
+    }
+    let src = FirImage::from_vec_u8(src_w, src_h, src_rgb, PixelType::U8x3)
+        .map_err(|e| MaaiError::Decode(format!("fir rgb src error: {e}")))?;
+    let mut dst = FirImage::new(dst_w, dst_h, PixelType::U8x3);
+    let mut resizer = Resizer::new();
+    // CatmullRom is 2-3x faster than Lanczos3 on huge scans while keeping ink lines crisp
+    let filter = if (src_w as u64) * (src_h as u64) > 6_000_000 || src_w > dst_w.saturating_mul(2) {
+        FilterType::CatmullRom
+    } else {
+        FilterType::Lanczos3
+    };
+    resizer
+        .resize(
+            &src,
+            &mut dst,
+            &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter)),
+        )
+        .map_err(|e| MaaiError::Decode(format!("fir rgb resize error: {e}")))?;
+    Ok(dst.into_vec())
+}
+
+fn encode_rgb_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
+    let mut out = Cursor::new(Vec::with_capacity(64 * 1024));
+    let mut enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(50, 95));
+    enc.encode(rgb, w, h, ExtendedColorType::Rgb8)
+        .map_err(|e| MaaiError::Decode(format!("jpeg encode error: {e}")))?;
+    Ok(out.into_inner())
+}
+
+/// Ultra-fast RGB-direct viewport downscaler for huge scans (saves 25%+ RAM and skips RGBA conversion).
+/// Preserves horizontal width on ultra-tall webtoon strips (`h > w * 3`) instead of crushing width.
+pub fn transcode_viewport_fast(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, &'static str)> {
+    let (orig_w, orig_h, src_rgb) = decode_rgb(bytes)?;
+    let is_tall_strip = orig_h > orig_w.saturating_mul(3);
+    let (dst_w, dst_h) = if is_tall_strip {
+        compute_target_dims(orig_w, orig_h, max_width, 8192)
+    } else {
+        compute_viewport_dims(orig_w, orig_h, max_width, max_height)
+    };
+    let resized = resize_rgb_simd(orig_w, orig_h, src_rgb, dst_w, dst_h)?;
+    let jpeg = encode_rgb_jpeg(&resized, dst_w, dst_h, quality)?;
+    Ok((jpeg, "image/jpeg"))
+}
+
+/// Decode a tall stitched webtoon strip ONCE, resize horizontally to `target_width` (if wider),
+/// and split into compact JPEG tiles of height `tile_height` (default 2400px).
+/// Returns `(tile_jpegs, scaled_width, scaled_height)`.
+pub fn slice_tall_image_to_jpegs(
+    bytes: &[u8],
+    target_width: u32,
+    tile_height: u32,
+    quality: u8,
+) -> Result<(Vec<Vec<u8>>, u32, u32)> {
+    let (orig_w, orig_h, src_rgb) = decode_rgb(bytes)?;
+    let (dst_w, dst_h) = if target_width > 0 && orig_w > target_width {
+        let scale = target_width as f64 / orig_w as f64;
+        (
+            target_width.max(1),
+            ((orig_h as f64 * scale).round() as u32).max(1),
+        )
+    } else {
+        (orig_w, orig_h)
+    };
+    let resized = resize_rgb_simd(orig_w, orig_h, src_rgb, dst_w, dst_h)?;
+    let step = tile_height.clamp(1024, 4096);
+    let row_bytes = (dst_w as usize) * 3;
+    let mut tiles = Vec::with_capacity((dst_h as usize).div_ceil(step as usize));
+    let mut y = 0u32;
+    while y < dst_h {
+        let h = (dst_h - y).min(step);
+        let start = (y as usize) * row_bytes;
+        let end = ((y + h) as usize) * row_bytes;
+        tiles.push(encode_rgb_jpeg(&resized[start..end], dst_w, h, quality)?);
+        y += h;
+    }
+    Ok((tiles, dst_w, dst_h))
 }
 
 /// Full MangaMeeya-style CPU decode + optional auto-crop + SIMD Lanczos3/Bilinear resize pipeline.
@@ -422,6 +546,22 @@ pub fn detect_margin_crop(img: &RgbaImage) -> Option<CropRect> {
 
 fn luma(px: [u8; 4]) -> u8 {
     ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as u8
+}
+
+fn compute_viewport_dims(w: u32, h: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    let mut scale = 1.0f64;
+    if max_width > 0 && w > max_width {
+        scale = scale.min(max_width as f64 / w as f64);
+    }
+    if max_height > 0 && h > max_height {
+        scale = scale.min(max_height as f64 / h as f64);
+    }
+    if scale >= 0.999 {
+        return (w, h);
+    }
+    let nw = ((w as f64 * scale).round() as u32).max(1);
+    let nh = ((h as f64 * scale).round() as u32).max(1);
+    (nw, nh)
 }
 
 fn compute_target_dims(w: u32, h: u32, target_width: u32, max_dimension: u32) -> (u32, u32) {

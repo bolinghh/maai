@@ -195,6 +195,10 @@ export function coverUrlFor(baseUrl: string, book: BookRecord): string {
 
 export interface PageEnhancementOpts {
   maxWidth?: number;
+  maxHeight?: number;
+  smart?: boolean;
+  slice?: number;
+  sliceH?: number;
   autoCrop?: boolean;
   sharpen?: boolean;
   sharpenStrength?: number;
@@ -213,7 +217,16 @@ export function pageUrlFor(
   const params: string[] = [];
   if (token) params.push(`token=${encodeURIComponent(token)}`);
   const o: PageEnhancementOpts = typeof opts === "number" ? { maxWidth: opts } : (opts ?? {});
-  if (o.maxWidth && o.maxWidth > 0) params.push(`w=${o.maxWidth}&fmt=webp`);
+  if (o.smart) params.push("smart=1");
+  if (o.maxWidth && o.maxWidth > 0) {
+    params.push(`w=${Math.round(o.maxWidth)}`);
+    if (!o.smart && o.slice === undefined) params.push("fmt=webp");
+  }
+  if (o.maxHeight && o.maxHeight > 0) params.push(`h=${Math.round(o.maxHeight)}`);
+  if (o.slice !== undefined && o.slice >= 0) {
+    params.push(`slice=${Math.round(o.slice)}`);
+    if (o.sliceH && o.sliceH > 0) params.push(`sliceH=${Math.round(o.sliceH)}`);
+  }
   if (o.autoCrop) params.push("crop=1");
   if (o.sharpen && (o.sharpenStrength ?? 0) > 0.05) {
     params.push(`sharp=${(o.sharpenStrength ?? 1.0).toFixed(2)}`);

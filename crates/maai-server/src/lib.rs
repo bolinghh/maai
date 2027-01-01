@@ -17,9 +17,8 @@ use tower_http::cors::CorsLayer;
 use maai_core::{
     archive::BookSession,
     library::ProgressSyncItem,
-    pipeline::transcode_enhanced,
     remote::lan::{LanPagesResponse, LanServerInfo},
-    Core,
+    Core, PageDeliveryOpts,
 };
 
 pub const MDNS_SERVICE_TYPE: &str = "_maai._tcp.local.";
@@ -267,8 +266,10 @@ async fn handle_book_pages(
 
 #[derive(Deserialize, Default)]
 struct PageQuery {
-    /// Target max width (e.g. `1440` for mobile screens). 0 or omitted = original image.
+    /// Target max width (e.g. `1600` for double-page spread, `2200` for single page). 0 or omitted = original.
     w: Option<u32>,
+    /// Target max height (used in smart viewport delivery for normal aspect pages).
+    h: Option<u32>,
     /// Output format: `webp` | `jpeg` | `png`.
     fmt: Option<String>,
     /// Quality 50..=95.
@@ -281,6 +282,14 @@ struct PageQuery {
     srad: Option<u32>,
     /// USM screentone noise threshold (`0..=40`).
     sthr: Option<u8>,
+    /// Smart viewport mode (`1`): zero-touch pass-through when already viewport-sized & <= 3 MB;
+    /// fast RGB-direct SIMD downscale only when oversized or heavy.
+    smart: Option<u8>,
+    /// 0-based vertical tile index for ultra-tall stitched webtoon strips.
+    slice: Option<u32>,
+    /// Tile height in scaled pixels (default 2400).
+    #[serde(rename = "sliceH")]
+    slice_h: Option<u32>,
 }
 
 fn render_session_page(
@@ -289,71 +298,28 @@ fn render_session_page(
     index: usize,
     query: &PageQuery,
 ) -> Result<(Arc<[u8]>, String), (StatusCode, String)> {
-    let width = query.w.unwrap_or(0);
-    let fmt = query.fmt.as_deref().unwrap_or("");
-    let auto_crop = query.crop.unwrap_or(0) != 0;
-    let sharp = query.sharp.unwrap_or(0.0).clamp(0.0, 3.5);
-    let srad = query.srad.unwrap_or(1).clamp(1, 3);
-    let sthr = query.sthr.unwrap_or(6).min(40);
-    let needs_process = width > 0 || !fmt.is_empty() || auto_crop || sharp > 0.02;
-
-    if needs_process {
-        let out_fmt = if fmt.is_empty() { "jpeg" } else { fmt };
-        let sharp_key = (sharp * 100.0).round() as u32;
-        let cache_name = format!(
-            "srv-p{index}-w{width}-c{}-s{sharp_key}-r{srad}-t{sthr}-{out_fmt}.bin",
-            if auto_crop { 1 } else { 0 }
-        );
-        let ram_key = format!("{}:{cache_name}", session.book_key);
-
-        // L2c RAM hit (zero disk I/O!)
-        if let Some(hit) = core.cache.get_encoded(&ram_key) {
-            let mime = maai_core::library::sniff_image_mime(&hit).to_string();
-            return Ok((hit, mime));
-        }
-
-        // L3 disk hit -> promote to L2c RAM
-        if let Some(hit) = core.cache.read_disk(&session.book_key, &cache_name) {
-            let mime = maai_core::library::sniff_image_mime(&hit).to_string();
-            let arc: Arc<[u8]> = Arc::from(hit);
-            core.cache.put_encoded(ram_key, Arc::clone(&arc));
-            return Ok((arc, mime));
-        }
-
-        let raw = session
-            .read_page_bytes(index)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let max_h = if width > 0 { width.saturating_mul(4).max(4096) } else { 8192 };
-        let (out, out_mime) = transcode_enhanced(
-            &raw,
-            width,
-            max_h,
-            auto_crop,
-            sharp,
-            srad,
-            sthr,
-            out_fmt,
-            query.q.unwrap_or(90),
-        )
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let _ = core.cache.write_disk(&session.book_key, &cache_name, &out);
-        let arc: Arc<[u8]> = Arc::from(out);
-        core.cache.put_encoded(ram_key, Arc::clone(&arc));
-        return Ok((arc, out_mime.to_string()));
-    }
-
-    let raw = session
-        .read_page_bytes(index)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let mime = maai_core::library::sniff_image_mime(&raw).to_string();
-    Ok((raw, mime))
+    let opts = PageDeliveryOpts {
+        max_width: query.w.unwrap_or(0),
+        max_height: query.h.unwrap_or(0),
+        format: query.fmt.clone().unwrap_or_default(),
+        quality: query.q.unwrap_or(88),
+        auto_crop: query.crop.unwrap_or(0) != 0,
+        sharpen_strength: query.sharp.unwrap_or(0.0),
+        sharpen_radius: query.srad.unwrap_or(1),
+        sharpen_threshold: query.sthr.unwrap_or(6),
+        smart: query.smart.unwrap_or(0) != 0,
+        slice_index: query.slice,
+        slice_height: query.slice_h.unwrap_or(2400),
+    };
+    core.render_page_for_delivery(session, index, &opts)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-fn image_response(bytes: Arc<[u8]>, mime: String) -> Response {
+fn image_response(bytes: Arc<[u8]>, mime: String, cache_control: &'static str) -> Response {
     (
         [
             (header::CONTENT_TYPE, mime),
-            (header::CACHE_CONTROL, "public, max-age=86400".to_string()),
+            (header::CACHE_CONTROL, cache_control.to_string()),
         ],
         Bytes::from_owner(bytes),
     )
@@ -373,24 +339,29 @@ async fn handle_book_page(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
-    Ok(image_response(bytes, mime))
+    // Avoid duplicating full-resolution manga pages into client HTTP disk caches
+    Ok(image_response(bytes, mime, "no-store"))
 }
 
 async fn handle_book_thumb(
     State(state): State<AppState>,
     AxumPath((id, index)): AxumPath<(String, usize)>,
 ) -> Result<Response, (StatusCode, String)> {
-    handle_book_page(
-        State(state),
-        AxumPath((id, index)),
-        Query(PageQuery {
-            w: Some(320),
-            fmt: Some("jpeg".into()),
-            q: Some(78),
-            ..PageQuery::default()
-        }),
-    )
+    let st = state.clone();
+    let q = PageQuery {
+        w: Some(320),
+        fmt: Some("jpeg".into()),
+        q: Some(78),
+        ..PageQuery::default()
+    };
+    let (bytes, mime) = tokio::task::spawn_blocking(move || {
+        let session = get_or_open_session(&st, &id)?;
+        render_session_page(&st.core, &session, index, &q)
+    })
     .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    Ok(image_response(bytes, mime, "public, max-age=86400"))
 }
 
 async fn handle_remote_page(
@@ -409,24 +380,31 @@ async fn handle_remote_page(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
-    Ok(image_response(bytes, mime))
+    Ok(image_response(bytes, mime, "no-store"))
 }
 
 async fn handle_remote_thumb(
     State(state): State<AppState>,
     AxumPath((sid, index)): AxumPath<(String, usize)>,
 ) -> Result<Response, (StatusCode, String)> {
-    handle_remote_page(
-        State(state),
-        AxumPath((sid, index)),
-        Query(PageQuery {
-            w: Some(320),
-            fmt: Some("jpeg".into()),
-            q: Some(78),
-            ..PageQuery::default()
-        }),
-    )
+    let st = state.clone();
+    let q = PageQuery {
+        w: Some(320),
+        fmt: Some("jpeg".into()),
+        q: Some(78),
+        ..PageQuery::default()
+    };
+    let (bytes, mime) = tokio::task::spawn_blocking(move || {
+        let session = st
+            .core
+            .get_remote_session(&sid)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "remote session expired or not found".into()))?;
+        render_session_page(&st.core, &session, index, &q)
+    })
     .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    Ok(image_response(bytes, mime, "public, max-age=86400"))
 }
 
 async fn handle_book_cover(
@@ -435,26 +413,38 @@ async fn handle_book_cover(
 ) -> Result<Response, (StatusCode, String)> {
     let st = state.clone();
     let (bytes, mime) = tokio::task::spawn_blocking(move || -> Result<(Arc<[u8]>, String), (StatusCode, String)> {
-        if let Ok(Some(book)) = st.core.library.get_book(&id) {
-            if let Some(cover_id) = book.cover_id.as_deref() {
-                let ram_key = format!("cover:{cover_id}:{}", book.cover_rev);
-                if let Some(hit) = st.core.cache.get_encoded(&ram_key) {
-                    let mime = maai_core::library::sniff_image_mime(&hit).to_string();
-                    return Ok((hit, mime));
-                }
-                if let Some(path) = st.core.library.cover_path(cover_id) {
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        let mime = maai_core::library::sniff_image_mime(&bytes).to_string();
-                        let arc: Arc<[u8]> = Arc::from(bytes);
-                        st.core.cache.put_encoded(ram_key, Arc::clone(&arc));
-                        return Ok((arc, mime));
-                    }
+        let book = st
+            .core
+            .library
+            .get_book(&id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "book not found".into()))?;
+
+        if let Some(cover_id) = book.cover_id.as_deref() {
+            let ram_key = format!("cover:{cover_id}:{}", book.cover_rev);
+            if let Some(hit) = st.core.cache.get_encoded(&ram_key) {
+                let mime = maai_core::library::sniff_image_mime(&hit).to_string();
+                return Ok((hit, mime));
+            }
+            if let Some(path) = st.core.library.cover_path(cover_id) {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let mime = maai_core::library::sniff_image_mime(&bytes).to_string();
+                    let arc: Arc<[u8]> = Arc::from(bytes);
+                    st.core.cache.put_encoded(ram_key, Arc::clone(&arc));
+                    return Ok((arc, mime));
                 }
             }
         }
 
-        // First-page fallback cover: generate once, cache in RAM + disk, and persist to covers/
-        let session = get_or_open_session(&st, &id)?;
+        // First-page fallback cover: open transiently without polluting reader `sessions` or `raw_ram`
+        let reuse = st.core.sessions.get(&id);
+        let session = match reuse.as_ref() {
+            Some(s) => Arc::clone(s),
+            None => st
+                .core
+                .open_local_book(Path::new(&book.source_path), None)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        };
         let q = PageQuery {
             w: Some(320),
             fmt: Some("jpeg".into()),
@@ -462,6 +452,9 @@ async fn handle_book_cover(
             ..PageQuery::default()
         };
         let (arc, mime) = render_session_page(&st.core, &session, 0, &q)?;
+        if reuse.is_none() {
+            st.core.cache.evict_raw(&session.book_key, 0);
+        }
         let cover_id = format!("auto-{id}");
         if let Ok(rev) = st.core.library.write_cover_bytes(&cover_id, &arc) {
             let _ = st.core.library.update_comics_cover_meta(&[id], Some(&cover_id), rev);
@@ -471,7 +464,7 @@ async fn handle_book_cover(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
-    Ok(image_response(bytes, mime))
+    Ok(image_response(bytes, mime, "public, max-age=86400"))
 }
 
 async fn handle_sync_progress(

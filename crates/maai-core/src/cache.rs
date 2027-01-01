@@ -118,6 +118,22 @@ impl CacheManager {
         );
     }
 
+    pub fn evict_raw(&self, book_key: &str, page_index: usize) {
+        self.raw_ram.invalidate(&RawPageKey {
+            book_key: book_key.to_string(),
+            page_index,
+        });
+    }
+
+    /// Immediately release all cached raw page bytes & decoded frames from RAM
+    /// (preserves `encoded_ram` so library covers stay instant).
+    pub fn clear_raw_ram(&self) {
+        self.raw_ram.invalidate_all();
+        self.frame_ram.invalidate_all();
+        self.raw_ram.run_pending_tasks();
+        self.frame_ram.run_pending_tasks();
+    }
+
     pub fn get_frame(&self, key: &FrameCacheKey) -> Option<Arc<DecodedFrame>> {
         self.frame_ram.get(key)
     }
@@ -158,6 +174,9 @@ impl CacheManager {
         self.raw_ram.invalidate_all();
         self.frame_ram.invalidate_all();
         self.encoded_ram.invalidate_all();
+        self.raw_ram.run_pending_tasks();
+        self.frame_ram.run_pending_tasks();
+        self.encoded_ram.run_pending_tasks();
         if self.disk_root.exists() {
             for entry in fs::read_dir(&self.disk_root)? {
                 if let Ok(entry) = entry {
