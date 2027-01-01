@@ -32,7 +32,10 @@ use crate::{
     cache::CacheManager,
     error::Result,
     library::{sniff_image_mime, LibraryDb},
-    pipeline::{probe_dimensions, slice_tall_image_to_jpegs, transcode_enhanced, transcode_viewport_fast},
+    pipeline::{
+        is_animated_image, probe_dimensions, slice_tall_image_to_jpegs, transcode_enhanced_split,
+        transcode_viewport_split,
+    },
     scheduler::DecodeScheduler,
     source::BookSource,
 };
@@ -55,6 +58,8 @@ pub struct PageDeliveryOpts {
     pub slice_index: Option<u32>,
     /// Tile height in scaled pixels (default 2400).
     pub slice_height: u32,
+    /// Optional horizontal split half (`Some(1)` = left half, `Some(2)` = right half) for wide spreads.
+    pub split_half: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -197,6 +202,8 @@ impl Core {
         opts: &PageDeliveryOpts,
     ) -> Result<(Arc<[u8]>, String)> {
         const SMART_PASSTHROUGH_MAX_BYTES: usize = 3 * 1024 * 1024;
+        const MAX_ANIMATED_PASSTHROUGH_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_ANIMATED_PIXELS: u64 = 100_000_000;
 
         let width = opts.max_width;
         let height = opts.max_height;
@@ -205,6 +212,7 @@ impl Core {
         let sharp = opts.sharpen_strength.clamp(0.0, 3.5);
         let srad = opts.sharpen_radius.clamp(1, 3);
         let sthr = opts.sharpen_threshold.min(40);
+        let split_half = opts.split_half.filter(|&h| h == 1 || h == 2);
         let has_enhance = auto_crop || sharp > 0.02;
 
         // 1. Vertical tile slicing path for ultra-tall stitched webtoons (decodes source ONCE for all tiles!)
@@ -260,11 +268,12 @@ impl Core {
             return Ok((out, "image/jpeg".to_string()));
         }
 
-        // 2. Smart viewport delivery path (pass-through normal pages at 0ms; fast RGB-downscale huge scans!)
+        // 2. Smart viewport delivery path (pass-through normal & animated pages at 0ms; fast RGB-downscale huge scans!)
         if opts.smart && !has_enhance && opts.format.is_empty() {
             let max_w = if width > 0 { width } else { 2200 };
             let max_h = if height > 0 { height } else { max_w.saturating_mul(2).max(2800) };
-            let cache_name = format!("svp-p{index}-w{max_w}-h{max_h}-q{quality}.jpg");
+            let half_tag = split_half.unwrap_or(0);
+            let cache_name = format!("svp-p{index}-h{half_tag}-w{max_w}-h{max_h}-q{quality}.jpg");
             let ram_key = format!("{}:{cache_name}", session.book_key);
 
             if let Some(hit) = self.cache.get_encoded(&ram_key) {
@@ -277,25 +286,38 @@ impl Core {
             }
 
             let raw = session.read_page_bytes(index)?;
-            let within_dims = match probe_dimensions(&raw) {
-                Some((ow, oh)) => {
-                    let is_tall = oh > ow.saturating_mul(3);
-                    if is_tall {
-                        ow <= (max_w as f32 * 1.15) as u32 && oh <= 8192
-                    } else {
-                        ow <= (max_w as f32 * 1.15) as u32 && oh <= (max_h as f32 * 1.15) as u32
-                    }
+            let dims = probe_dimensions(&raw);
+
+            // Preserve original animated GIF / WebP / APNG playback (bounded to <= 32 MiB & <= 100 MP)
+            if split_half.is_none() && raw.len() <= MAX_ANIMATED_PASSTHROUGH_BYTES && is_animated_image(&raw) {
+                let pixels_ok = dims.map_or(true, |(ow, oh)| (ow as u64) * (oh as u64) <= MAX_ANIMATED_PIXELS);
+                if pixels_ok {
+                    let mime = sniff_image_mime(&raw).to_string();
+                    return Ok((raw, mime));
                 }
-                None => false,
-            };
-            if within_dims && raw.len() <= SMART_PASSTHROUGH_MAX_BYTES {
-                let mime = sniff_image_mime(&raw).to_string();
-                return Ok((raw, mime));
+            }
+
+            if split_half.is_none() {
+                let within_dims = match dims {
+                    Some((ow, oh)) => {
+                        let is_tall = oh > ow.saturating_mul(3);
+                        if is_tall {
+                            ow <= (max_w as f32 * 1.15) as u32 && oh <= 8192
+                        } else {
+                            ow <= (max_w as f32 * 1.15) as u32 && oh <= (max_h as f32 * 1.15) as u32
+                        }
+                    }
+                    None => false,
+                };
+                if within_dims && raw.len() <= SMART_PASSTHROUGH_MAX_BYTES {
+                    let mime = sniff_image_mime(&raw).to_string();
+                    return Ok((raw, mime));
+                }
             }
 
             let (out, out_mime) = {
                 let _permit = self.heavy_decode_gate.acquire();
-                transcode_viewport_fast(&raw, max_w, max_h, quality)?
+                transcode_viewport_split(&raw, max_w, max_h, split_half, quality)?
             };
             if raw.len() > SMART_PASSTHROUGH_MAX_BYTES {
                 self.cache.evict_raw(&session.book_key, index);
@@ -306,13 +328,14 @@ impl Core {
             return Ok((arc, out_mime.to_string()));
         }
 
-        // 3. Explicit transcode / enhancement path (thumbs, auto-crop, USM sharpen, explicit format/width)
-        let needs_process = width > 0 || !opts.format.is_empty() || has_enhance;
+        // 3. Explicit transcode / enhancement / split path (thumbs, auto-crop, USM sharpen, split_half, explicit format/width)
+        let needs_process = width > 0 || !opts.format.is_empty() || has_enhance || split_half.is_some();
         if needs_process {
             let out_fmt = if opts.format.is_empty() { "jpeg" } else { opts.format.as_str() };
             let sharp_key = (sharp * 100.0).round() as u32;
+            let half_tag = split_half.unwrap_or(0);
             let cache_name = format!(
-                "srv-p{index}-w{width}-c{}-s{sharp_key}-r{srad}-t{sthr}-{out_fmt}.bin",
+                "srv-p{index}-h{half_tag}-w{width}-c{}-s{sharp_key}-r{srad}-t{sthr}-{out_fmt}.bin",
                 if auto_crop { 1 } else { 0 }
             );
             let ram_key = format!("{}:{cache_name}", session.book_key);
@@ -339,7 +362,7 @@ impl Core {
                     } else {
                         8192
                     };
-                    transcode_viewport_fast(&raw, width, max_h, quality)?
+                    transcode_viewport_split(&raw, width, max_h, split_half, quality)?
                 } else {
                     let max_h = if height > 0 {
                         height
@@ -348,7 +371,18 @@ impl Core {
                     } else {
                         8192
                     };
-                    transcode_enhanced(&raw, width, max_h, auto_crop, sharp, srad, sthr, out_fmt, quality)?
+                    transcode_enhanced_split(
+                        &raw,
+                        width,
+                        max_h,
+                        auto_crop,
+                        split_half,
+                        sharp,
+                        srad,
+                        sthr,
+                        out_fmt,
+                        quality,
+                    )?
                 }
             };
             if raw.len() > SMART_PASSTHROUGH_MAX_BYTES {

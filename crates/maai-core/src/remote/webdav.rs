@@ -141,6 +141,108 @@ impl WebDavClient {
             16 * 1024 * 1024,
         )))
     }
+
+    /// Test connectivity & auth against the WebDAV endpoint (`PROPFIND Depth: 0`, fallback `OPTIONS`/`HEAD`).
+    pub async fn test_connection(&self) -> Result<()> {
+        let method = Method::from_bytes(b"PROPFIND")
+            .map_err(|e| MaaiError::Remote(e.to_string()))?;
+        let resp = self
+            .auth(
+                self.http
+                    .request(method, self.base_url.clone())
+                    .header("Depth", "0"),
+            )
+            .send()
+            .await
+            .map_err(|e| MaaiError::Remote(format!("WebDAV connection failed: {e}")))?;
+        let code = resp.status();
+        if code.is_success() || code.as_u16() == 207 {
+            return Ok(());
+        }
+        Err(MaaiError::Remote(format!(
+            "WebDAV returned HTTP {}",
+            code
+        )))
+    }
+
+    /// Download a small remote file (e.g. lightweight sync snapshot JSON). Returns `Ok(None)` on 404.
+    pub async fn get_bytes(&self, rel_path: &str) -> Result<Option<Vec<u8>>> {
+        let url = self.resolve_url(rel_path)?;
+        let resp = self
+            .auth(self.http.get(url))
+            .send()
+            .await
+            .map_err(|e| MaaiError::Remote(format!("WebDAV GET failed: {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(MaaiError::Remote(format!(
+                "WebDAV GET returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| MaaiError::Remote(e.to_string()))?;
+        Ok(Some(bytes.to_vec()))
+    }
+
+    /// Ensure parent collections exist for a nested relative path via `MKCOL`.
+    pub async fn ensure_parent_dirs(&self, rel_path: &str) -> Result<()> {
+        let trimmed = rel_path.trim_start_matches('/');
+        let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() <= 1 {
+            return Ok(());
+        }
+        let mkcol = Method::from_bytes(b"MKCOL")
+            .map_err(|e| MaaiError::Remote(e.to_string()))?;
+        let mut cur = String::new();
+        for dir in &parts[..parts.len() - 1] {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(dir);
+            let url = self.resolve_url(&format!("{cur}/"))?;
+            let resp = self
+                .auth(self.http.request(mkcol.clone(), url))
+                .send()
+                .await
+                .map_err(|e| MaaiError::Remote(format!("WebDAV MKCOL failed: {e}")))?;
+            let code = resp.status().as_u16();
+            // 201 Created, 200/204 OK, 405 Method Not Allowed / 301 / 409 already exists
+            if !(resp.status().is_success() || code == 405 || code == 301 || code == 409) {
+                return Err(MaaiError::Remote(format!(
+                    "WebDAV MKCOL returned HTTP {code}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Upload bytes to a remote path via HTTP `PUT` (creating parent directories if needed).
+    pub async fn put_bytes(&self, rel_path: &str, data: Vec<u8>, content_type: &str) -> Result<()> {
+        let _ = self.ensure_parent_dirs(rel_path).await;
+        let url = self.resolve_url(rel_path)?;
+        let resp = self
+            .auth(
+                self.http
+                    .put(url)
+                    .header("Content-Type", content_type)
+                    .body(data),
+            )
+            .send()
+            .await
+            .map_err(|e| MaaiError::Remote(format!("WebDAV PUT failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(MaaiError::Remote(format!(
+                "WebDAV PUT returned HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
 }
 
 struct WebDavRangeSource {

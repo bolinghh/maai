@@ -13,6 +13,7 @@ import type { ScrollRef, ViewStyle } from "nsh";
 import { Input, Menu, MenuItem, MenuSeparator, Slider, Switch, TitleBar, Tooltip } from "nsh/base";
 import type {
   ActiveReaderSession,
+  BookReaderOverride,
   BookRecord,
   BookmarkRecord,
   PageEnhancementOpts,
@@ -36,9 +37,11 @@ export interface ReaderViewProps {
   session: () => ActiveReaderSession;
   theme: () => ThemeTokens;
   readerSettings: () => ReaderSettings;
+  bookOverrides: () => Record<string, BookReaderOverride>;
   initialStageW?: number;
   initialStageH?: number;
   onUpdateReaderSettings: (patch: Partial<ReaderSettings>) => void;
+  onSetBookOverride: (bookId: string, override: BookReaderOverride | null) => void;
   onOpenSibling: (book: BookRecord, startAtEnd?: boolean) => void;
   onBack: () => void;
   onToast: (msg: string) => void;
@@ -94,30 +97,42 @@ export function ReaderView(props: ReaderViewProps) {
   const t = () => props.theme();
   const rs = () => props.readerSettings();
 
+  const initialOverride = props.bookOverrides()[s().bookId];
+  const usePerBookSettings = signal(Boolean(initialOverride));
+
   const currentPage = signal(s().initialPage);
-  const rtl = signal(s().rtl);
-  const doublePage = signal(rs().defaultDoublePage);
-  const webtoon = signal(rs().defaultReadMode === "webtoon");
+  const splitSubPage = signal<0 | 1>(0);
+  const rtl = signal(
+    initialOverride?.direction ? initialOverride.direction === "rtl" : s().rtl
+  );
+  const doublePage = signal(initialOverride?.doublePage ?? rs().defaultDoublePage);
+  const webtoon = signal(
+    (initialOverride?.readMode ?? rs().defaultReadMode) === "webtoon"
+  );
   const spreadOffset = signal(s().book?.spreadOffset ?? 0);
   const autoSpread = signal(s().book?.autoSpread ?? true);
 
-  const fitMode = signal<0 | 1 | 2>(0); // 0=适应高度, 1=适应宽度, 2=原始尺寸
+  const fitMode = signal<0 | 1 | 2>(initialOverride?.fitMode ?? 0); // 0=适应高度, 1=适应宽度, 2=原始尺寸
   const rotation = signal(0);
   const zoom = signal(1.0);
   const panX = signal(0);
   const panY = signal(0);
 
-  // Persisted global visual & enhancement settings
-  const brightness = signal(100 + rs().brightness);
-  const contrast = signal(rs().contrast);
-  const warm = signal(rs().warmth);
-  const invert = signal(rs().invert);
-  const sharpen = signal(rs().sharpen);
+  // Visual, layout & enhancement settings (scoped to per-book override when `usePerBookSettings` is ON)
+  const brightness = signal(100 + (initialOverride?.brightness ?? rs().brightness));
+  const contrast = signal(initialOverride?.contrast ?? rs().contrast);
+  const warm = signal(initialOverride?.warmth ?? rs().warmth);
+  const nightDim = signal(initialOverride?.nightDim ?? rs().nightDim ?? 0);
+  const invert = signal(initialOverride?.invert ?? rs().invert);
+  const sharpen = signal(initialOverride?.sharpen ?? rs().sharpen);
   const sharpenStrength = signal(rs().sharpenStrength);
   const sharpenRadius = signal(rs().sharpenRadius);
   const sharpenThreshold = signal(rs().sharpenThreshold);
-  const autoCrop = signal(rs().autoCrop);
+  const autoCrop = signal(initialOverride?.autoCrop ?? rs().autoCrop);
   const loupeZoom = signal(rs().loupeZoom);
+  const splitSpread = signal(initialOverride?.splitSpread ?? rs().splitSpread ?? false);
+  const seamlessChapter = signal(rs().seamlessChapter ?? true);
+  const webtoonWidthPct = signal(initialOverride?.webtoonWidthPct ?? rs().webtoonWidthPct ?? 85);
 
   // Runtime-measured page aspect ratios + true original pixel dimensions (from header probes)
   const loadedRatios = signal<Record<number, number>>({});
@@ -190,6 +205,47 @@ export function ReaderView(props: ReaderViewProps) {
   let lastOverscrollDir: "next" | "prev" | null = null;
   let lastOverscrollTs = 0;
   let chapterSwitching = false;
+  let chapterEnteredAt = Date.now();
+  let suppressSettingsPersist = false;
+
+  const buildCurrentBookOverride = (): BookReaderOverride => ({
+    readMode: webtoon() ? "webtoon" : "paged",
+    doublePage: doublePage(),
+    direction: rtl() ? "rtl" : "ltr",
+    fitMode: fitMode(),
+    splitSpread: splitSpread(),
+    webtoonWidthPct: webtoonWidthPct(),
+    nightDim: nightDim(),
+    brightness: brightness() - 100,
+    contrast: contrast(),
+    warmth: warm(),
+    invert: invert(),
+    sharpen: sharpen(),
+    autoCrop: autoCrop(),
+  });
+
+  const applyEffectiveSettingsFor = (bookId: string, defaultRtl: boolean) => {
+    const g = rs();
+    const ov = props.bookOverrides()[bookId];
+    suppressSettingsPersist = true;
+    usePerBookSettings.set(Boolean(ov));
+    webtoon.set((ov?.readMode ?? g.defaultReadMode) === "webtoon");
+    doublePage.set(ov?.doublePage ?? g.defaultDoublePage);
+    rtl.set(ov?.direction ? ov.direction === "rtl" : defaultRtl);
+    fitMode.set(ov?.fitMode ?? 0);
+    splitSpread.set(ov?.splitSpread ?? g.splitSpread ?? false);
+    webtoonWidthPct.set(ov?.webtoonWidthPct ?? g.webtoonWidthPct ?? 85);
+    nightDim.set(ov?.nightDim ?? g.nightDim ?? 0);
+    brightness.set(100 + (ov?.brightness ?? g.brightness));
+    contrast.set(ov?.contrast ?? g.contrast);
+    warm.set(ov?.warmth ?? g.warmth);
+    invert.set(ov?.invert ?? g.invert);
+    sharpen.set(ov?.sharpen ?? g.sharpen);
+    autoCrop.set(ov?.autoCrop ?? g.autoCrop);
+    setTimeout(() => {
+      suppressSettingsPersist = false;
+    }, 50);
+  };
 
   const hudShown = computed(
     () => hudVisible() || hudLocked() || hudHovered() || jumpOpen() || drawer() !== "none"
@@ -230,14 +286,16 @@ export function ReaderView(props: ReaderViewProps) {
     if (sess.bookId !== lastSessionId) {
       lastSessionId = sess.bookId;
       chapterSwitching = false;
+      chapterEnteredAt = Date.now();
       lastOverscrollDir = null;
       webtoonRestoredFor = "";
       probedChunks.clear();
       queueMicrotask(() => {
         currentPage.set(sess.initialPage);
+        splitSubPage.set(0);
         predecodePage.set(sess.initialPage);
         lastTurnDir.set(1);
-        rtl.set(sess.rtl);
+        applyEffectiveSettingsFor(sess.bookId, sess.rtl);
         spreadOffset.set(sess.book?.spreadOffset ?? 0);
         autoSpread.set(sess.book?.autoSpread ?? true);
         bookmarks.set(sess.bookmarks);
@@ -288,32 +346,49 @@ export function ReaderView(props: ReaderViewProps) {
     }
   });
 
-  // Persist global reader settings (debounced)
+  // Persist reader settings (either scoped to per-book override or global defaults, debounced)
   let settingsTimer: number | undefined;
   let settingsHydrated = false;
   effect(() => {
-    const patch: Partial<ReaderSettings> = {
-      brightness: brightness() - 100,
-      contrast: contrast(),
-      warmth: warm(),
-      invert: invert(),
-      sharpen: sharpen(),
+    const perBook = usePerBookSettings();
+    const bookId = s().bookId;
+    const hasLocalBook = Boolean(s().book);
+    const curOverride = buildCurrentBookOverride();
+    const globalAlwaysPatch: Partial<ReaderSettings> = {
       sharpenStrength: sharpenStrength(),
       sharpenRadius: sharpenRadius(),
       sharpenThreshold: sharpenThreshold(),
-      autoCrop: autoCrop(),
       loupeZoom: loupeZoom(),
-      defaultReadMode: webtoon() ? "webtoon" : "paged",
-      defaultDoublePage: doublePage(),
       autoScrollSpeed: autoScrollSpeed(),
+      seamlessChapter: seamlessChapter(),
+    };
+    const fullGlobalPatch: Partial<ReaderSettings> = {
+      ...globalAlwaysPatch,
+      brightness: curOverride.brightness,
+      contrast: curOverride.contrast,
+      warmth: curOverride.warmth,
+      nightDim: curOverride.nightDim,
+      invert: curOverride.invert,
+      sharpen: curOverride.sharpen,
+      autoCrop: curOverride.autoCrop,
+      defaultReadMode: curOverride.readMode,
+      defaultDoublePage: curOverride.doublePage,
+      splitSpread: curOverride.splitSpread,
+      webtoonWidthPct: curOverride.webtoonWidthPct,
     };
     if (!settingsHydrated) {
       settingsHydrated = true;
       return;
     }
+    if (suppressSettingsPersist) return;
     clearTimeout(settingsTimer);
     settingsTimer = setTimeout(() => {
-      props.onUpdateReaderSettings(patch);
+      if (perBook && hasLocalBook) {
+        props.onSetBookOverride(bookId, curOverride);
+        props.onUpdateReaderSettings(globalAlwaysPatch);
+      } else {
+        props.onUpdateReaderSettings(fullGlobalPatch);
+      }
     }, 360);
   });
   cleanup(() => clearTimeout(settingsTimer));
@@ -328,8 +403,16 @@ export function ReaderView(props: ReaderViewProps) {
       const maxY = webtoonMaxY();
       const nextY = webtoonScrollY() + 2.6 * speed;
       if (maxY > 40 && nextY >= maxY - 4) {
-        autoScrollOn.set(false);
         const nxt = nextChapter();
+        if (nxt && seamlessChapter()) {
+          if (!chapterSwitching) {
+            chapterSwitching = true;
+            props.onToast(tr("reader.switchNext", { title: nxt.title }));
+            props.onOpenSibling(nxt, false);
+          }
+          return;
+        }
+        autoScrollOn.set(false);
         if (nxt) {
           props.onToast(tr("reader.webtoonBottomHint", { title: nxt.title }));
         }
@@ -394,10 +477,18 @@ export function ReaderView(props: ReaderViewProps) {
     }
   };
 
+  const isWideSpreadRatio = (idx: number) => pageAspect(idx) > 1.25;
+
   const isWidePage = (idx: number) => {
     if (!autoSpread()) return false;
-    return pageAspect(idx) > 1.25;
+    return isWideSpreadRatio(idx);
   };
+
+  const isSplitCandidate = (idx: number) =>
+    splitSpread() && !doublePage() && !webtoon() && isWideSpreadRatio(idx);
+
+  const splitHalfFor = (sub: 0 | 1): "left" | "right" =>
+    rtl() ? (sub === 0 ? "right" : "left") : sub === 0 ? "left" : "right";
 
   const spreadSizesFor = (idx: number) => {
     const r1 = pageAspect(idx);
@@ -424,6 +515,7 @@ export function ReaderView(props: ReaderViewProps) {
 
   const atLastPage = computed(() => {
     const cur = currentPage();
+    if (isSplitCandidate(cur) && splitSubPage() === 0) return false;
     const step = showingDouble() ? 2 : 1;
     return cur + step >= totalPages();
   });
@@ -470,11 +562,13 @@ export function ReaderView(props: ReaderViewProps) {
     return { ...base, smart: true, maxWidth: 2200, maxHeight: 2800 };
   });
 
-  const pageUrl = (idx: number, sliceIndex?: number) => {
+  const pageUrl = (idx: number, sliceIndex?: number, splitHalf?: "left" | "right") => {
     const base = enhanceOpts();
     const opts =
       sliceIndex !== undefined && sliceIndex >= 0
         ? { ...base, smart: true, maxWidth: WEBTOON_SLICE_TARGET_W, slice: sliceIndex, sliceH: WEBTOON_SLICE_H }
+        : splitHalf
+        ? { ...base, half: splitHalf }
         : base.smart && doublePage() && !webtoon() && isWidePage(idx)
         ? { ...base, maxWidth: 2400, maxHeight: 2400 }
         : base;
@@ -484,7 +578,10 @@ export function ReaderView(props: ReaderViewProps) {
   const thumbUrl = (idx: number) =>
     thumbUrlFor(s().baseUrl, s().bookId, idx, s().token, s().remoteSessionId);
 
-  const primaryUrl = computed(() => pageUrl(currentPage()));
+  const activeSplitHalf = computed<"left" | "right" | undefined>(() =>
+    isSplitCandidate(currentPage()) ? splitHalfFor(splitSubPage()) : undefined
+  );
+  const primaryUrl = computed(() => pageUrl(currentPage(), undefined, activeSplitHalf()));
   const secondaryUrl = computed(() => (showingDouble() ? pageUrl(currentPage() + 1) : null));
   // Both pages of a spread must finish loading before atomic swap clears the previous spread backdrop
   const activeSpreadReady = computed(() => {
@@ -519,7 +616,7 @@ export function ReaderView(props: ReaderViewProps) {
   // Normal books pre-decode 2 spreads ahead (4 pages); heavy/huge-scan books throttle to 1 spread (1-2 pages)
   // so huge images never spike RAM or compete with the visible spread.
   const predecodeItems = computed(() => {
-    if (webtoon() || !hasShownFirstPage()) return [] as Array<{ index: number; url: string; w: number; h: number }>;
+    if (webtoon() || !hasShownFirstPage()) return [] as Array<{ index: number; url: string; w: number; h: number; isSplit?: boolean }>;
     const sess = s();
     const total = sess.pageCount;
     const base = predecodePage();
@@ -545,9 +642,20 @@ export function ReaderView(props: ReaderViewProps) {
 
     const seen = new Set<number>([cur]);
     if (showingDouble()) seen.add(cur + 1);
-    const out: Array<{ index: number; url: string; w: number; h: number }> = [];
+    const out: Array<{ index: number; url: string; w: number; h: number; isSplit?: boolean }> = [];
     const singleW = fitMode() === 1 ? stageW() : stageW() - 16;
     const singleH = fitMode() === 1 ? Math.round(stageW() * 1.42) : stageH() - 16;
+
+    // When viewing the first half of a split landscape spread, pre-decode the second half immediately!
+    if (isSplitCandidate(cur) && splitSubPage() === 0) {
+      out.push({
+        index: cur,
+        url: pageUrl(cur, undefined, splitHalfFor(1)),
+        w: singleW,
+        h: singleH,
+        isSplit: true,
+      });
+    }
 
     for (const idx of candidates) {
       if (idx < 0 || idx >= total || seen.has(idx)) continue;
@@ -560,27 +668,33 @@ export function ReaderView(props: ReaderViewProps) {
         w = idx === pairStart ? sz.w1 : sz.w2;
         h = sz.h;
       }
+      const preHalf = isSplitCandidate(idx) ? splitHalfFor(dir === 1 ? 0 : 1) : undefined;
       out.push({
         index: idx,
-        url: pageUrl(idx),
+        url: pageUrl(idx, undefined, preHalf),
         w,
         h,
+        isSplit: Boolean(preHalf),
       });
     }
     return out;
   });
 
   // Windowed Webtoon Layout with automatic vertical slicing for ultra-tall stitched strips (origH > 4096px)
-  // so 20,000px+ long PNGs only mount the 2-4 visible 2400px tiles on screen!
+  // AND optional horizontal spread splitting (stacks right-then-left for RTL, left-then-right for LTR).
   interface WebtoonSegment {
     key: string;
     pageIndex: number;
     sliceIndex: number;
+    splitHalf?: "left" | "right";
     height: number;
     offset: number;
     marginBottom: number;
   }
-  const webtoonTargetW = computed(() => Math.min(stageW() - 32, Math.round(960 * zoom())));
+  const webtoonTargetW = computed(() => {
+    const baseW = Math.max(320, Math.round((stageW() - 32) * (webtoonWidthPct() / 100)));
+    return Math.min(stageW() - 16, Math.round(baseW * zoom()));
+  });
   const webtoonLayout = computed(() => {
     const total = totalPages();
     const w = webtoonTargetW();
@@ -588,6 +702,8 @@ export function ReaderView(props: ReaderViewProps) {
     const origMap = probedOrigDims();
     const ratios = loadedRatios();
     const allowSlice = !wantsOriginalRes() && !autoCrop() && !sharpen();
+    const doSplit = splitSpread();
+    const isRtl = rtl();
     const gap = 4;
     const segments: WebtoonSegment[] = [];
     const pageOffsets: number[] = new Array(total);
@@ -627,16 +743,36 @@ export function ReaderView(props: ReaderViewProps) {
             : ratios[i] && ratios[i]! > 0.1
             ? ratios[i]!
             : bookDefaultAspect();
-        const h = Math.max(120, Math.round(w / r));
-        segments.push({
-          key: `p${i}`,
-          pageIndex: i,
-          sliceIndex: -1,
-          height: h,
-          offset: y,
-          marginBottom: gap,
-        });
-        y += h + gap;
+
+        if (doSplit && r > 1.25) {
+          const halfRatio = Math.max(0.25, r / 2);
+          const halfH = Math.max(120, Math.round(w / halfRatio));
+          const order: Array<"left" | "right"> = isRtl ? ["right", "left"] : ["left", "right"];
+          for (let k = 0; k < 2; k++) {
+            const half = order[k]!;
+            segments.push({
+              key: `p${i}-h-${half}`,
+              pageIndex: i,
+              sliceIndex: -1,
+              splitHalf: half,
+              height: halfH,
+              offset: y,
+              marginBottom: gap,
+            });
+            y += halfH + gap;
+          }
+        } else {
+          const h = Math.max(120, Math.round(w / r));
+          segments.push({
+            key: `p${i}`,
+            pageIndex: i,
+            sliceIndex: -1,
+            height: h,
+            offset: y,
+            marginBottom: gap,
+          });
+          y += h + gap;
+        }
       }
     }
     return { segments, pageOffsets, totalHeight: Math.max(0, y - gap) };
@@ -816,7 +952,9 @@ export function ReaderView(props: ReaderViewProps) {
     const target = dir === "next" ? nextChapter() : prevChapter();
     if (!target) return;
     const now = Date.now();
-    if (lastOverscrollDir === dir && now - lastOverscrollTs < 1500) {
+    // Brief cooldown right after entering a chapter so wheel momentum never skips 2 chapters at once
+    if (now - chapterEnteredAt < 500) return;
+    if (seamlessChapter() || (lastOverscrollDir === dir && now - lastOverscrollTs < 1500)) {
       chapterSwitching = true;
       lastOverscrollDir = null;
       props.onToast(
@@ -836,14 +974,15 @@ export function ReaderView(props: ReaderViewProps) {
     }
   };
 
-  const goTo = (target: number) => {
+  const goTo = (target: number, targetSub: 0 | 1 = 0) => {
     const clamped = Math.max(0, Math.min(totalPages() - 1, target));
-    if (clamped !== currentPage()) {
-      const dir: 1 | -1 = clamped > currentPage() ? 1 : -1;
+    if (clamped !== currentPage() || targetSub !== splitSubPage()) {
+      const dir: 1 | -1 = clamped > currentPage() || (clamped === currentPage() && targetSub > splitSubPage()) ? 1 : -1;
       snapshotBeforeTurn();
       lastTurnDir.set(dir);
       activeLoadFailed.set(false);
       currentPage.set(clamped);
+      splitSubPage.set(targetSub);
       panX.set(0);
       panY.set(0);
       lastOverscrollDir = null;
@@ -888,32 +1027,42 @@ export function ReaderView(props: ReaderViewProps) {
   };
 
   const nextPage = (allowChapterSwitch = false) => {
+    const cur = currentPage();
+    if (isSplitCandidate(cur) && splitSubPage() === 0) {
+      goTo(cur, 1);
+      return;
+    }
     if (atLastPage()) {
       if (allowChapterSwitch) triggerBoundaryChapterSwitch("next");
       return;
     }
     const step = showingDouble() ? 2 : 1;
-    goTo(currentPage() + step);
+    goTo(cur + step, 0);
   };
 
   const prevPage = (allowChapterSwitch = false) => {
-    if (currentPage() <= 0) {
+    const cur = currentPage();
+    if (isSplitCandidate(cur) && splitSubPage() === 1) {
+      goTo(cur, 0);
+      return;
+    }
+    if (cur <= 0) {
       if (allowChapterSwitch) triggerBoundaryChapterSwitch("prev");
       return;
     }
-    const cur = currentPage();
     if (!doublePage() || webtoon()) {
-      goTo(cur - 1);
+      const dest = cur - 1;
+      goTo(dest, isSplitCandidate(dest) ? 1 : 0);
       return;
     }
     if (spreadOffset() === 1 && cur === 1) {
-      goTo(0);
+      goTo(0, 0);
       return;
     }
     if (cur >= 2 && !isWidePage(cur - 1) && !isWidePage(cur - 2)) {
-      goTo(cur - 2);
+      goTo(cur - 2, 0);
     } else {
-      goTo(cur - 1);
+      goTo(cur - 1, 0);
     }
   };
 
@@ -924,12 +1073,14 @@ export function ReaderView(props: ReaderViewProps) {
     brightness.set(100);
     contrast.set(100);
     warm.set(0);
+    nightDim.set(0);
     invert.set(false);
     sharpen.set(false);
     sharpenStrength.set(1.0);
     sharpenRadius.set(1);
     sharpenThreshold.set(6);
     autoCrop.set(false);
+    webtoonWidthPct.set(85);
     rotation.set(0);
     fitMode.set(0);
   };
@@ -1261,10 +1412,14 @@ export function ReaderView(props: ReaderViewProps) {
             <Each of={webtoonWindow().items} key={(seg) => seg.key}>
               {(seg) => (
                 <Image
-                  src={pageUrl(seg().pageIndex, seg().sliceIndex >= 0 ? seg().sliceIndex : undefined)}
+                  src={pageUrl(
+                    seg().pageIndex,
+                    seg().sliceIndex >= 0 ? seg().sliceIndex : undefined,
+                    seg().splitHalf
+                  )}
                   fadeDuration={0}
                   onLoad={(e) => {
-                    if (seg().sliceIndex < 0) {
+                    if (seg().sliceIndex < 0 && !seg().splitHalf) {
                       recordMeasuredSize(seg().pageIndex, e.size.width, e.size.height);
                     }
                   }}
@@ -1377,7 +1532,11 @@ export function ReaderView(props: ReaderViewProps) {
                   <Image
                     src={item().url}
                     fadeDuration={0}
-                    onLoad={(e) => recordMeasuredSize(item().index, e.size.width, e.size.height)}
+                    onLoad={(e) => {
+                      if (!item().isSplit) {
+                        recordMeasuredSize(item().index, e.size.width, e.size.height);
+                      }
+                    }}
                     style={{
                       width: item().w,
                       height: item().h,
@@ -1460,10 +1619,12 @@ export function ReaderView(props: ReaderViewProps) {
           >
             <Image
               src={primaryUrl()}
-              placeholder={instantCoverPlaceholder()}
+              placeholder={activeSplitHalf() ? undefined : instantCoverPlaceholder()}
               fadeDuration={0}
               onLoad={(e) => {
-                recordMeasuredSize(currentPage(), e.size.width, e.size.height);
+                if (!activeSplitHalf()) {
+                  recordMeasuredSize(currentPage(), e.size.width, e.size.height);
+                }
                 activePrimaryLoadedUrl.set(primaryUrl());
                 activeLoadFailed.set(false);
                 maybeCommitSpread();
@@ -1566,6 +1727,21 @@ export function ReaderView(props: ReaderViewProps) {
             </View>
           </If>
         </View>
+      </If>
+
+      {/* Soft Night Dimming Overlay (25%–100% brightness without distorting full-color pages or HUD) */}
+      <If when={nightDim() > 0}>
+        <View
+          style={{
+            pointerEvents: "none",
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: `rgba(0,0,0,${(nightDim() / 100).toFixed(2)})`,
+          }}
+        />
       </If>
       </View>
 
@@ -1993,7 +2169,9 @@ export function ReaderView(props: ReaderViewProps) {
                   fontVariant: TABULAR_NUMS,
                 }}
               >
-                {`${currentPage() + 1} / ${totalPages()}`}
+                {activeSplitHalf()
+                  ? `${currentPage() + 1}${activeSplitHalf() === "right" ? "R" : "L"} / ${totalPages()}`
+                  : `${currentPage() + 1} / ${totalPages()}`}
               </Text>
             </View>
 
@@ -2646,7 +2824,50 @@ export function ReaderView(props: ReaderViewProps) {
 
             <Scroll style={{ flex: 1 }}>
               <View style={{ padding: 20, gap: 16 }}>
-                {/* Visual & Filter */}
+                {/* Per-Book Independent Settings Scope */}
+                <If when={Boolean(s().book)}>
+                  <View
+                    style={{
+                      backgroundColor: usePerBookSettings() ? t().chipActiveBg : t().surface2,
+                      borderRadius: 12,
+                      borderWidth: 1,
+                      borderColor: usePerBookSettings() ? t().accent : t().borderHairline,
+                      padding: 16,
+                      gap: 12,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                      <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                        {tr("reader.drawer.perBookSection")}
+                      </Text>
+                      <If when={usePerBookSettings()}>
+                        <Text style={{ fontSize: 11, fontWeight: "500", color: t().accentText, fontFamily: FONT_SANS }}>
+                          {tr("reader.drawer.perBookActiveBadge")}
+                        </Text>
+                      </If>
+                    </View>
+                    <SwitchRow
+                      theme={t}
+                      label={tr("reader.drawer.perBookToggle")}
+                      desc={tr("reader.drawer.perBookToggleDesc")}
+                      checked={usePerBookSettings()}
+                      onChange={(enabled) => {
+                        const bookId = s().bookId;
+                        usePerBookSettings.set(enabled);
+                        if (enabled) {
+                          props.onSetBookOverride(bookId, buildCurrentBookOverride());
+                          props.onToast(tr("reader.drawer.perBookEnabledToast"));
+                        } else {
+                          props.onSetBookOverride(bookId, null);
+                          applyEffectiveSettingsFor(bookId, s().rtl);
+                          props.onToast(tr("reader.drawer.perBookDisabledToast"));
+                        }
+                      }}
+                    />
+                  </View>
+                </If>
+
+                {/* Visual & Night Comfort */}
                 <View
                   style={{
                     backgroundColor: t().surface2,
@@ -2663,10 +2884,20 @@ export function ReaderView(props: ReaderViewProps) {
 
                   <SettingSlider
                     theme={t}
+                    label={tr("reader.drawer.nightDim")}
+                    value={nightDim}
+                    min={0}
+                    max={75}
+                    suffix="%"
+                    format={(v) => (v <= 0 ? tr("reader.drawer.nightDimOff") : `-${v}%`)}
+                    onChange={(v) => nightDim.set(Math.round(v))}
+                  />
+                  <SettingSlider
+                    theme={t}
                     label={tr("reader.drawer.brightness")}
                     value={brightness}
-                    min={65}
-                    max={135}
+                    min={50}
+                    max={150}
                     suffix="%"
                     onChange={(v) => brightness.set(Math.round(v))}
                   />
@@ -2674,8 +2905,8 @@ export function ReaderView(props: ReaderViewProps) {
                     theme={t}
                     label={tr("reader.drawer.contrast")}
                     value={contrast}
-                    min={65}
-                    max={145}
+                    min={60}
+                    max={150}
                     suffix="%"
                     onChange={(v) => contrast.set(Math.round(v))}
                   />
@@ -2707,6 +2938,49 @@ export function ReaderView(props: ReaderViewProps) {
                     desc={tr("reader.drawer.invertDesc")}
                     checked={invert()}
                     onChange={(v) => invert.set(v)}
+                  />
+                </View>
+
+                {/* Reading & Layout Experience */}
+                <View
+                  style={{
+                    backgroundColor: t().surface2,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: t().borderHairline,
+                    padding: 16,
+                    gap: 16,
+                  }}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                    {tr("reader.drawer.readingSection")}
+                  </Text>
+
+                  <SwitchRow
+                    theme={t}
+                    label={tr("reader.drawer.splitSpread")}
+                    desc={tr("reader.drawer.splitSpreadDesc")}
+                    checked={splitSpread()}
+                    onChange={(v) => {
+                      splitSpread.set(v);
+                      splitSubPage.set(0);
+                    }}
+                  />
+                  <SwitchRow
+                    theme={t}
+                    label={tr("reader.drawer.seamlessChapter")}
+                    desc={tr("reader.drawer.seamlessChapterDesc")}
+                    checked={seamlessChapter()}
+                    onChange={(v) => seamlessChapter.set(v)}
+                  />
+                  <SettingSlider
+                    theme={t}
+                    label={tr("reader.drawer.webtoonWidth")}
+                    value={webtoonWidthPct}
+                    min={40}
+                    max={100}
+                    suffix="%"
+                    onChange={(v) => webtoonWidthPct.set(Math.round(v / 5) * 5)}
                   />
                 </View>
 

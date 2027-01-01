@@ -430,20 +430,42 @@ impl BookSession {
                 }))
             }
             "pdf" => {
-                let local_path = materialize_to_file(
-                    source.as_ref(),
-                    &cache.disk_path(&book_key, "source.pdf"),
-                )?;
-                let (engine, pages) = crate::pdf::PdfEngine::open(&local_path, password)?;
-                Ok(Arc::new(Self {
-                    book_key,
-                    title,
-                    kind: BookKind::Pdf,
-                    comic_info: None,
-                    pages: RwLock::new(pages),
-                    backend: BookBackend::Pdf { local_path, engine },
-                    cache,
-                }))
+                #[cfg(target_os = "windows")]
+                {
+                    // Stream remote/WebDAV/SMB PDFs directly via PDFium custom file access + 32 MiB
+                    // sparse LRU block cache — never downloads multi-GB PDFs upfront!
+                    let (engine, pages) =
+                        crate::pdf::PdfEngine::open_random_access(source, password)?;
+                    Ok(Arc::new(Self {
+                        book_key,
+                        title,
+                        kind: BookKind::Pdf,
+                        comic_info: None,
+                        pages: RwLock::new(pages),
+                        backend: BookBackend::Pdf {
+                            local_path: PathBuf::new(),
+                            engine,
+                        },
+                        cache,
+                    }))
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let local_path = materialize_to_file(
+                        source.as_ref(),
+                        &cache.disk_path(&book_key, "source.pdf"),
+                    )?;
+                    let (engine, pages) = crate::pdf::PdfEngine::open(&local_path, password)?;
+                    Ok(Arc::new(Self {
+                        book_key,
+                        title,
+                        kind: BookKind::Pdf,
+                        comic_info: None,
+                        pages: RwLock::new(pages),
+                        backend: BookBackend::Pdf { local_path, engine },
+                        cache,
+                    }))
+                }
             }
             _ => Err(MaaiError::Unsupported(format!("unsupported format: {ext}"))),
         }

@@ -40,6 +40,8 @@ pub struct DecodeRequest {
     pub max_dimension: u32,
     /// Auto-crop solid margins.
     pub auto_crop: bool,
+    /// Optional horizontal split crop before resize/enhance (`Some(1)` = left half, `Some(2)` = right half).
+    pub split_half: Option<u8>,
     /// High-quality Lanczos3 downscaling (disable during rapid key-repeat scrubbing for <5ms frames).
     pub high_quality: bool,
 }
@@ -50,6 +52,7 @@ impl Default for DecodeRequest {
             target_width: 0,
             max_dimension: 8192,
             auto_crop: false,
+            split_half: None,
             high_quality: true,
         }
     }
@@ -60,6 +63,122 @@ pub fn probe_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     imagesize::blob_size(bytes)
         .ok()
         .map(|s| (s.width as u32, s.height as u32))
+}
+
+/// Zero-allocation detector for animated GIF, animated WebP (`VP8X` animation bit / `ANIM`),
+/// and APNG (`acTL` chunk with > 1 frame before `IDAT`) so animated pages pass through untouched.
+pub fn is_animated_image(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 {
+        return false;
+    }
+    // 1. Animated WebP: RIFF <size> WEBP ... VP8X (flag bit 0x02) or ANIM chunk
+    if &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let mut pos = 12usize;
+        let limit = bytes.len().min(512);
+        while pos + 8 <= limit {
+            let tag = &bytes[pos..pos + 4];
+            let chunk_size = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as usize;
+            if tag == b"ANIM" {
+                return true;
+            }
+            if tag == b"VP8X" && pos + 9 <= bytes.len() {
+                if (bytes[pos + 8] & 0x02) != 0 {
+                    return true;
+                }
+            }
+            let padded = chunk_size + (chunk_size & 1);
+            pos = pos.saturating_add(8).saturating_add(padded);
+        }
+        return false;
+    }
+    // 2. APNG: PNG signature + `acTL` chunk before `IDAT` with num_frames > 1
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        let mut pos = 8usize;
+        let limit = bytes.len().min(65536);
+        while pos + 12 <= limit {
+            let len = u32::from_be_bytes([
+                bytes[pos],
+                bytes[pos + 1],
+                bytes[pos + 2],
+                bytes[pos + 3],
+            ]) as usize;
+            let ctype = &bytes[pos + 4..pos + 8];
+            if ctype == b"acTL" && pos + 12 <= bytes.len() {
+                let num_frames = u32::from_be_bytes([
+                    bytes[pos + 8],
+                    bytes[pos + 9],
+                    bytes[pos + 10],
+                    bytes[pos + 11],
+                ]);
+                return num_frames > 1;
+            }
+            if ctype == b"IDAT" || ctype == b"IEND" {
+                return false;
+            }
+            pos = pos.saturating_add(12).saturating_add(len);
+        }
+        return false;
+    }
+    // 3. Animated GIF: GIF87a / GIF89a containing >= 2 Image Descriptors (`0x2C`)
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        let packed = bytes[10];
+        let mut pos = 13usize;
+        if (packed & 0x80) != 0 {
+            let gct_size = 3usize * (1usize << ((packed & 0x07) + 1));
+            pos = pos.saturating_add(gct_size);
+        }
+        let mut frames = 0u32;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                0x2C => {
+                    // Image Descriptor
+                    frames += 1;
+                    if frames >= 2 {
+                        return true;
+                    }
+                    if pos + 10 >= bytes.len() {
+                        break;
+                    }
+                    let ipacked = bytes[pos + 9];
+                    pos += 10;
+                    if (ipacked & 0x80) != 0 {
+                        let lct_size = 3usize * (1usize << ((ipacked & 0x07) + 1));
+                        pos = pos.saturating_add(lct_size);
+                    }
+                    // LZW minimum code size byte
+                    pos = pos.saturating_add(1);
+                    while pos < bytes.len() {
+                        let sub_len = bytes[pos] as usize;
+                        pos += 1;
+                        if sub_len == 0 {
+                            break;
+                        }
+                        pos = pos.saturating_add(sub_len);
+                    }
+                }
+                0x21 => {
+                    // Extension block
+                    pos = pos.saturating_add(2);
+                    while pos < bytes.len() {
+                        let sub_len = bytes[pos] as usize;
+                        pos += 1;
+                        if sub_len == 0 {
+                            break;
+                        }
+                        pos = pos.saturating_add(sub_len);
+                    }
+                }
+                0x3B => break, // Trailer
+                _ => break,
+            }
+        }
+    }
+    false
 }
 
 /// Decode compressed image bytes to RGBA8 using SIMD-accelerated `zune-jpeg` for JPEGs
@@ -162,6 +281,25 @@ fn encode_rgb_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+fn crop_half_rgb(src_rgb: Vec<u8>, w: u32, h: u32, right_half: bool) -> (u32, u32, Vec<u8>) {
+    if w < 4 || h == 0 {
+        return (w, h, src_rgb);
+    }
+    let mid = w / 2;
+    let (x0, crop_w) = if right_half { (mid, w - mid) } else { (0, mid) };
+    let src_stride = (w as usize) * 3;
+    let dst_stride = (crop_w as usize) * 3;
+    let x_off = (x0 as usize) * 3;
+    let mut out = vec![0u8; dst_stride * (h as usize)];
+    for y in 0..(h as usize) {
+        let s_start = y * src_stride + x_off;
+        let d_start = y * dst_stride;
+        out[d_start..d_start + dst_stride]
+            .copy_from_slice(&src_rgb[s_start..s_start + dst_stride]);
+    }
+    (crop_w, h, out)
+}
+
 /// Ultra-fast RGB-direct viewport downscaler for huge scans (saves 25%+ RAM and skips RGBA conversion).
 /// Preserves horizontal width on ultra-tall webtoon strips (`h > w * 3`) instead of crushing width.
 pub fn transcode_viewport_fast(
@@ -170,7 +308,23 @@ pub fn transcode_viewport_fast(
     max_height: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, &'static str)> {
-    let (orig_w, orig_h, src_rgb) = decode_rgb(bytes)?;
+    transcode_viewport_split(bytes, max_width, max_height, None, quality)
+}
+
+/// Fast RGB-direct viewport downscaler with optional horizontal half-page split (`Some(1)` = left, `Some(2)` = right).
+pub fn transcode_viewport_split(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+    split_half: Option<u8>,
+    quality: u8,
+) -> Result<(Vec<u8>, &'static str)> {
+    let (mut orig_w, mut orig_h, mut src_rgb) = decode_rgb(bytes)?;
+    if let Some(half) = split_half {
+        if half == 1 || half == 2 {
+            (orig_w, orig_h, src_rgb) = crop_half_rgb(src_rgb, orig_w, orig_h, half == 2);
+        }
+    }
     let is_tall_strip = orig_h > orig_w.saturating_mul(3);
     let (dst_w, dst_h) = if is_tall_strip {
         compute_target_dims(orig_w, orig_h, max_width, 8192)
@@ -220,6 +374,14 @@ pub fn slice_tall_image_to_jpegs(
 pub fn decode_and_prepare(bytes: &[u8], req: DecodeRequest) -> Result<DecodedFrame> {
     let mut rgba = decode_rgba(bytes)?;
     let (orig_width, orig_height) = rgba.dimensions();
+
+    if let Some(half) = req.split_half {
+        if (half == 1 || half == 2) && orig_width >= 4 {
+            let mid = orig_width / 2;
+            let (x0, cw) = if half == 2 { (mid, orig_width - mid) } else { (0, mid) };
+            rgba = image::imageops::crop_imm(&rgba, x0, 0, cw, orig_height).to_image();
+        }
+    }
 
     if req.auto_crop {
         if let Some(crop) = detect_margin_crop(&rgba) {
@@ -286,7 +448,7 @@ pub fn transcode_resized(
     transcode_enhanced(bytes, max_width, max_height, false, 0.0, 1, 0, format, quality)
 }
 
-/// Full Rust image enhancement pipeline: decode -> optional auto-crop -> optional Lanczos3 resize
+/// Full Rust image enhancement pipeline: decode -> optional split half -> optional auto-crop -> optional Lanczos3 resize
 /// -> optional luminance-preserving Unsharp Mask (USM) with screentone noise protection -> encode.
 #[allow(clippy::too_many_arguments)]
 pub fn transcode_enhanced(
@@ -300,12 +462,40 @@ pub fn transcode_enhanced(
     format: &str,
     quality: u8,
 ) -> Result<(Vec<u8>, &'static str)> {
+    transcode_enhanced_split(
+        bytes,
+        max_width,
+        max_height,
+        auto_crop,
+        None,
+        sharpen_strength,
+        sharpen_radius,
+        sharpen_threshold,
+        format,
+        quality,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn transcode_enhanced_split(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+    auto_crop: bool,
+    split_half: Option<u8>,
+    sharpen_strength: f32,
+    sharpen_radius: u32,
+    sharpen_threshold: u8,
+    format: &str,
+    quality: u8,
+) -> Result<(Vec<u8>, &'static str)> {
     let frame = decode_and_prepare(
         bytes,
         DecodeRequest {
             target_width: max_width,
             max_dimension: if max_height > 0 { max_height.max(max_width).max(256) } else { 8192 },
             auto_crop,
+            split_half,
             high_quality: true,
         },
     )?;

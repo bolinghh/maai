@@ -290,6 +290,8 @@ struct PageQuery {
     /// Tile height in scaled pixels (default 2400).
     #[serde(rename = "sliceH")]
     slice_h: Option<u32>,
+    /// Optional horizontal spread half split (`left` or `right`).
+    half: Option<String>,
 }
 
 fn render_session_page(
@@ -298,6 +300,11 @@ fn render_session_page(
     index: usize,
     query: &PageQuery,
 ) -> Result<(Arc<[u8]>, String), (StatusCode, String)> {
+    let split_half = match query.half.as_deref() {
+        Some("left") | Some("1") => Some(1),
+        Some("right") | Some("2") => Some(2),
+        _ => None,
+    };
     let opts = PageDeliveryOpts {
         max_width: query.w.unwrap_or(0),
         max_height: query.h.unwrap_or(0),
@@ -310,6 +317,7 @@ fn render_session_page(
         smart: query.smart.unwrap_or(0) != 0,
         slice_index: query.slice,
         slice_height: query.slice_h.unwrap_or(2400),
+        split_half,
     };
     core.render_page_for_delivery(session, index, &opts)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))

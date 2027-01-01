@@ -274,6 +274,12 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 .get_setting("reader_settings")
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_else(|| json!({}));
+            let book_reader_overrides: Value = st
+                .core
+                .library
+                .get_setting("book_reader_overrides")
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
             let library_prefs: Value = st
                 .core
                 .library
@@ -285,12 +291,24 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 .library
                 .get_setting("theme.dark")
                 .is_some_and(|v| v == "1");
+            let theme_mode = st
+                .core
+                .library
+                .get_setting("theme.mode")
+                .filter(|m| matches!(m.as_str(), "system" | "light" | "dark"))
+                .unwrap_or_else(|| if dark { "dark".into() } else { "light".into() });
             let palette = st
                 .core
                 .library
                 .get_setting("theme.palette")
                 .unwrap_or_else(|| "washi".into());
             let locale = st.core.library.get_setting("locale");
+            let webdav_sync: Value = st
+                .core
+                .library
+                .get_setting("webdav_sync_config")
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
             let lan_guard = st.lan_server.lock();
             let lan_info = lan_guard.as_ref().map(|h| {
                 json!({
@@ -307,10 +325,13 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 "remoteSources": remotes,
                 "watchedFolders": watched,
                 "readerSettings": reader_settings,
+                "bookReaderOverrides": book_reader_overrides,
                 "libraryPrefs": library_prefs,
                 "themeDark": dark,
+                "themeMode": theme_mode,
                 "themePalette": palette,
                 "locale": locale,
+                "webdavSync": webdav_sync,
                 "lan": lan_info.unwrap_or_else(|| json!({ "running": false })),
             }))
         }
@@ -576,8 +597,17 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
         }
 
         "set_theme" => {
-            let dark = payload.get("dark").and_then(Value::as_bool).unwrap_or(false);
+            let mode = payload
+                .get("mode")
+                .and_then(Value::as_str)
+                .filter(|m| matches!(*m, "system" | "light" | "dark"));
+            let dark = payload
+                .get("dark")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| mode == Some("dark"));
+            let resolved_mode = mode.unwrap_or(if dark { "dark" } else { "light" });
             let palette = payload.get("palette").and_then(Value::as_str).unwrap_or("washi");
+            let _ = st.core.library.set_setting("theme.mode", resolved_mode);
             let _ = st.core.library.set_setting("theme.dark", if dark { "1" } else { "0" });
             let _ = st.core.library.set_setting("theme.palette", palette);
             to_json(json!({ "ok": true }))
@@ -870,7 +900,187 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 .library
                 .set_setting("reader_settings", &s)
                 .map_err(|e| e.to_string())?;
+            let _ = st.core.library.set_setting(
+                "reader_settings.updated_at",
+                &maai_core::library::now_ms().to_string(),
+            );
             to_json(json!({ "ok": true }))
+        }
+
+        "set_book_reader_override" => {
+            let book_id = payload
+                .get("bookId")
+                .and_then(Value::as_str)
+                .ok_or("missing bookId")?;
+            let mut map: serde_json::Map<String, Value> = st
+                .core
+                .library
+                .get_setting("book_reader_overrides")
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            match payload.get("override") {
+                Some(ov) if ov.is_object() => {
+                    map.insert(book_id.to_string(), ov.clone());
+                }
+                _ => {
+                    map.remove(book_id);
+                }
+            }
+            let s = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+            st.core
+                .library
+                .set_setting("book_reader_overrides", &s)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "overrides": map }))
+        }
+
+        "save_webdav_sync" => {
+            let s = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+            st.core
+                .library
+                .set_setting("webdav_sync_config", &s)
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "ok": true }))
+        }
+
+        "test_webdav_sync" => {
+            let url = payload
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if url.is_empty() {
+                return Err(loc(
+                    &st,
+                    "请先填写 WebDAV 地址",
+                    "Please enter a WebDAV URL first",
+                    "先に WebDAV URL を入力してください",
+                )
+                .into());
+            }
+            let username = payload
+                .get("username")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let password = payload
+                .get("password")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let client = WebDavClient::new(url, username, password).map_err(|e| e.to_string())?;
+            st.rt
+                .block_on(client.test_connection())
+                .map_err(|e| e.to_string())?;
+            to_json(json!({ "ok": true }))
+        }
+
+        "run_webdav_sync" => {
+            let saved: Value = st
+                .core
+                .library
+                .get_setting("webdav_sync_config")
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| json!({}));
+            let cfg = if payload.get("url").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+                payload.clone()
+            } else {
+                saved.clone()
+            };
+            let url = cfg.get("url").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if url.is_empty() {
+                return Err(loc(
+                    &st,
+                    "尚未配置 WebDAV 同步地址",
+                    "WebDAV sync URL is not configured",
+                    "WebDAV 同期 URL が設定されていません",
+                )
+                .into());
+            }
+            let username = cfg
+                .get("username")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let password = cfg
+                .get("password")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let remote_path = cfg
+                .get("remotePath")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("maai-sync.json")
+                .trim_start_matches('/')
+                .to_string();
+            let mode = payload
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("sync");
+
+            let client = WebDavClient::new(&url, username, password).map_err(|e| e.to_string())?;
+            let mut updated_books = 0usize;
+            let mut merged_bookmarks = 0usize;
+
+            if mode == "sync" || mode == "pull" {
+                if let Some(remote_bytes) = st
+                    .rt
+                    .block_on(client.get_bytes(&remote_path))
+                    .map_err(|e| e.to_string())?
+                {
+                    let remote_text = String::from_utf8(remote_bytes)
+                        .map_err(|e| format!("Invalid UTF-8 in remote sync file: {e}"))?;
+                    let (ub, mb) = st
+                        .core
+                        .library
+                        .merge_sync_snapshot_json(&remote_text)
+                        .map_err(|e| e.to_string())?;
+                    updated_books = ub;
+                    merged_bookmarks = mb;
+                }
+            }
+
+            if mode == "sync" || mode == "push" {
+                let snapshot = st
+                    .core
+                    .library
+                    .export_sync_snapshot_json()
+                    .map_err(|e| e.to_string())?;
+                st.rt
+                    .block_on(client.put_bytes(
+                        &remote_path,
+                        snapshot.into_bytes(),
+                        "application/json; charset=utf-8",
+                    ))
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let synced_at = maai_core::library::now_ms();
+            let mut next_cfg = saved.as_object().cloned().unwrap_or_default();
+            if let Some(obj) = cfg.as_object() {
+                for (k, v) in obj {
+                    if k != "mode" {
+                        next_cfg.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            next_cfg.insert("lastSyncAt".into(), json!(synced_at));
+            if let Ok(s) = serde_json::to_string(&next_cfg) {
+                let _ = st.core.library.set_setting("webdav_sync_config", &s);
+            }
+
+            to_json(json!({
+                "ok": true,
+                "mode": mode,
+                "updatedBooks": updated_books,
+                "mergedBookmarks": merged_bookmarks,
+                "syncedAt": synced_at,
+                "config": next_cfg,
+            }))
         }
 
         "save_library_prefs" => {
@@ -1156,6 +1366,7 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                             smart,
                             slice_index: None,
                             slice_height: 2400,
+                            split_half: None,
                         };
                         for idx in pages.into_iter().take(cap) {
                             if st_clone.prewarm_gen.load(Ordering::SeqCst) != epoch {

@@ -25,23 +25,23 @@
 
 ### Fast Decoding & Large-Image Memory Control
 - **Pure Rust `maai-core` engine**: Lock-free concurrent archive reading for `ZIP / CBZ`, `RAR / CBR`, `7z / CB7`, `EPUB`, `MOBI / AZW3`, `PDF (PDFium)`, and local image folders.
-- **Built for high-res scans & ultra-tall Webtoons**: RGB-direct `zune-jpeg` decoding paired with SIMD `fast_image_resize` viewport downscaling, a bounded heavy-decode concurrency gate, and single-decode 2400px vertical slicing for long strips without memory spikes.
+- **Built for high-res scans, animations & huge PDFs**: RGB-direct `zune-jpeg` decoding paired with SIMD `fast_image_resize` viewport downscaling, a bounded heavy-decode concurrency gate, single-decode 2400px vertical slicing for long strips, lossless passthrough for animated `GIF / WebP / APNG`, and a 32 MiB bounded sparse LRU block cache for local & remote streaming PDFs.
 - **3-tier caching & bounded memory reclamation**: Shared `BookSession` LRU pool, hot encoded-byte RAM cache (L2c), disk cache (L3), and cancellable prewarm queue; sessions and raw image buffers are trimmed automatically when switching or closing books.
 - **Parallel image enhancement**: `rayon`-parallelized luminance-channel USM line sharpening (with halftone screentone protection) and automatic scan margin trimming.
 
 ### Distraction-Free Reading Experience
-- **Flicker-free double-page spreads**: Atomic spread swapping, flush zero-gap gutter alignment, smart wide-spread detection, and cover-page offset for smooth high-speed flipping.
-- **Virtualized Webtoon scroll**: Windowed strip rendering for hundred-page chapters with auto-scroll and pixel-accurate scroll restoration.
-- **Darkroom HUD**: Auto-hides after 2.5s of stillness, with a bottom 28px hover hotspot, draggable thumbnail scrubber, cursor-centered wheel zoom, double-click zoom, rotation-aware magnifier, night invert, and `?` shortcut overlay.
+- **Flicker-free spreads & smart split**: Atomic spread swapping, flush zero-gap gutter alignment, wide-spread detection, cover-page offset, and smart landscape spread splitting into directional halves for single-page & webtoon reading.
+- **Virtualized Webtoon & seamless chapters**: Windowed strip rendering for hundred-page volumes with adjustable Webtoon width (40%–100%), auto-scroll, pixel-accurate scroll restoration, and seamless cross-chapter auto-advance across sibling volumes.
+- **Darkroom HUD & per-book settings**: Auto-hides after 2.5s of stillness, with soft night dimming (0%–75% preserving full-color pages), brightness/contrast/warmth tuning, night invert, per-book reading setting overrides, cursor-centered wheel zoom, rotation-aware magnifier, and `?` shortcut overlay.
 
 ### Editorial Craft & Trilingual UI
 - **Frameless native desktop chrome**: Integrated custom `TitleBar` with native hit-tested window controls that maintain clear contrast across light Washi and darkroom HUD states.
-- **Four curated palettes**: *Washi Vermilion*, *Still Ultramarine*, *Pine Celadon*, and *Darkroom Silver* — each available in light and dark modes.
+- **Four curated palettes**: *Washi Vermilion*, *Still Ultramarine*, *Pine Celadon*, and *Darkroom Silver* — each with *Follow System / Light / Dark* appearance switching.
 - **Live trilingual interface**: Built-in **Simplified Chinese, English, and Japanese** UI, switchable anytime under **Settings → Display language** and persisted to SQLite.
 
 ### Library Organization & LAN / NAS Streaming
 - **Smart library management**: Automatic series grouping with stacked-page card visuals, watched folders with auto-import, batch metadata editing, undoable canonical file renaming, Bangumi / AniList metadata & cover lookup, and a global `Ctrl+K` command palette.
-- **Built-in LAN & remote streaming**: One-click LAN sharing (`axum` + `mDNS`) plus direct streaming from WebDAV, SMB, and self-hosted `maai-server` instances.
+- **Built-in LAN, remote streaming & WebDAV sync**: One-click LAN sharing (`axum` + `mDNS`), direct streaming from WebDAV, SMB, and self-hosted `maai-server`, plus lightweight WebDAV two-way sync for reading progress, bookmarks, and settings.
 
 ---
 

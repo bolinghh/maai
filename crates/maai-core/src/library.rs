@@ -595,17 +595,259 @@ impl LibraryDb {
             .get_setting("reader_settings")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(serde_json::Value::Null);
+        let book_overrides: serde_json::Value = self
+            .get_setting("book_reader_overrides")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let library_prefs: serde_json::Value = self
+            .get_setting("library_prefs")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(serde_json::Value::Null);
         let payload = serde_json::json!({
-            "version": 2,
+            "version": 3,
             "exportedAt": now_ms(),
             "books": books,
             "bookmarks": bookmarks,
             "remoteSources": remotes,
             "watchedFolders": watched,
             "readerSettings": reader_settings,
+            "bookReaderOverrides": book_overrides,
+            "libraryPrefs": library_prefs,
+            "themeMode": self.get_setting("theme.mode"),
+            "themePalette": self.get_setting("theme.palette"),
+            "locale": self.get_setting("locale"),
         });
         serde_json::to_string_pretty(&payload)
             .map_err(|e| crate::error::MaaiError::Other(e.to_string()))
+    }
+
+    /// Export a lightweight, cross-device WebDAV sync snapshot (progress, bookmarks, settings & overrides;
+    /// excludes device-local absolute paths and binary images).
+    pub fn export_sync_snapshot_json(&self) -> Result<String> {
+        let books = self.list_books(None, 50_000, 0)?;
+        let bookmarks = self.list_all_bookmarks()?;
+        let reader_settings: serde_json::Value = self
+            .get_setting("reader_settings")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(serde_json::Value::Null);
+        let book_overrides: serde_json::Value = self
+            .get_setting("book_reader_overrides")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let sync_books: Vec<serde_json::Value> = books
+            .iter()
+            .filter(|b| b.last_read_at > 0 || b.current_page > 0 || b.favorite || b.spread_offset != 0 || !b.auto_spread)
+            .map(|b| {
+                let file_name = Path::new(&b.source_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                serde_json::json!({
+                    "id": b.id,
+                    "title": b.title,
+                    "fileName": file_name,
+                    "format": b.format,
+                    "pageCount": b.page_count,
+                    "currentPage": b.current_page,
+                    "scrollOffset": b.scroll_offset,
+                    "readDirection": b.read_direction,
+                    "spreadOffset": b.spread_offset,
+                    "autoSpread": b.auto_spread,
+                    "favorite": b.favorite,
+                    "lastReadAt": b.last_read_at,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "kind": "maai-sync",
+            "version": 1,
+            "syncedAt": now_ms(),
+            "books": sync_books,
+            "bookmarks": bookmarks,
+            "readerSettings": reader_settings,
+            "bookReaderOverrides": book_overrides,
+            "themeMode": self.get_setting("theme.mode"),
+            "themePalette": self.get_setting("theme.palette"),
+            "locale": self.get_setting("locale"),
+        });
+        serde_json::to_string_pretty(&payload)
+            .map_err(|e| crate::error::MaaiError::Other(e.to_string()))
+    }
+
+    /// Smart last-write-wins merge of a remote WebDAV sync snapshot into the local SQLite database.
+    /// Matches books by exact `id` first, then by `(fileName, format)` or `(title, format)` so PC &
+    /// Android with different folder roots still sync reading progress and bookmarks seamlessly!
+    /// Returns `(updated_books, merged_bookmarks)`.
+    pub fn merge_sync_snapshot_json(&self, raw_json: &str) -> Result<(usize, usize)> {
+        let val: serde_json::Value = serde_json::from_str(raw_json)
+            .map_err(|e| crate::error::MaaiError::Other(format!("Invalid sync JSON: {e}")))?;
+
+        let local_books = self.list_books(None, 50_000, 0)?;
+        let mut by_id = std::collections::HashMap::<String, BookRecord>::new();
+        let mut by_file = std::collections::HashMap::<(String, String), String>::new();
+        let mut by_title = std::collections::HashMap::<(String, String), String>::new();
+        for b in local_books {
+            let fname = Path::new(&b.source_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let fmt = b.format.to_ascii_lowercase();
+            if !fname.is_empty() {
+                by_file.entry((fname, fmt.clone())).or_insert_with(|| b.id.clone());
+            }
+            by_title
+                .entry((b.title.trim().to_ascii_lowercase(), fmt))
+                .or_insert_with(|| b.id.clone());
+            by_id.insert(b.id.clone(), b);
+        }
+
+        // Map remote book ID -> matched local book ID so bookmarks & overrides follow cross-device matches
+        let mut id_remap = std::collections::HashMap::<String, String>::new();
+        let mut updated_books = 0usize;
+
+        if let Some(arr) = val.get("books").and_then(|v| v.as_array()) {
+            let conn = self.conn.lock();
+            for item in arr {
+                let remote_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let remote_title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let remote_file = item.get("fileName").and_then(|v| v.as_str()).unwrap_or("");
+                let remote_fmt = item.get("format").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+
+                let local_id = if by_id.contains_key(remote_id) {
+                    Some(remote_id.to_string())
+                } else if !remote_file.is_empty() {
+                    by_file
+                        .get(&(remote_file.to_ascii_lowercase(), remote_fmt.clone()))
+                        .cloned()
+                        .or_else(|| {
+                            by_title
+                                .get(&(remote_title.trim().to_ascii_lowercase(), remote_fmt.clone()))
+                                .cloned()
+                        })
+                } else {
+                    by_title
+                        .get(&(remote_title.trim().to_ascii_lowercase(), remote_fmt))
+                        .cloned()
+                };
+
+                let Some(lid) = local_id else {
+                    continue;
+                };
+                if !remote_id.is_empty() {
+                    id_remap.insert(remote_id.to_string(), lid.clone());
+                }
+                let Some(local) = by_id.get(&lid) else {
+                    continue;
+                };
+                let remote_last_read = item.get("lastReadAt").and_then(|v| v.as_i64()).unwrap_or(0);
+                let remote_page = item.get("currentPage").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let remote_scroll = item.get("scrollOffset").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let remote_fav = item.get("favorite").and_then(|v| v.as_bool()).unwrap_or(false);
+                let remote_dir = item.get("readDirection").and_then(|v| v.as_str());
+                let remote_off = item.get("spreadOffset").and_then(|v| v.as_i64()).map(|n| n as i32);
+                let remote_auto = item.get("autoSpread").and_then(|v| v.as_bool());
+
+                if remote_last_read > local.last_read_at {
+                    let _ = conn.execute(
+                        "UPDATE books
+                         SET current_page = ?1,
+                             scroll_offset = ?2,
+                             favorite = ?3,
+                             last_read_at = ?4,
+                             read_direction = COALESCE(?5, read_direction),
+                             spread_offset = COALESCE(?6, spread_offset),
+                             auto_spread = COALESCE(?7, auto_spread),
+                             updated_at = ?8
+                         WHERE id = ?9",
+                        params![
+                            remote_page,
+                            remote_scroll,
+                            if remote_fav { 1i64 } else { 0i64 },
+                            remote_last_read,
+                            remote_dir,
+                            remote_off,
+                            remote_auto.map(|b| if b { 1i64 } else { 0i64 }),
+                            now_ms(),
+                            lid,
+                        ],
+                    );
+                    updated_books += 1;
+                } else if remote_fav && !local.favorite {
+                    let _ = conn.execute(
+                        "UPDATE books SET favorite = 1, updated_at = ?1 WHERE id = ?2",
+                        params![now_ms(), lid],
+                    );
+                    updated_books += 1;
+                }
+            }
+        }
+
+        // Union bookmarks (preserving local bookmarks and importing any missing remote ones)
+        let existing_bms = self.list_all_bookmarks().unwrap_or_default();
+        let mut seen_bm = std::collections::HashSet::<(String, u32)>::new();
+        for b in &existing_bms {
+            seen_bm.insert((b.book_id.clone(), b.page));
+        }
+        let mut merged_bms = 0usize;
+        if let Some(arr) = val.get("bookmarks").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Ok(mut bm) = serde_json::from_value::<BookmarkRecord>(item.clone()) {
+                    let target_book_id = id_remap
+                        .get(&bm.book_id)
+                        .cloned()
+                        .unwrap_or_else(|| bm.book_id.clone());
+                    if !by_id.contains_key(&target_book_id) {
+                        continue;
+                    }
+                    if seen_bm.insert((target_book_id.clone(), bm.page)) {
+                        bm.book_id = target_book_id;
+                        if self.put_bookmark(&bm).is_ok() {
+                            merged_bms += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Merge per-book reader overrides (union: keep local, pull missing remote entries)
+        if let Some(remote_ov) = val.get("bookReaderOverrides").and_then(|v| v.as_object()) {
+            let mut local_ov: serde_json::Map<String, serde_json::Value> = self
+                .get_setting("book_reader_overrides")
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut changed = false;
+            for (rk, rv) in remote_ov {
+                let target_k = id_remap.get(rk).cloned().unwrap_or_else(|| rk.clone());
+                if !local_ov.contains_key(&target_k) {
+                    local_ov.insert(target_k, rv.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Ok(s) = serde_json::to_string(&local_ov) {
+                    let _ = self.set_setting("book_reader_overrides", &s);
+                }
+            }
+        }
+
+        // Apply remote reader_settings only when remote snapshot is newer than our last local edit
+        let remote_ts = val.get("syncedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+        let local_settings_ts = self
+            .get_setting("reader_settings.updated_at")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if remote_ts > local_settings_ts {
+            if let Some(rs) = val.get("readerSettings").filter(|v| v.is_object()) {
+                if let Ok(s) = serde_json::to_string(rs) {
+                    let _ = self.set_setting("reader_settings", &s);
+                    let _ = self.set_setting("reader_settings.updated_at", &remote_ts.to_string());
+                }
+            }
+        }
+
+        Ok((updated_books, merged_bms))
     }
 
     pub fn import_backup_json(&self, raw_json: &str) -> Result<(usize, usize)> {
@@ -672,6 +914,32 @@ impl LibraryDb {
                     let _ = self.set_setting("reader_settings", &s);
                 }
             }
+        }
+
+        if let Some(ov) = val.get("bookReaderOverrides") {
+            if ov.is_object() {
+                if let Ok(s) = serde_json::to_string(ov) {
+                    let _ = self.set_setting("book_reader_overrides", &s);
+                }
+            }
+        }
+
+        if let Some(lp) = val.get("libraryPrefs") {
+            if lp.is_object() {
+                if let Ok(s) = serde_json::to_string(lp) {
+                    let _ = self.set_setting("library_prefs", &s);
+                }
+            }
+        }
+
+        if let Some(tm) = val.get("themeMode").and_then(|v| v.as_str()) {
+            let _ = self.set_setting("theme.mode", tm);
+        }
+        if let Some(tp) = val.get("themePalette").and_then(|v| v.as_str()) {
+            let _ = self.set_setting("theme.palette", tp);
+        }
+        if let Some(loc) = val.get("locale").and_then(|v| v.as_str()) {
+            let _ = self.set_setting("locale", loc);
         }
 
         Ok((book_count, bm_count))

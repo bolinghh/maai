@@ -15,6 +15,8 @@ import type {
   SeriesGroup,
   ShelfId,
   SortBy,
+  ThemeMode,
+  WebDavSyncConfig,
 } from "./types";
 import { callNative, coverUrlFor } from "./types";
 import {
@@ -34,16 +36,19 @@ import { appLocale, applyAppLocale, LOCALE_OPTIONS, tr } from "./i18n";
 
 export interface LibraryViewProps {
   theme: () => ThemeTokens;
+  themeMode: () => ThemeMode;
   localBaseUrl: () => string;
   books: () => BookRecord[];
   bookmarks: () => BookmarkRecord[];
   remoteSources: () => RemoteSourceConfig[];
   watchedFolders: () => string[];
   libraryPrefs: () => LibraryPrefs;
+  webdavSync: () => WebDavSyncConfig;
   lan: () => LanStatus;
   importing: () => boolean;
-  onSetTheme: (dark: boolean, palette: PaletteId) => void;
+  onSetTheme: (mode: ThemeMode, palette: PaletteId) => void;
   onUpdateLibraryPrefs: (patch: Partial<LibraryPrefs>) => void;
+  onWebDavSyncChanged: (cfg: WebDavSyncConfig) => void;
   onWatchedFoldersChanged: (list: string[]) => void;
   onRefresh: () => Promise<void>;
   onReloadAll: () => Promise<void>;
@@ -123,6 +128,117 @@ export function LibraryView(props: LibraryViewProps) {
   const settingsOpen = signal(false);
   const statsOpen = signal(false);
   const clearConfirmOpen = signal(false);
+
+  // WebDAV lightweight data sync form state
+  const syncUrl = signal(props.webdavSync().url || "");
+  const syncUser = signal(props.webdavSync().username || "");
+  const syncPass = signal(props.webdavSync().password || "");
+  const syncPath = signal(props.webdavSync().remotePath || "maai-sync.json");
+  const syncAuto = signal(Boolean(props.webdavSync().autoSync));
+  const syncTesting = signal(false);
+  const syncBusy = signal(false);
+
+  effect(() => {
+    if (settingsOpen()) {
+      const cfg = props.webdavSync();
+      syncUrl.set(cfg.url || "");
+      syncUser.set(cfg.username || "");
+      syncPass.set(cfg.password || "");
+      syncPath.set(cfg.remotePath || "maai-sync.json");
+      syncAuto.set(Boolean(cfg.autoSync));
+    }
+  });
+
+  const buildSyncConfig = (): WebDavSyncConfig => ({
+    enabled: Boolean(syncUrl().trim()),
+    url: syncUrl().trim(),
+    username: syncUser().trim(),
+    password: syncPass(),
+    remotePath: syncPath().trim() || "maai-sync.json",
+    autoSync: syncAuto(),
+    lastSyncAt: props.webdavSync().lastSyncAt ?? 0,
+  });
+
+  const existingWebDavSource = computed(() =>
+    props.remoteSources().find((r): r is Extract<RemoteSourceConfig, { kind: "webDav" }> => r.kind === "webDav")
+  );
+
+  const doSaveWebDavSync = async (silent = false) => {
+    const cfg = buildSyncConfig();
+    await callNative("save_webdav_sync", cfg as unknown as Record<string, unknown>);
+    props.onWebDavSyncChanged(cfg);
+    if (!silent) props.onToast(tr("settings.sync.saved"));
+    return cfg;
+  };
+
+  const doTestWebDavSync = async () => {
+    if (syncTesting()) return;
+    syncTesting.set(true);
+    try {
+      const cfg = buildSyncConfig();
+      await callNative("test_webdav_sync", cfg as unknown as Record<string, unknown>);
+      props.onToast(tr("settings.sync.testOk"));
+    } catch (err) {
+      props.onToast(tr("settings.sync.testFailed", { err: String(err) }));
+    } finally {
+      syncTesting.set(false);
+    }
+  };
+
+  const doRunWebDavSync = async (mode: "sync" | "push" | "pull") => {
+    if (syncBusy()) return;
+    syncBusy.set(true);
+    try {
+      const cfg = await doSaveWebDavSync(true);
+      const res = await callNative<{
+        updatedBooks: number;
+        mergedBookmarks: number;
+        syncedAt: number;
+        config?: Partial<WebDavSyncConfig>;
+      }>("run_webdav_sync", {
+        ...(cfg as unknown as Record<string, unknown>),
+        mode,
+      });
+      props.onWebDavSyncChanged({
+        ...cfg,
+        ...(res.config ?? {}),
+        lastSyncAt: res.syncedAt,
+      });
+      if (mode !== "push") {
+        await props.onReloadAll();
+      }
+      if (res.updatedBooks > 0 || res.mergedBookmarks > 0) {
+        props.onToast(
+          tr("settings.sync.done", {
+            books: res.updatedBooks,
+            bookmarks: res.mergedBookmarks,
+          })
+        );
+      } else {
+        props.onToast(tr("settings.sync.doneNoChanges"));
+      }
+    } catch (err) {
+      props.onToast(tr("settings.sync.failed", { err: String(err) }));
+    } finally {
+      syncBusy.set(false);
+    }
+  };
+
+  const formatLastSync = (ts?: number) => {
+    if (!ts || ts <= 0) return tr("settings.sync.neverSynced");
+    try {
+      return tr("settings.sync.lastSynced", {
+        time: new Date(ts).toLocaleString(appLocale(), {
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+      });
+    } catch {
+      return tr("settings.sync.lastSynced", { time: new Date(ts).toISOString().slice(0, 16) });
+    }
+  };
 
   // Book Edit + Online Metadata Scrape modal
   const editBook = signal<BookRecord | null>(null);
@@ -2092,7 +2208,7 @@ export function LibraryView(props: LibraryViewProps) {
                   </View>
                 </View>
 
-                {/* Theme Mode */}
+                {/* Theme Mode (System / Light / Dark) */}
                 <View style={{ gap: 8 }}>
                   <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
                     {tr("settings.theme.section")}
@@ -2108,35 +2224,52 @@ export function LibraryView(props: LibraryViewProps) {
                       gap: 12,
                     }}
                   >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1 }}>
                       <MaaiIcon name={t().dark ? "moon" : "sun"} size={16} color={t().textSecondary} />
-                      <View style={{ gap: 2 }}>
+                      <View style={{ gap: 2, flex: 1 }}>
                         <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                          {t().dark ? tr("settings.theme.dark") : tr("settings.theme.light")}
+                          {props.themeMode() === "system"
+                            ? tr("settings.theme.system")
+                            : t().dark
+                            ? tr("settings.theme.dark")
+                            : tr("settings.theme.light")}
                         </Text>
                         <Text style={{ fontSize: 12, color: t().textSecondary, fontFamily: FONT_SANS }}>
                           {tr("settings.theme.desc")}
                         </Text>
                       </View>
                     </View>
-                    <Switch
-                      checked={t().dark}
-                      onChange={({ checked }) => props.onSetTheme(checked, t().palette)}
-                      trackStyle={{
-                        width: 44,
-                        height: 24,
-                        borderRadius: 12,
-                        padding: 2,
-                        backgroundColor: t().dark ? t().accent : t().surface3,
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        padding: 4,
+                        borderRadius: 8,
+                        backgroundColor: t().surface1,
+                        borderWidth: 1,
+                        borderColor: t().borderHairline,
+                        gap: 2,
+                        flexShrink: 0,
                       }}
-                      thumbStyle={{
-                        width: 20,
-                        height: 20,
-                        borderRadius: 10,
-                        backgroundColor: "#ffffff",
-                        transform: t().dark ? "translateX(20px)" : "translateX(0px)",
-                      }}
-                    />
+                    >
+                      <SegBtn
+                        theme={t}
+                        label={tr("settings.theme.modeSystem")}
+                        active={props.themeMode() === "system"}
+                        onPress={() => props.onSetTheme("system", t().palette)}
+                      />
+                      <SegBtn
+                        theme={t}
+                        label={tr("settings.theme.modeLight")}
+                        active={props.themeMode() === "light"}
+                        onPress={() => props.onSetTheme("light", t().palette)}
+                      />
+                      <SegBtn
+                        theme={t}
+                        label={tr("settings.theme.modeDark")}
+                        active={props.themeMode() === "dark"}
+                        onPress={() => props.onSetTheme("dark", t().palette)}
+                      />
+                    </View>
                   </View>
                 </View>
 
@@ -2154,7 +2287,7 @@ export function LibraryView(props: LibraryViewProps) {
                           subtitle={tr(pal().subtitleKey)}
                           swatch={t().dark ? pal().swatchDark : pal().swatchLight}
                           active={t().palette === pal().id}
-                          onPress={() => props.onSetTheme(t().dark, pal().id)}
+                          onPress={() => props.onSetTheme(props.themeMode(), pal().id)}
                         />
                       )}
                     </Each>
@@ -2281,6 +2414,166 @@ export function LibraryView(props: LibraryViewProps) {
                         transform: props.lan().running ? "translateX(20px)" : "translateX(0px)",
                       }}
                     />
+                  </View>
+                </View>
+
+                {/* WebDAV Lightweight Data Sync */}
+                <View style={{ gap: 8 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                      {tr("settings.sync.section")}
+                    </Text>
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        color: t().textMuted,
+                        fontFamily: FONT_SANS,
+                        fontVariant: TABULAR_NUMS,
+                      }}
+                    >
+                      {formatLastSync(props.webdavSync().lastSyncAt)}
+                    </Text>
+                  </View>
+                  <View
+                    style={{
+                      padding: 16,
+                      borderRadius: 12,
+                      backgroundColor: t().surface2,
+                      gap: 12,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                      <View style={{ gap: 2, flex: 1 }}>
+                        <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                          {tr("settings.sync.title")}
+                        </Text>
+                        <Text style={{ fontSize: 12, lineHeight: 18, color: t().textSecondary, fontFamily: FONT_SANS }}>
+                          {tr("settings.sync.desc")}
+                        </Text>
+                      </View>
+                      <If when={existingWebDavSource() && !syncUrl().trim()}>
+                        <ActionBtn
+                          theme={t}
+                          compact
+                          icon="server"
+                          label={tr("settings.sync.useExisting")}
+                          onPress={() => {
+                            const src = existingWebDavSource();
+                            if (!src) return;
+                            syncUrl.set(src.baseUrl);
+                            syncUser.set(src.username ?? "");
+                            syncPass.set(src.password ?? "");
+                          }}
+                        />
+                      </If>
+                    </View>
+
+                    <Input
+                      value={syncUrl()}
+                      onChange={(e) => syncUrl.set(e.value)}
+                      placeholder={tr("settings.sync.urlPlaceholder")}
+                      style={inputStyle(t(), 1)}
+                    />
+                    <View style={{ flexDirection: "row", gap: 8 }}>
+                      <Input
+                        value={syncUser()}
+                        onChange={(e) => syncUser.set(e.value)}
+                        placeholder={tr("settings.sync.userPlaceholder")}
+                        style={inputStyle(t(), 1)}
+                      />
+                      <Input
+                        masked
+                        value={syncPass()}
+                        onChange={(e) => syncPass.set(e.value)}
+                        placeholder={tr("settings.sync.passPlaceholder")}
+                        style={inputStyle(t(), 1)}
+                      />
+                    </View>
+                    <Input
+                      value={syncPath()}
+                      onChange={(e) => syncPath.set(e.value)}
+                      placeholder={tr("settings.sync.pathPlaceholder")}
+                      style={inputStyle(t(), 1)}
+                    />
+
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        paddingTop: 2,
+                      }}
+                    >
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text style={{ fontSize: 13, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                          {tr("settings.sync.autoSync")}
+                        </Text>
+                        <Text style={{ fontSize: 11, color: t().textMuted, fontFamily: FONT_SANS }}>
+                          {tr("settings.sync.autoSyncDesc")}
+                        </Text>
+                      </View>
+                      <Switch
+                        checked={syncAuto()}
+                        onChange={({ checked }) => {
+                          syncAuto.set(checked);
+                          void doSaveWebDavSync(true);
+                        }}
+                        trackStyle={{
+                          width: 40,
+                          height: 22,
+                          borderRadius: 11,
+                          padding: 2,
+                          backgroundColor: syncAuto() ? t().accent : t().surface3,
+                        }}
+                        thumbStyle={{
+                          width: 18,
+                          height: 18,
+                          borderRadius: 9,
+                          backgroundColor: "#ffffff",
+                          transform: syncAuto() ? "translateX(18px)" : "translateX(0px)",
+                        }}
+                      />
+                    </View>
+
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingTop: 2 }}>
+                      <ActionBtn
+                        theme={t}
+                        compact
+                        accent
+                        icon="rotate-cw"
+                        label={syncBusy() ? tr("settings.sync.syncing") : tr("settings.sync.syncNow")}
+                        onPress={() => void doRunWebDavSync("sync")}
+                      />
+                      <ActionBtn
+                        theme={t}
+                        compact
+                        icon="wifi"
+                        label={syncTesting() ? tr("settings.sync.testing") : tr("settings.sync.test")}
+                        onPress={() => void doTestWebDavSync()}
+                      />
+                      <ActionBtn
+                        theme={t}
+                        compact
+                        icon="upload"
+                        label={tr("settings.sync.push")}
+                        onPress={() => void doRunWebDavSync("push")}
+                      />
+                      <ActionBtn
+                        theme={t}
+                        compact
+                        icon="download"
+                        label={tr("settings.sync.pull")}
+                        onPress={() => void doRunWebDavSync("pull")}
+                      />
+                      <ActionBtn
+                        theme={t}
+                        compact
+                        icon="check"
+                        label={tr("settings.sync.save")}
+                        onPress={() => void doSaveWebDavSync(false)}
+                      />
+                    </View>
                   </View>
                 </View>
 

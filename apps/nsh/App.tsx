@@ -1,8 +1,9 @@
-import { cleanup, computed, effect, keymap, mount, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { cleanup, colorScheme, computed, effect, keymap, mount, Scroll, setColorScheme, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Window } from "nsh/desktop";
 import type {
   ActiveReaderSession,
+  BookReaderOverride,
   BookRecord,
   BookmarkRecord,
   BootstrapResponse,
@@ -12,8 +13,15 @@ import type {
   PaletteId,
   ReaderSettings,
   RemoteSourceConfig,
+  ThemeMode,
+  WebDavSyncConfig,
 } from "./src/types";
-import { callNative, DEFAULT_LIBRARY_PREFS, DEFAULT_READER_SETTINGS } from "./src/types";
+import {
+  callNative,
+  DEFAULT_LIBRARY_PREFS,
+  DEFAULT_READER_SETTINGS,
+  DEFAULT_WEBDAV_SYNC_CONFIG,
+} from "./src/types";
 import {
   focusRingStyle,
   FONT_SANS,
@@ -48,8 +56,10 @@ function App() {
   const watchedFolders = signal<string[]>([]);
   const readerSettings = signal<ReaderSettings>({ ...DEFAULT_READER_SETTINGS });
   const libraryPrefs = signal<LibraryPrefs>({ ...DEFAULT_LIBRARY_PREFS });
-  const themeDark = signal(false);
+  const bookReaderOverrides = signal<Record<string, BookReaderOverride>>({});
+  const themeMode = signal<ThemeMode>("light");
   const themePalette = signal<PaletteId>("washi");
+  const webdavSync = signal<WebDavSyncConfig>({ ...DEFAULT_WEBDAV_SYNC_CONFIG });
   const lan = signal<LanStatus>({ running: false });
   const importing = signal(false);
   const activeSession = signal<ActiveReaderSession | null>(null);
@@ -57,17 +67,25 @@ function App() {
   const viewportH = signal(860);
   const toastText = signal("");
   const toastTone = signal<ToastTone>("default");
+  let didBootAutoSync = false;
 
   // Ctrl+K Global Command Palette
   const cmdOpen = signal(false);
   const cmdQuery = signal("");
   const cmdSelectedIdx = signal(0);
 
-  const theme = computed(() => resolveTheme(themeDark(), themePalette()));
+  const effectiveDark = computed(() =>
+    themeMode() === "system" ? colorScheme() === "dark" : themeMode() === "dark"
+  );
+  const theme = computed(() => resolveTheme(effectiveDark(), themePalette()));
 
   // Keep native window chrome / menus / scrollbars synced with active Darkroom Reader or theme mode
   effect(() => {
-    setColorScheme(activeSession() || themeDark() ? "dark" : "light");
+    if (activeSession()) {
+      setColorScheme("dark");
+    } else {
+      setColorScheme(themeMode());
+    }
   });
 
   let toastTimer: number | undefined;
@@ -97,6 +115,30 @@ function App() {
     allBookmarks.set(bms);
   };
 
+  const runQuietAutoSync = async () => {
+    const cfg = webdavSync();
+    if (!cfg.autoSync || !cfg.url.trim()) return;
+    try {
+      const res = await callNative<{
+        updatedBooks: number;
+        mergedBookmarks: number;
+        syncedAt: number;
+        config?: Partial<WebDavSyncConfig>;
+      }>("run_webdav_sync", { mode: "sync" });
+      webdavSync.set({
+        ...cfg,
+        ...(res.config ?? {}),
+        lastSyncAt: res.syncedAt,
+      });
+      if (res.updatedBooks > 0 || res.mergedBookmarks > 0) {
+        const fresh = await callNative<BootstrapResponse>("bootstrap");
+        hydrateBootstrap(fresh);
+      }
+    } catch {
+      // Quiet background sync should never interrupt reading flow
+    }
+  };
+
   // Async bootstrap off UI thread
   const hydrateBootstrap = (res: BootstrapResponse) => {
     localBaseUrl.set(res.localBaseUrl);
@@ -105,15 +147,21 @@ function App() {
     remoteSources.set(res.remoteSources);
     watchedFolders.set(res.watchedFolders ?? []);
     readerSettings.set({ ...DEFAULT_READER_SETTINGS, ...(res.readerSettings ?? {}) });
+    bookReaderOverrides.set(res.bookReaderOverrides ?? {});
     libraryPrefs.set({ ...DEFAULT_LIBRARY_PREFS, ...(res.libraryPrefs ?? {}) });
-    themeDark.set(res.themeDark);
+    themeMode.set(res.themeMode ?? (res.themeDark ? "dark" : "light"));
     themePalette.set(res.themePalette || "washi");
+    webdavSync.set({ ...DEFAULT_WEBDAV_SYNC_CONFIG, ...(res.webdavSync ?? {}) });
     if (res.locale) {
       applyAppLocale(normalizeLocale(res.locale), false);
     } else {
       applyAppLocale(appLocale(), false);
     }
     lan.set(res.lan);
+    if (!didBootAutoSync) {
+      didBootAutoSync = true;
+      void runQuietAutoSync();
+    }
   };
 
   void callNative<BootstrapResponse>("bootstrap")
@@ -137,16 +185,31 @@ function App() {
   });
   cleanup(() => clearInterval(watchPollTimer));
 
-  const setTheme = (dark: boolean, palette: PaletteId) => {
-    themeDark.set(dark);
+  const setTheme = (mode: ThemeMode, palette: PaletteId) => {
+    themeMode.set(mode);
     themePalette.set(palette);
-    void callNative("set_theme", { dark, palette }).catch(() => {});
+    const dark = mode === "system" ? colorScheme() === "dark" : mode === "dark";
+    void callNative("set_theme", { mode, dark, palette }).catch(() => {});
   };
 
   const updateReaderSettings = (patch: Partial<ReaderSettings>) => {
     const merged: ReaderSettings = { ...readerSettings(), ...patch };
     readerSettings.set(merged);
     void callNative("save_reader_settings", merged as unknown as Record<string, unknown>).catch(() => {});
+  };
+
+  const setBookReaderOverride = (bookId: string, override: BookReaderOverride | null) => {
+    const next = { ...bookReaderOverrides() };
+    if (override) {
+      next[bookId] = override;
+    } else {
+      delete next[bookId];
+    }
+    bookReaderOverrides.set(next);
+    void callNative("set_book_reader_override", {
+      bookId,
+      override,
+    }).catch(() => {});
   };
 
   const updateLibraryPrefs = (patch: Partial<LibraryPrefs>) => {
@@ -386,12 +449,12 @@ function App() {
       {
         key: "act-theme",
         kind: "action",
-        title: themeDark() ? tr("cmd.toggleTheme.toLight") : tr("cmd.toggleTheme.toDark"),
+        title: effectiveDark() ? tr("cmd.toggleTheme.toLight") : tr("cmd.toggleTheme.toDark"),
         subtitle: tr("cmd.toggleTheme.sub"),
         meta: tr("cmd.meta.appearance"),
-        icon: themeDark() ? "sun" : "moon",
+        icon: effectiveDark() ? "sun" : "moon",
         run: () => {
-          setTheme(!themeDark(), themePalette());
+          setTheme(effectiveDark() ? "light" : "dark", themePalette());
           cmdOpen.set(false);
         },
       },
@@ -484,13 +547,16 @@ function App() {
             session={sess}
             theme={theme}
             readerSettings={readerSettings}
+            bookOverrides={bookReaderOverrides}
             initialStageW={viewportW()}
             initialStageH={viewportH()}
             onUpdateReaderSettings={updateReaderSettings}
+            onSetBookOverride={setBookReaderOverride}
             onOpenSibling={(b, startAtEnd) => void openBook(b, { startAtEnd })}
             onBack={() => {
               activeSession.set(null);
               void refreshLibrary();
+              void runQuietAutoSync();
               // Reclaim unleased manga bitmaps, encoded buffers, and book session after ReaderView unmounts
               setTimeout(() => {
                 void callNative("release_reader_memory", {}).catch(() => {});
@@ -504,16 +570,19 @@ function App() {
       <If when={!activeSession()}>
         <LibraryView
           theme={theme}
+          themeMode={themeMode}
           localBaseUrl={localBaseUrl}
           books={books}
           bookmarks={allBookmarks}
           remoteSources={remoteSources}
           watchedFolders={watchedFolders}
           libraryPrefs={libraryPrefs}
+          webdavSync={webdavSync}
           lan={lan}
           importing={importing}
           onSetTheme={setTheme}
           onUpdateLibraryPrefs={updateLibraryPrefs}
+          onWebDavSyncChanged={(cfg) => webdavSync.set(cfg)}
           onWatchedFoldersChanged={(list) => watchedFolders.set(list)}
           onRefresh={refreshLibrary}
           onReloadAll={async () => {

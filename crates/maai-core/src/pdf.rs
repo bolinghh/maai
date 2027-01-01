@@ -1,20 +1,20 @@
-use std::path::Path;
-
 use crate::{
     archive::PageMeta,
     error::{MaaiError, Result},
+    source::RandomAccessRead,
 };
 
 #[cfg(target_os = "windows")]
 mod imp {
     use std::{
+        collections::HashMap,
         ffi::{c_char, c_double, c_int, c_ulong, c_void, CString},
         fs::File,
         io::Cursor,
         os::windows::{ffi::OsStrExt, fs::FileExt},
         path::{Path, PathBuf},
         ptr,
-        sync::OnceLock,
+        sync::{Arc, OnceLock},
     };
 
     use image::codecs::jpeg::JpegEncoder;
@@ -138,6 +138,139 @@ mod imp {
         res.as_ref().map_err(|e| MaaiError::Archive(e.clone()))
     }
 
+    const PDF_SPARSE_BLOCK_SIZE: usize = 64 * 1024; // 64 KiB aligned chunks
+    const PDF_SPARSE_MAX_BLOCKS: usize = 512;       // 32 MiB hard RAM ceiling per open PDF
+
+    enum PdfBacking {
+        LocalFile(File),
+        RandomAccess(Arc<dyn RandomAccessRead>),
+    }
+
+    impl PdfBacking {
+        fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+            let mut done = 0usize;
+            while done < dst.len() {
+                let n = match self {
+                    Self::LocalFile(f) => f.seek_read(&mut dst[done..], offset + done as u64)?,
+                    Self::RandomAccess(src) => src.read_at(offset + done as u64, &mut dst[done..])?,
+                };
+                if n == 0 {
+                    break;
+                }
+                done += n;
+            }
+            Ok(done)
+        }
+    }
+
+    struct SparseBlockEntry {
+        data: Vec<u8>,
+        last_used: u64,
+    }
+
+    /// Bounded sparse LRU block cache over a file handle or `RandomAccessRead`.
+    /// Eliminates thousands of tiny syscalls on multi-GB PDFs while capping memory at 32 MiB
+    /// and pinning header (block 0) + trailer (last 2 blocks) so xref lookups stay hot.
+    struct SparsePdfReader {
+        backing: PdfBacking,
+        file_len: u64,
+        last_block: u64,
+        cache: Mutex<SparseBlockState>,
+    }
+
+    struct SparseBlockState {
+        blocks: HashMap<u64, SparseBlockEntry>,
+        tick: u64,
+    }
+
+    impl SparsePdfReader {
+        fn new(backing: PdfBacking, file_len: u64) -> Self {
+            let last_block = file_len.saturating_sub(1) / PDF_SPARSE_BLOCK_SIZE as u64;
+            Self {
+                backing,
+                file_len,
+                last_block,
+                cache: Mutex::new(SparseBlockState {
+                    blocks: HashMap::with_capacity(64),
+                    tick: 0,
+                }),
+            }
+        }
+
+        fn is_pinned(&self, block_idx: u64) -> bool {
+            block_idx == 0 || block_idx + 1 >= self.last_block
+        }
+
+        fn read_range(&self, position: u64, dst: &mut [u8]) -> bool {
+            if dst.is_empty() {
+                return true;
+            }
+            if position.saturating_add(dst.len() as u64) > self.file_len {
+                return false;
+            }
+            let bs = PDF_SPARSE_BLOCK_SIZE as u64;
+            let mut copied = 0usize;
+            while copied < dst.len() {
+                let cur_pos = position + copied as u64;
+                let block_idx = cur_pos / bs;
+                let in_block = (cur_pos % bs) as usize;
+                let want = (dst.len() - copied).min(PDF_SPARSE_BLOCK_SIZE - in_block);
+
+                // Fast path: cache hit
+                {
+                    let mut st = self.cache.lock();
+                    st.tick += 1;
+                    let tick = st.tick;
+                    if let Some(entry) = st.blocks.get_mut(&block_idx) {
+                        entry.last_used = tick;
+                        if in_block + want <= entry.data.len() {
+                            dst[copied..copied + want]
+                                .copy_from_slice(&entry.data[in_block..in_block + want]);
+                            copied += want;
+                            continue;
+                        }
+                    }
+                }
+
+                // Cache miss: read aligned 64 KiB block outside lock
+                let block_start = block_idx * bs;
+                let block_len = (self.file_len - block_start).min(bs) as usize;
+                let mut buf = vec![0u8; block_len];
+                let Ok(read_n) = self.backing.read_exact_at(block_start, &mut buf) else {
+                    return false;
+                };
+                if read_n < in_block + want {
+                    return false;
+                }
+                buf.truncate(read_n);
+                dst[copied..copied + want].copy_from_slice(&buf[in_block..in_block + want]);
+                copied += want;
+
+                let mut st = self.cache.lock();
+                st.tick += 1;
+                let tick = st.tick;
+                if st.blocks.len() >= PDF_SPARSE_MAX_BLOCKS {
+                    if let Some((&evict_key, _)) = st
+                        .blocks
+                        .iter()
+                        .filter(|(&k, _)| !self.is_pinned(k))
+                        .min_by_key(|(_, v)| v.last_used)
+                    {
+                        st.blocks.remove(&evict_key);
+                    }
+                }
+                st.blocks.insert(
+                    block_idx,
+                    SparseBlockEntry {
+                        data: buf,
+                        last_used: tick,
+                    },
+                );
+            }
+            true
+        }
+    }
+
     extern "C" fn file_get_block(
         param: *mut c_void,
         position: c_ulong,
@@ -147,34 +280,26 @@ mod imp {
         if param.is_null() || p_buf.is_null() {
             return 0;
         }
-        let file = unsafe { &*(param as *const File) };
+        let reader = unsafe { &*(param as *const SparsePdfReader) };
         let total = size as usize;
         if total == 0 {
             return 1;
         }
         let dst = unsafe { std::slice::from_raw_parts_mut(p_buf, total) };
-        let mut read_so_far = 0usize;
-        let mut offset = position as u64;
-        while read_so_far < total {
-            match file.seek_read(&mut dst[read_so_far..], offset) {
-                Ok(0) => return 0,
-                Ok(n) => {
-                    read_so_far += n;
-                    offset += n as u64;
-                }
-                Err(_) => return 0,
-            }
+        if reader.read_range(position as u64, dst) {
+            1
+        } else {
+            0
         }
-        1
     }
 
-    /// Streaming, low-memory PDFium document handle (`FPDF_LoadCustomDocument`).
-    /// Never loads the entire PDF file into RAM; reads only needed page streams on demand.
+    /// Streaming, low-memory PDFium document handle (`FPDF_LoadCustomDocument`) backed by a
+    /// bounded 32 MiB sparse LRU block cache. Never loads entire multi-GB PDFs into RAM.
     pub struct PdfEngine {
         doc: FpdfDocument,
         // Kept alive in exact drop order: `doc` is closed in `Drop` BEFORE these are freed.
         _file_access: Box<FpdfFileAccess>,
-        _file: Box<File>,
+        _reader: Box<SparsePdfReader>,
     }
 
     // SAFETY: Every access to `doc` is strictly serialized by the global `PDFIUM` mutex.
@@ -201,16 +326,32 @@ mod imp {
                 .metadata()
                 .map_err(|e| MaaiError::Archive(format!("无法读取 PDF 文件大小: {e}")))?
                 .len();
+            Self::open_backing(PdfBacking::LocalFile(file), file_len, password)
+        }
+
+        pub fn open_random_access(
+            source: Arc<dyn RandomAccessRead>,
+            password: Option<String>,
+        ) -> Result<(Self, Vec<PageMeta>)> {
+            let file_len = source.len();
+            Self::open_backing(PdfBacking::RandomAccess(source), file_len, password)
+        }
+
+        fn open_backing(
+            backing: PdfBacking,
+            file_len: u64,
+            password: Option<String>,
+        ) -> Result<(Self, Vec<PageMeta>)> {
             if file_len == 0 || file_len > u32::MAX as u64 {
-                return Err(MaaiError::Archive("PDF 文件为空或超出 4 GB 限制".into()));
+                return Err(MaaiError::Archive("PDF 文件为空或超出 4 GiB 限制".into()));
             }
 
-            let mut file_box = Box::new(file);
-            let file_ptr = (&mut *file_box as *mut File) as *mut c_void;
+            let mut reader_box = Box::new(SparsePdfReader::new(backing, file_len));
+            let reader_ptr = (&mut *reader_box as *mut SparsePdfReader) as *mut c_void;
             let mut access_box = Box::new(FpdfFileAccess {
                 m_file_len: file_len as c_ulong,
                 m_get_block: file_get_block,
-                m_param: file_ptr,
+                m_param: reader_ptr,
             });
 
             let c_pass = password
@@ -258,7 +399,7 @@ mod imp {
                 Self {
                     doc,
                     _file_access: access_box,
-                    _file: file_box,
+                    _reader: reader_box,
                 },
                 pages,
             ))
@@ -336,12 +477,22 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
+    use std::{path::Path, sync::Arc};
     use super::*;
 
     pub struct PdfEngine;
 
     impl PdfEngine {
         pub fn open(_path: &Path, _password: Option<String>) -> Result<(Self, Vec<PageMeta>)> {
+            Err(MaaiError::Unsupported(
+                "当前平台请通过平台原生 PDF 引擎（Android PdfRenderer / PDFium）渲染".into(),
+            ))
+        }
+
+        pub fn open_random_access(
+            _source: Arc<dyn RandomAccessRead>,
+            _password: Option<String>,
+        ) -> Result<(Self, Vec<PageMeta>)> {
             Err(MaaiError::Unsupported(
                 "当前平台请通过平台原生 PDF 引擎（Android PdfRenderer / PDFium）渲染".into(),
             ))

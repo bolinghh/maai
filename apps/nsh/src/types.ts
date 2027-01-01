@@ -1,15 +1,17 @@
 import { MaaiApi } from "maai-native";
 
 export type PaletteId = "washi" | "indigo" | "celadon" | "monochrome";
+export type ThemeMode = "system" | "light" | "dark";
 export type ShelfId = "all" | "reading" | "unread" | "completed" | "favorite" | "bookmarks" | "remote";
 export type SortBy = "recent" | "title" | "added";
 export type GridDensity = "compact" | "comfortable" | "spacious";
 export type LibraryViewMode = "grid" | "list";
 
 export interface ReaderSettings {
-  brightness: number;       // -30..30
-  contrast: number;         // 70..140
-  warmth: number;           // 0..45
+  brightness: number;       // -50..50
+  contrast: number;         // 60..150
+  warmth: number;           // 0..100
+  nightDim: number;         // 0..75 (soft darkroom dimming overlay %, preserves color fidelity)
   invert: boolean;
   sharpen: boolean;
   sharpenStrength: number;  // 0.3..3.0
@@ -21,12 +23,16 @@ export interface ReaderSettings {
   defaultDoublePage: boolean;
   defaultDirection: "rtl" | "ltr";
   autoScrollSpeed: number;  // 0.5..3.0
+  splitSpread: boolean;     // split wide landscape spreads in single-page & webtoon modes
+  seamlessChapter: boolean; // auto-advance across sibling volumes/chapters without extra prompt
+  webtoonWidthPct: number;  // 40..100 (% of viewport width in webtoon mode)
 }
 
 export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   brightness: 0,
   contrast: 100,
   warmth: 0,
+  nightDim: 0,
   invert: false,
   sharpen: false,
   sharpenStrength: 1.0,
@@ -38,6 +44,46 @@ export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   defaultDoublePage: true,
   defaultDirection: "rtl",
   autoScrollSpeed: 1.0,
+  splitSpread: false,
+  seamlessChapter: true,
+  webtoonWidthPct: 85,
+};
+
+/** Optional per-book reader override stored per `bookId` when the user enables independent settings. */
+export interface BookReaderOverride {
+  readMode?: "paged" | "webtoon";
+  doublePage?: boolean;
+  direction?: "rtl" | "ltr";
+  fitMode?: 0 | 1 | 2;
+  splitSpread?: boolean;
+  webtoonWidthPct?: number;
+  nightDim?: number;
+  brightness?: number;
+  contrast?: number;
+  warmth?: number;
+  invert?: boolean;
+  sharpen?: boolean;
+  autoCrop?: boolean;
+}
+
+export interface WebDavSyncConfig {
+  enabled: boolean;
+  url: string;
+  username: string;
+  password: string;
+  remotePath: string;
+  autoSync: boolean;
+  lastSyncAt?: number;
+}
+
+export const DEFAULT_WEBDAV_SYNC_CONFIG: WebDavSyncConfig = {
+  enabled: false,
+  url: "",
+  username: "",
+  password: "",
+  remotePath: "maai-sync.json",
+  autoSync: false,
+  lastSyncAt: 0,
 };
 
 export interface LibraryPrefs {
@@ -178,10 +224,13 @@ export interface BootstrapResponse {
   remoteSources: RemoteSourceConfig[];
   watchedFolders: string[];
   readerSettings: ReaderSettings;
+  bookReaderOverrides?: Record<string, BookReaderOverride>;
   libraryPrefs: LibraryPrefs;
   themeDark: boolean;
+  themeMode?: ThemeMode;
   themePalette: PaletteId;
   locale?: string | null;
+  webdavSync?: Partial<WebDavSyncConfig>;
   lan: LanStatus;
 }
 
@@ -200,6 +249,7 @@ export interface PageEnhancementOpts {
   smart?: boolean;
   slice?: number;
   sliceH?: number;
+  half?: "left" | "right";
   autoCrop?: boolean;
   sharpen?: boolean;
   sharpenStrength?: number;
@@ -221,12 +271,15 @@ export function pageUrlFor(
   if (o.smart) params.push("smart=1");
   if (o.maxWidth && o.maxWidth > 0) {
     params.push(`w=${Math.round(o.maxWidth)}`);
-    if (!o.smart && o.slice === undefined) params.push("fmt=webp");
+    if (!o.smart && o.slice === undefined && !o.half) params.push("fmt=webp");
   }
   if (o.maxHeight && o.maxHeight > 0) params.push(`h=${Math.round(o.maxHeight)}`);
   if (o.slice !== undefined && o.slice >= 0) {
     params.push(`slice=${Math.round(o.slice)}`);
     if (o.sliceH && o.sliceH > 0) params.push(`sliceH=${Math.round(o.sliceH)}`);
+  }
+  if (o.half === "left" || o.half === "right") {
+    params.push(`half=${o.half}`);
   }
   if (o.autoCrop) params.push("crop=1");
   if (o.sharpen && (o.sharpenStrength ?? 0) > 0.05) {
