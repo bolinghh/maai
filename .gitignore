@@ -15,6 +15,7 @@ apps/android/app/src/main/jniLibs/
 apps/android/app/src/main/java/uniffi/
 
 # Local test samples, runtime & caches
+.vscode/
 testdata/
 *.db
 *.db-wal
