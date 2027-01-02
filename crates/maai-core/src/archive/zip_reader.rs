@@ -1,4 +1,7 @@
-use std::{io::Read, sync::Arc};
+use std::{
+    io::{BufReader, Read, Seek, SeekFrom},
+    sync::Arc,
+};
 
 use flate2::read::DeflateDecoder;
 use zip::{CompressionMethod, ZipArchive};
@@ -8,7 +11,17 @@ use crate::{
     source::{PositionalCursor, RandomAccessRead},
 };
 
-const MAX_PAGE_BYTES: u64 = 128 * 1024 * 1024;
+use super::MAX_PAGE_BYTES;
+
+// Limit the actual output too, even when the central directory reports a smaller size.
+fn read_entry_data(mut reader: impl Read, size: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(size.min(1024 * 1024) as usize);
+    reader.by_ref().take(size).read_to_end(&mut data)?;
+    if data.len() as u64 != size || reader.read(&mut [0])? != 0 {
+        return Err(MaaiError::Archive("ZIP entry size mismatch".into()));
+    }
+    Ok(data)
+}
 
 #[derive(Debug, Clone)]
 pub struct ZipEntryInfo {
@@ -25,7 +38,7 @@ pub struct ZipEntryInfo {
 ///
 /// Parses the Central Directory once at open time. Subsequent page reads:
 /// - Stored (unencrypted): direct `source.read_exact_at(data_start, ...)` — zero decompression, zero lock!
-/// - Deflated (unencrypted): direct `source.read_exact_at(data_start, ...)` + `flate2::DeflateDecoder` — zero lock!
+/// - Deflated (unencrypted): streaming positional reads + `flate2::DeflateDecoder` — zero lock!
 /// - Other methods / encrypted: opens an independent lightweight `ZipArchive<PositionalCursor>` per call — zero lock!
 pub struct ConcurrentZip {
     source: Arc<dyn RandomAccessRead>,
@@ -92,12 +105,15 @@ impl ConcurrentZip {
         if let Some(start) = entry.data_start {
             match entry.compression {
                 CompressionMethod::Stored => {
-                    let len = (entry.uncompressed_size as usize).min(max_bytes);
+                    let len = entry.uncompressed_size.min(max_bytes as u64) as usize;
                     return self.source.read_vec_at(start, len).map_err(MaaiError::Io);
                 }
                 CompressionMethod::Deflated => {
                     // Read a small compressed chunk (typically 2-4 KB suffices for JPEG/PNG/WebP headers).
-                    let comp_len = (entry.compressed_size as usize).min(max_bytes.saturating_mul(2).max(4096));
+                    let comp_len = entry
+                        .compressed_size
+                        .min(max_bytes.saturating_mul(2).max(4096) as u64)
+                        as usize;
                     let comp = self.source.read_vec_at(start, comp_len)?;
                     let mut dec = DeflateDecoder::new(comp.as_slice());
                     let mut out = vec![0u8; max_bytes];
@@ -140,13 +156,12 @@ impl ConcurrentZip {
                         .map_err(MaaiError::Io);
                 }
                 CompressionMethod::Deflated => {
-                    let comp = self
-                        .source
-                        .read_vec_at(start, entry.compressed_size as usize)?;
-                    let mut dec = DeflateDecoder::new(comp.as_slice());
-                    let mut out = Vec::with_capacity(entry.uncompressed_size as usize);
-                    dec.read_to_end(&mut out)?;
-                    return Ok(out);
+                    let mut cursor = PositionalCursor::new(Arc::clone(&self.source));
+                    cursor.seek(SeekFrom::Start(start))?;
+                    let input =
+                        BufReader::with_capacity(64 * 1024, cursor.take(entry.compressed_size));
+                    let decoder = flate2::bufread::DeflateDecoder::new(input);
+                    return read_entry_data(decoder, entry.uncompressed_size);
                 }
                 _ => {}
             }
@@ -157,7 +172,7 @@ impl ConcurrentZip {
         let cursor = PositionalCursor::new(Arc::clone(&self.source));
         let mut archive = ZipArchive::new(cursor)
             .map_err(|e| MaaiError::Archive(format!("zip reopen failed: {e}")))?;
-        let mut file = if let Some(pw) = self.password.as_deref() {
+        let file = if let Some(pw) = self.password.as_deref() {
             archive
                 .by_index_decrypt(entry.index, pw.as_bytes())
                 .map_err(|_| MaaiError::PasswordRequired)?
@@ -171,8 +186,6 @@ impl ConcurrentZip {
                 }
             })?
         };
-        let mut out = Vec::with_capacity(entry.uncompressed_size as usize);
-        file.read_to_end(&mut out)?;
-        Ok(out)
+        read_entry_data(file, entry.uncompressed_size)
     }
 }

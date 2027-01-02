@@ -91,7 +91,7 @@ pub fn is_animated_image(bytes: &[u8]) -> bool {
                     return true;
                 }
             }
-            let padded = chunk_size + (chunk_size & 1);
+            let padded = chunk_size.saturating_add(chunk_size & 1);
             pos = pos.saturating_add(8).saturating_add(padded);
         }
         return false;
@@ -181,6 +181,36 @@ pub fn is_animated_image(bytes: &[u8]) -> bool {
     false
 }
 
+// One 100 MP frame already occupies up to 400 MB before resizing or sharpening.
+pub(crate) const MAX_DECODE_PIXELS: u64 = 100_000_000;
+
+fn check_dimensions(w: u32, h: u32) -> Result<()> {
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
+        return Err(MaaiError::Decode(format!(
+            "invalid or oversized image: {w}x{h}"
+        )));
+    }
+    Ok(())
+}
+
+fn decode_dynamic(bytes: &[u8]) -> Result<DynamicImage> {
+    use image::{ImageDecoder, ImageReader, Limits};
+    let decode_error = |e: image::ImageError| MaaiError::Decode(e.to_string());
+    let mut decoder = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_decoder()
+        .map_err(decode_error)?;
+    let (w, h) = decoder.dimensions();
+    check_dimensions(w, h)?;
+    // Keep ImageReader::decode's native buffer limit for 16-bit and float formats.
+    let mut limits = Limits::default();
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(decode_error)?;
+    decoder.set_limits(limits).map_err(decode_error)?;
+    DynamicImage::from_decoder(decoder).map_err(decode_error)
+}
+
 /// Decode compressed image bytes to RGBA8 using SIMD-accelerated `zune-jpeg` for JPEGs
 /// and `image 0.25` (with `fdeflate` PNG / WebP / GIF / BMP / TIFF) for all other formats.
 pub fn decode_rgba(bytes: &[u8]) -> Result<RgbaImage> {
@@ -189,9 +219,7 @@ pub fn decode_rgba(bytes: &[u8]) -> Result<RgbaImage> {
             return Ok(img);
         }
     }
-    let dyn_img = image::load_from_memory(bytes)
-        .map_err(|e| MaaiError::Decode(format!("failed to decode image: {e}")))?;
-    Ok(dyn_img.to_rgba8())
+    Ok(decode_dynamic(bytes)?.into_rgba8())
 }
 
 fn is_jpeg(bytes: &[u8]) -> bool {
@@ -199,48 +227,41 @@ fn is_jpeg(bytes: &[u8]) -> bool {
 }
 
 fn decode_jpeg_simd(bytes: &[u8]) -> Result<RgbaImage> {
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
-    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
-    let pixels = decoder
-        .decode()
-        .map_err(|e| MaaiError::Decode(format!("zune-jpeg decode failed: {e:?}")))?;
-    let info = decoder
-        .info()
-        .ok_or_else(|| MaaiError::Decode("missing jpeg info".into()))?;
-    RgbaImage::from_raw(info.width as u32, info.height as u32, pixels)
+    let (w, h, pixels) = decode_jpeg_pixels(bytes, ColorSpace::RGBA)?;
+    RgbaImage::from_raw(w, h, pixels)
         .ok_or_else(|| MaaiError::Decode("rgba buffer size mismatch".into()))
 }
 
 /// Fast RGB-only decode (3 bytes/px, avoids RGBA allocation + `to_rgb8` copy for viewport JPEG downscaling).
 pub fn decode_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     if is_jpeg(bytes) {
-        if let Ok(rgb) = decode_jpeg_rgb_simd(bytes) {
+        if let Ok(rgb) = decode_jpeg_pixels(bytes, ColorSpace::RGB) {
             return Ok(rgb);
         }
     }
-    let dyn_img = image::load_from_memory(bytes)
-        .map_err(|e| MaaiError::Decode(format!("failed to decode image: {e}")))?;
-    let rgb = dyn_img.to_rgb8();
+    let rgb = decode_dynamic(bytes)?.into_rgb8();
     let (w, h) = rgb.dimensions();
     Ok((w, h, rgb.into_raw()))
 }
 
-fn decode_jpeg_rgb_simd(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+fn decode_jpeg_pixels(bytes: &[u8], color: ColorSpace) -> Result<(u32, u32, Vec<u8>)> {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(color);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
-    let pixels = decoder
-        .decode()
-        .map_err(|e| MaaiError::Decode(format!("zune-jpeg rgb decode failed: {e:?}")))?;
+    decoder
+        .decode_headers()
+        .map_err(|e| MaaiError::Decode(format!("jpeg header error: {e:?}")))?;
     let info = decoder
         .info()
         .ok_or_else(|| MaaiError::Decode("missing jpeg info".into()))?;
-    let expected = (info.width as usize)
-        .saturating_mul(info.height as usize)
-        .saturating_mul(3);
-    if pixels.len() != expected {
-        return Err(MaaiError::Decode("rgb buffer size mismatch".into()));
+    let (w, h) = (u32::from(info.width), u32::from(info.height));
+    check_dimensions(w, h)?;
+    let pixels = decoder
+        .decode()
+        .map_err(|e| MaaiError::Decode(format!("zune-jpeg decode failed: {e:?}")))?;
+    if pixels.len() != w as usize * h as usize * color.num_components() {
+        return Err(MaaiError::Decode("jpeg buffer size mismatch".into()));
     }
-    Ok((info.width as u32, info.height as u32, pixels))
+    Ok((w, h, pixels))
 }
 
 fn resize_rgb_simd(
@@ -372,6 +393,16 @@ pub fn slice_tall_image_to_jpegs(
 
 /// Full MangaMeeya-style CPU decode + optional auto-crop + SIMD Lanczos3/Bilinear resize pipeline.
 pub fn decode_and_prepare(bytes: &[u8], req: DecodeRequest) -> Result<DecodedFrame> {
+    prepare_frame(bytes, req, |w, h| {
+        compute_target_dims(w, h, req.target_width, req.max_dimension)
+    })
+}
+
+fn prepare_frame(
+    bytes: &[u8],
+    req: DecodeRequest,
+    target: impl FnOnce(u32, u32) -> (u32, u32),
+) -> Result<DecodedFrame> {
     let mut rgba = decode_rgba(bytes)?;
     let (orig_width, orig_height) = rgba.dimensions();
 
@@ -391,7 +422,7 @@ pub fn decode_and_prepare(bytes: &[u8], req: DecodeRequest) -> Result<DecodedFra
     }
 
     let (cur_w, cur_h) = rgba.dimensions();
-    let (dst_w, dst_h) = compute_target_dims(cur_w, cur_h, req.target_width, req.max_dimension);
+    let (dst_w, dst_h) = target(cur_w, cur_h);
 
     if dst_w == cur_w && dst_h == cur_h {
         return Ok(DecodedFrame {
@@ -489,14 +520,20 @@ pub fn transcode_enhanced_split(
     format: &str,
     quality: u8,
 ) -> Result<(Vec<u8>, &'static str)> {
-    let frame = decode_and_prepare(
+    let frame = prepare_frame(
         bytes,
         DecodeRequest {
-            target_width: max_width,
-            max_dimension: if max_height > 0 { max_height.max(max_width).max(256) } else { 8192 },
             auto_crop,
             split_half,
-            high_quality: true,
+            ..DecodeRequest::default()
+        },
+        |w, h| {
+            compute_viewport_dims(
+                w,
+                h,
+                max_width,
+                if max_height == 0 { 8192 } else { max_height },
+            )
         },
     )?;
 
@@ -530,7 +567,7 @@ pub fn transcode_enhanced_split(
             Ok((out.into_inner(), "image/png"))
         }
         _ => {
-            let rgb = dyn_img.to_rgb8();
+            let rgb = dyn_img.into_rgb8();
             let mut out = Cursor::new(Vec::with_capacity(48 * 1024));
             let mut enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(50, 95));
             enc.encode_image(&rgb)
@@ -549,71 +586,64 @@ pub fn apply_unsharp_mask(img: &mut RgbaImage, strength: f32, radius: u32, thres
     if w < 8 || h < 8 {
         return;
     }
-    let rad = radius.clamp(1, 3) as usize;
     let raw = img.as_mut();
-    let n = w * h;
-    let win = (2 * rad + 1) as u32;
+    match radius.clamp(1, 3) {
+        1 => sharpen_rows::<3>(raw, w, h, strength, threshold),
+        2 => sharpen_rows::<5>(raw, w, h, strength, threshold),
+        _ => sharpen_rows::<7>(raw, w, h, strength, threshold),
+    }
+}
 
-    // 1. Parallel luminance extraction (0..=255)
-    let mut lum = vec![0u16; n];
-    lum.par_chunks_mut(w)
-        .zip(raw.par_chunks_exact(w * 4))
-        .for_each(|(lum_row, px_row)| {
-            for (l, px) in lum_row.iter_mut().zip(px_row.chunks_exact(4)) {
-                *l = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as u16;
-            }
-        });
-
-    // 2. Parallel horizontal box blur
-    let mut tmp = vec![0u16; n];
+fn sharpen_rows<const WIN: usize>(
+    raw: &mut [u8],
+    w: usize,
+    h: usize,
+    strength: f32,
+    threshold: u8,
+) {
+    let rad = WIN / 2;
+    // Both the luminance and its box average fit in one byte. Keep a single
+    // image-sized buffer and reuse a row of luminance values per Rayon job.
+    let mut tmp = vec![0u8; w * h];
     tmp.par_chunks_mut(w)
-        .zip(lum.par_chunks_exact(w))
-        .for_each(|(dst_row, src_row)| {
-            let mut acc: u32 = 0;
-            for dx in -(rad as isize)..=(rad as isize) {
-                let cx = dx.clamp(0, (w - 1) as isize) as usize;
-                acc += src_row[cx] as u32;
-            }
-            for x in 0..w {
-                dst_row[x] = (acc / win) as u16;
-                let rem_x = (x as isize - rad as isize).max(0) as usize;
-                let add_x = (x + rad + 1).min(w - 1);
-                acc = acc + src_row[add_x] as u32 - src_row[rem_x] as u32;
-            }
-        });
+        .zip(raw.par_chunks_exact(w * 4))
+        .for_each_init(
+            || vec![0u8; w],
+            |lum, (dst, src)| {
+                for (l, px) in lum.iter_mut().zip(src.chunks_exact(4)) {
+                    *l = luma([px[0], px[1], px[2], px[3]]);
+                }
+                let mut acc = lum[0] as u32 * rad as u32;
+                for &l in &lum[..=rad] {
+                    acc += l as u32;
+                }
+                for (x, out) in dst.iter_mut().enumerate() {
+                    *out = (acc / WIN as u32) as u8;
+                    acc += lum[(x + rad + 1).min(w - 1)] as u32;
+                    acc -= lum[x.saturating_sub(rad)] as u32;
+                }
+            },
+        );
 
-    // 3. Parallel vertical blur + direct in-place RGB sharpening (eliminates 3rd full-image buffer)
     let thr = threshold as i32;
-    let tmp_ref: &[u16] = &tmp;
-    let lum_ref: &[u16] = &lum;
-    let h_max = (h - 1) as isize;
     raw.par_chunks_exact_mut(w * 4)
         .enumerate()
         .for_each(|(y, px_row)| {
-            let lum_row = &lum_ref[y * w..(y + 1) * w];
-            let y_i = y as isize;
-            // Collect row slices within vertical window (only 3..=7 slices)
-            let mut rows: [&[u16]; 7] = [&[]; 7];
-            let count = 2 * rad + 1;
-            for (k, dy) in (-(rad as isize)..=(rad as isize)).enumerate() {
-                let cy = (y_i + dy).clamp(0, h_max) as usize;
-                rows[k] = &tmp_ref[cy * w..(cy + 1) * w];
-            }
-            for x in 0..w {
-                let mut sum: u32 = 0;
-                for r in &rows[..count] {
-                    sum += r[x] as u32;
-                }
-                let blurred = (sum / win) as i32;
-                let diff = lum_row[x] as i32 - blurred;
+            let rows: [&[u8]; WIN] = std::array::from_fn(|k| {
+                let cy = (y + k).saturating_sub(rad).min(h - 1);
+                &tmp[cy * w..(cy + 1) * w]
+            });
+            for (x, px) in px_row.chunks_exact_mut(4).enumerate() {
+                let sum: u32 = rows.iter().map(|r| r[x] as u32).sum();
+                let blurred = (sum / WIN as u32) as i32;
+                let diff = luma([px[0], px[1], px[2], px[3]]) as i32 - blurred;
                 if diff.abs() <= thr {
                     continue;
                 }
                 let delta = ((diff as f32) * strength).round() as i32;
-                let off = x * 4;
-                px_row[off] = (px_row[off] as i32 + delta).clamp(0, 255) as u8;
-                px_row[off + 1] = (px_row[off + 1] as i32 + delta).clamp(0, 255) as u8;
-                px_row[off + 2] = (px_row[off + 2] as i32 + delta).clamp(0, 255) as u8;
+                for c in &mut px[..3] {
+                    *c = (*c as i32 + delta).clamp(0, 255) as u8;
+                }
             }
         });
 }
@@ -746,7 +776,7 @@ fn compute_viewport_dims(w: u32, h: u32, max_width: u32, max_height: u32) -> (u3
     if max_height > 0 && h > max_height {
         scale = scale.min(max_height as f64 / h as f64);
     }
-    if scale >= 0.999 {
+    if scale >= 1.0 {
         return (w, h);
     }
     let nw = ((w as f64 * scale).round() as u32).max(1);
@@ -767,7 +797,7 @@ fn compute_target_dims(w: u32, h: u32, target_width: u32, max_dimension: u32) ->
             scale = scale.min(max_dimension as f64 / h as f64);
         }
     }
-    if scale >= 0.999 {
+    if scale >= 1.0 {
         return (w, h);
     }
     let nw = ((w as f64 * scale).round() as u32).max(1);

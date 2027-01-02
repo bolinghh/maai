@@ -7,7 +7,9 @@ use std::{
     sync::Arc,
 };
 
-use parking_lot::{Mutex, RwLock};
+#[cfg(any(feature = "rar", feature = "sevenz"))]
+use parking_lot::Mutex;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -19,7 +21,24 @@ use crate::{
     source::{materialize_to_file, LocalFileSource, RandomAccessRead},
 };
 
-const MAX_PAGE_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_PAGE_BYTES: u64 = 128 * 1024 * 1024;
+const ARCHIVE_RAM_PAGE_BYTES: u64 = 6 * 1024 * 1024;
+
+pub(crate) fn read_page_file(path: &Path) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if !(1..=MAX_PAGE_BYTES).contains(&len) {
+        return Err(MaaiError::Archive(
+            "empty page or page exceeds 128 MB safety limit".into(),
+        ));
+    }
+    let mut data = Vec::with_capacity(len as usize);
+    file.take(len).read_to_end(&mut data)?;
+    if data.len() as u64 != len {
+        return Err(MaaiError::Archive("incomplete page".into()));
+    }
+    Ok(data)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -210,6 +229,7 @@ impl BookSession {
                     .entries()
                     .iter()
                     .find(|e| crate::comic_info::is_comic_info_name(&e.name))
+                    .filter(|e| e.uncompressed_size <= crate::comic_info::MAX_COMIC_INFO_BYTES)
                     .and_then(|e| zip.read_entry(e).ok())
                     .and_then(|bytes| crate::comic_info::parse_comic_info_bytes(&bytes))
                     .or_else(|| {
@@ -592,14 +612,7 @@ impl BookSession {
         }
 
         let bytes = match &self.backend {
-            BookBackend::Directory(paths) => {
-                let p = &paths[index];
-                let data = fs::read(p)?;
-                if data.len() as u64 > MAX_PAGE_BYTES {
-                    return Err(MaaiError::Archive("page exceeds 128 MB safety limit".into()));
-                }
-                data
-            }
+            BookBackend::Directory(paths) => read_page_file(&paths[index])?,
             BookBackend::Zip { zip, entries } => zip.read_entry(&entries[index])?,
             BookBackend::Mobi { source, entries } => {
                 let e = &entries[index];
@@ -674,7 +687,7 @@ impl BookSession {
         // or > 6 MB for archives) so giant scans never evict the entire L2 raw cache or double-buffer in heap.
         let ram_limit = match &self.backend {
             BookBackend::Directory(_) => 4 * 1024 * 1024,
-            _ => 6 * 1024 * 1024,
+            _ => ARCHIVE_RAM_PAGE_BYTES as usize,
         };
         if shared.len() <= ram_limit {
             self.cache.put_raw(&self.book_key, index, Arc::clone(&shared));
@@ -722,7 +735,6 @@ impl BookSession {
         .map_err(|e| MaaiError::Archive(e.to_string()))?;
         let is_solid = archive.is_solid();
 
-        let mut target_data: Option<Vec<u8>> = None;
         while let Some(header) = archive
             .read_header()
             .map_err(|e| MaaiError::Archive(e.to_string()))?
@@ -730,11 +742,16 @@ impl BookSession {
             let name = header.entry().filename.to_string_lossy().to_string();
             if let Some(&idx) = index_by_name.get(name.as_str()) {
                 // Non-solid RAR: seek directly over all other entries in O(1) without decompressing!
-                if !is_solid && idx != target_index {
+                if idx != target_index
+                    && (!is_solid || header.entry().unpacked_size > ARCHIVE_RAM_PAGE_BYTES)
+                {
                     archive = header
                         .skip()
                         .map_err(|e| MaaiError::Archive(e.to_string()))?;
                     continue;
+                }
+                if header.entry().unpacked_size > MAX_PAGE_BYTES {
+                    return Err(MaaiError::Archive("RAR page exceeds 128 MB limit".into()));
                 }
                 let already_ram = self.cache.get_raw(&self.book_key, idx).is_some();
                 if idx == target_index || (is_solid && !already_ram) {
@@ -745,8 +762,7 @@ impl BookSession {
                         let _ = self
                             .cache
                             .write_disk(&self.book_key, &format!("p-{idx}.bin"), &data);
-                        target_data = Some(data);
-                        return Ok(target_data.unwrap());
+                        return Ok(data);
                     }
                     // For solid archives, stash passed entries in L2 RAM (zero blocking disk writes!)
                     self.cache.put_raw(&self.book_key, idx, Arc::from(data));
@@ -758,7 +774,7 @@ impl BookSession {
                 .skip()
                 .map_err(|e| MaaiError::Archive(e.to_string()))?;
         }
-        target_data.ok_or_else(|| MaaiError::Archive("RAR page entry not found".into()))
+        Err(MaaiError::Archive("RAR page entry not found".into()))
     }
 
     #[cfg(feature = "sevenz")]
@@ -777,15 +793,47 @@ impl BookSession {
         let pw = password
             .map(sevenz_rust::Password::from)
             .unwrap_or_else(sevenz_rust::Password::empty);
-        let mut reader = sevenz_rust::SevenZReader::open(local_path, pw)
+        // Only the block containing the target page needs decompression. Inside
+        // a solid block, every preceding stream (including metadata) must be read.
+        let mut file = fs::File::open(local_path)?;
+        let len = file.metadata()?.len();
+        let archive = sevenz_rust::Archive::read(&mut file, len, pw.as_slice())
             .map_err(|e| MaaiError::Archive(e.to_string()))?;
+        let block = archive
+            .files
+            .iter()
+            .position(|e| e.name() == names[target_index])
+            .and_then(|i| {
+                archive
+                    .stream_map
+                    .file_folder_index
+                    .get(i)
+                    .copied()
+                    .flatten()
+            })
+            .filter(|&i| i < archive.folders.len())
+            .ok_or_else(|| MaaiError::Archive("7z page stream not found".into()))?;
         let mut target_data: Option<Vec<u8>> = None;
 
-        reader
-            .for_each_entries(|entry, r| {
+        sevenz_rust::BlockDecoder::new(block, &archive, pw.as_slice(), &mut file)
+            .for_each_entries(&mut |entry, r| {
                 if let Some(&idx) = index_by_name.get(entry.name()) {
-                    let mut data = Vec::with_capacity(entry.size().min(MAX_PAGE_BYTES) as usize);
-                    r.take(MAX_PAGE_BYTES + 1).read_to_end(&mut data)?;
+                    if idx != target_index
+                        && (entry.size() > ARCHIVE_RAM_PAGE_BYTES
+                            || self.cache.get_raw(&self.book_key, idx).is_some())
+                    {
+                        // Solid blocks must still be consumed to reach the requested entry.
+                        std::io::copy(r, &mut std::io::sink())?;
+                        return Ok(true);
+                    }
+                    if entry.size() > MAX_PAGE_BYTES {
+                        return Err(sevenz_rust::Error::other("7z page exceeds 128 MB limit"));
+                    }
+                    let mut data = Vec::with_capacity(entry.size() as usize);
+                    r.take(entry.size() + 1).read_to_end(&mut data)?;
+                    if data.len() as u64 != entry.size() {
+                        return Err(sevenz_rust::Error::other("7z page size mismatch"));
+                    }
                     if idx == target_index {
                         let _ = self
                             .cache
@@ -795,6 +843,8 @@ impl BookSession {
                     }
                     // Stash intermediate solid entries into L2 RAM without blocking on N disk writes
                     self.cache.put_raw(&self.book_key, idx, Arc::from(data));
+                } else {
+                    std::io::copy(r, &mut std::io::sink())?;
                 }
                 Ok(true)
             })

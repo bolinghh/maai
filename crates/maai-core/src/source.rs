@@ -39,6 +39,12 @@ pub trait RandomAccessRead: Send + Sync + 'static {
     }
 
     fn read_vec_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        if len as u64 > self.len().saturating_sub(offset) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "read past end of source",
+            ));
+        }
         let mut out = vec![0u8; len];
         self.read_exact_at(offset, &mut out)?;
         Ok(out)
@@ -149,19 +155,13 @@ impl<S: RandomAccessRead> BlockCachedSource<S> {
     }
 
     fn fetch_block(&self, block_idx: u64) -> io::Result<Arc<[u8]>> {
-        if let Some(hit) = self.blocks.get(&block_idx) {
-            return Ok(hit);
-        }
-        let start = block_idx * self.block_size;
-        let total = self.inner.len();
-        if start >= total {
-            return Ok(Arc::from(Vec::new()));
-        }
-        let len = (total - start).min(self.block_size) as usize;
-        let data = self.inner.read_vec_at(start, len)?;
-        let shared: Arc<[u8]> = Arc::from(data);
-        self.blocks.insert(block_idx, Arc::clone(&shared));
-        Ok(shared)
+        self.blocks
+            .try_get_with(block_idx, || {
+                let start = block_idx * self.block_size;
+                let len = self.inner.len().saturating_sub(start).min(self.block_size) as usize;
+                self.inner.read_vec_at(start, len).map(Arc::from)
+            })
+            .map_err(|e| io::Error::new(e.kind(), e))
     }
 }
 
@@ -299,24 +299,24 @@ pub fn materialize_to_file(
     if let Some(parent) = dest_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = dest_path.with_extension("tmp");
-    let mut out = File::create(&tmp)?;
-    let mut offset = 0u64;
-    let total = source.len();
-    let mut buf = vec![0u8; 256 * 1024];
-    while offset < total {
-        let to_read = ((total - offset) as usize).min(buf.len());
-        let n = source.read_at(offset, &mut buf[..to_read])?;
-        if n == 0 {
-            break;
+    let tmp = dest_path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let result = (|| -> io::Result<()> {
+        let mut out = File::create_new(&tmp)?;
+        let mut offset = 0u64;
+        let total = source.len();
+        let mut buf = vec![0u8; 256 * 1024];
+        while offset < total {
+            let count = (total - offset).min(buf.len() as u64) as usize;
+            source.read_exact_at(offset, &mut buf[..count])?;
+            io::Write::write_all(&mut out, &buf[..count])?;
+            offset += count as u64;
         }
-        io::Write::write_all(&mut out, &buf[..n])?;
-        offset += n as u64;
-    }
-    drop(out);
-    std::fs::rename(&tmp, dest_path).map_err(|e| {
+        drop(out);
+        std::fs::rename(&tmp, dest_path)
+    })();
+    if let Err(err) = result {
         let _ = std::fs::remove_file(&tmp);
-        MaaiError::Io(e)
-    })?;
+        return Err(MaaiError::Io(err));
+    }
     Ok(dest_path.to_path_buf())
 }

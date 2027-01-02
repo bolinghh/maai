@@ -150,8 +150,8 @@ pub struct Core {
     /// Bounded LRU cache of open remote (WebDAV / SMB / LAN) sessions streamed via local proxy.
     pub remote_sessions: Cache<String, Arc<BookSession>>,
     heavy_decode_gate: HeavyDecodeGate,
-    /// Per-page lock map ensuring simultaneous slice requests for the same tall webtoon decode it only ONCE.
-    slice_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Serialize cache misses for the same session or render, including sibling slices.
+    work_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Core {
@@ -176,18 +176,30 @@ impl Core {
             sessions,
             remote_sessions,
             heavy_decode_gate: HeavyDecodeGate::new(2),
-            slice_locks: Mutex::new(HashMap::new()),
+            work_locks: Mutex::new(HashMap::new()),
         }))
     }
 
-    fn slice_lock_for(&self, key: &str) -> Arc<Mutex<()>> {
-        let mut map = self.slice_locks.lock();
+    fn work_lock_for(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self.work_locks.lock();
         if map.len() > 64 {
             map.retain(|_, v| Arc::strong_count(v) > 1);
         }
         map.entry(key.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    // Called under the per-render lock. A concurrent prewarm may have completed
+    // while this request waited, so check RAM again before opening a file.
+    fn cached_render(&self, book: &str, name: &str, key: &str) -> Option<(Arc<[u8]>, String)> {
+        let bytes = self.cache.get_encoded(key).or_else(|| {
+            let data: Arc<[u8]> = self.cache.read_disk(book, name)?.into();
+            self.cache.put_encoded(key.to_owned(), Arc::clone(&data));
+            Some(data)
+        })?;
+        let mime = sniff_image_mime(&bytes).to_string();
+        Some((bytes, mime))
     }
 
     /// Unified page delivery pipeline shared by `maai-server` HTTP and `maai-native` background prewarm:
@@ -203,7 +215,6 @@ impl Core {
     ) -> Result<(Arc<[u8]>, String)> {
         const SMART_PASSTHROUGH_MAX_BYTES: usize = 3 * 1024 * 1024;
         const MAX_ANIMATED_PASSTHROUGH_BYTES: usize = 32 * 1024 * 1024;
-        const MAX_ANIMATED_PIXELS: u64 = 100_000_000;
 
         let width = opts.max_width;
         let height = opts.max_height;
@@ -218,31 +229,28 @@ impl Core {
         // 1. Vertical tile slicing path for ultra-tall stitched webtoons (decodes source ONCE for all tiles!)
         if let Some(tile_idx) = opts.slice_index {
             let target_w = if width > 0 { width } else { 1440 };
-            let tile_h = if opts.slice_height > 0 { opts.slice_height.clamp(1024, 4096) } else { 2400 };
-            let tile_name = format!("slice-p{index}-w{target_w}-sh{tile_h}-t{tile_idx}.jpg");
+            let tile_h = if opts.slice_height > 0 {
+                opts.slice_height.clamp(1024, 4096)
+            } else {
+                2400
+            };
+            let tile_name =
+                format!("slice-p{index}-w{target_w}-sh{tile_h}-q{quality}-t{tile_idx}.jpg");
             let ram_key = format!("{}:{tile_name}", session.book_key);
 
             if let Some(hit) = self.cache.get_encoded(&ram_key) {
                 return Ok((hit, "image/jpeg".to_string()));
             }
-            if let Some(disk_hit) = self.cache.read_disk(&session.book_key, &tile_name) {
-                let arc: Arc<[u8]> = Arc::from(disk_hit);
-                self.cache.put_encoded(ram_key, Arc::clone(&arc));
-                return Ok((arc, "image/jpeg".to_string()));
-            }
 
-            let lock_key = format!("{}:p{index}-w{target_w}-sh{tile_h}", session.book_key);
-            let page_lock = self.slice_lock_for(&lock_key);
+            let lock_key = format!(
+                "{}:p{index}-w{target_w}-sh{tile_h}-q{quality}",
+                session.book_key
+            );
+            let page_lock = self.work_lock_for(&lock_key);
             let _page_guard = page_lock.lock();
 
-            // Double-check cache in case a sibling tile request just sliced this page
-            if let Some(hit) = self.cache.get_encoded(&ram_key) {
-                return Ok((hit, "image/jpeg".to_string()));
-            }
-            if let Some(disk_hit) = self.cache.read_disk(&session.book_key, &tile_name) {
-                let arc: Arc<[u8]> = Arc::from(disk_hit);
-                self.cache.put_encoded(ram_key, Arc::clone(&arc));
-                return Ok((arc, "image/jpeg".to_string()));
+            if let Some(hit) = self.cached_render(&session.book_key, &tile_name, &ram_key) {
+                return Ok(hit);
             }
 
             let _permit = self.heavy_decode_gate.acquire();
@@ -256,7 +264,7 @@ impl Core {
             let last_idx = tiles.len().saturating_sub(1);
             let wanted = (tile_idx as usize).min(last_idx);
             for (k, bytes) in tiles.into_iter().enumerate() {
-                let name = format!("slice-p{index}-w{target_w}-sh{tile_h}-t{k}.jpg");
+                let name = format!("slice-p{index}-w{target_w}-sh{tile_h}-q{quality}-t{k}.jpg");
                 let _ = self.cache.write_disk(&session.book_key, &name, &bytes);
                 if k == wanted {
                     let arc: Arc<[u8]> = Arc::from(bytes);
@@ -279,22 +287,25 @@ impl Core {
             if let Some(hit) = self.cache.get_encoded(&ram_key) {
                 return Ok((hit, "image/jpeg".to_string()));
             }
-            if let Some(disk_hit) = self.cache.read_disk(&session.book_key, &cache_name) {
-                let arc: Arc<[u8]> = Arc::from(disk_hit);
-                self.cache.put_encoded(ram_key, Arc::clone(&arc));
-                return Ok((arc, "image/jpeg".to_string()));
+            let render_lock = self.work_lock_for(&ram_key);
+            let _guard = render_lock.lock();
+            if let Some(hit) = self.cached_render(&session.book_key, &cache_name, &ram_key) {
+                return Ok(hit);
             }
 
             let raw = session.read_page_bytes(index)?;
-            let dims = probe_dimensions(&raw);
+            let dims = probe_dimensions(&raw).filter(|&(w, h)| {
+                w > 0 && h > 0 && u64::from(w) * u64::from(h) <= pipeline::MAX_DECODE_PIXELS
+            });
 
             // Preserve original animated GIF / WebP / APNG playback (bounded to <= 32 MiB & <= 100 MP)
-            if split_half.is_none() && raw.len() <= MAX_ANIMATED_PASSTHROUGH_BYTES && is_animated_image(&raw) {
-                let pixels_ok = dims.map_or(true, |(ow, oh)| (ow as u64) * (oh as u64) <= MAX_ANIMATED_PIXELS);
-                if pixels_ok {
-                    let mime = sniff_image_mime(&raw).to_string();
-                    return Ok((raw, mime));
-                }
+            if split_half.is_none()
+                && dims.is_some()
+                && raw.len() <= MAX_ANIMATED_PASSTHROUGH_BYTES
+                && is_animated_image(&raw)
+            {
+                let mime = sniff_image_mime(&raw).to_string();
+                return Ok((raw, mime));
             }
 
             if split_half.is_none() {
@@ -315,13 +326,14 @@ impl Core {
                 }
             }
 
+            if raw.len() > SMART_PASSTHROUGH_MAX_BYTES {
+                self.cache.evict_raw(&session.book_key, index);
+            }
             let (out, out_mime) = {
                 let _permit = self.heavy_decode_gate.acquire();
                 transcode_viewport_split(&raw, max_w, max_h, split_half, quality)?
             };
-            if raw.len() > SMART_PASSTHROUGH_MAX_BYTES {
-                self.cache.evict_raw(&session.book_key, index);
-            }
+            drop(raw);
             let _ = self.cache.write_disk(&session.book_key, &cache_name, &out);
             let arc: Arc<[u8]> = Arc::from(out);
             self.cache.put_encoded(ram_key, Arc::clone(&arc));
@@ -329,13 +341,28 @@ impl Core {
         }
 
         // 3. Explicit transcode / enhancement / split path (thumbs, auto-crop, USM sharpen, split_half, explicit format/width)
-        let needs_process = width > 0 || !opts.format.is_empty() || has_enhance || split_half.is_some();
+        let needs_process = width > 0
+            || height > 0
+            || !opts.format.is_empty()
+            || has_enhance
+            || split_half.is_some();
         if needs_process {
-            let out_fmt = if opts.format.is_empty() { "jpeg" } else { opts.format.as_str() };
-            let sharp_key = (sharp * 100.0).round() as u32;
+            let out_fmt = match opts.format.to_ascii_lowercase().as_str() {
+                "webp" => "webp",
+                "png" => "png",
+                _ => "jpeg",
+            };
+            let max_h = if height > 0 {
+                height
+            } else if width > 0 {
+                width.saturating_mul(4).max(4096)
+            } else {
+                8192
+            };
+            let sharp_key = sharp.to_bits();
             let half_tag = split_half.unwrap_or(0);
             let cache_name = format!(
-                "srv-p{index}-h{half_tag}-w{width}-c{}-s{sharp_key}-r{srad}-t{sthr}-{out_fmt}.bin",
+                "srv-p{index}-h{half_tag}-w{width}-h{max_h}-q{quality}-c{}-s{sharp_key}-r{srad}-t{sthr}-{out_fmt}.bin",
                 if auto_crop { 1 } else { 0 }
             );
             let ram_key = format!("{}:{cache_name}", session.book_key);
@@ -344,33 +371,23 @@ impl Core {
                 let mime = sniff_image_mime(&hit).to_string();
                 return Ok((hit, mime));
             }
-            if let Some(disk_hit) = self.cache.read_disk(&session.book_key, &cache_name) {
-                let mime = sniff_image_mime(&disk_hit).to_string();
-                let arc: Arc<[u8]> = Arc::from(disk_hit);
-                self.cache.put_encoded(ram_key, Arc::clone(&arc));
-                return Ok((arc, mime));
+            let render_lock = self.work_lock_for(&ram_key);
+            let _guard = render_lock.lock();
+            if let Some(hit) = self.cached_render(&session.book_key, &cache_name, &ram_key) {
+                return Ok(hit);
             }
 
-            let raw = session.read_page_bytes(index)?;
+            // Acquire before extracting large originals so queued thumbnails do not
+            // each retain an uncompressed archive entry while waiting to decode.
             let (out, out_mime) = {
                 let _permit = self.heavy_decode_gate.acquire();
-                if !has_enhance && out_fmt.eq_ignore_ascii_case("jpeg") {
-                    let max_h = if height > 0 {
-                        height
-                    } else if width > 0 {
-                        width.saturating_mul(4).max(4096)
-                    } else {
-                        8192
-                    };
+                let raw = session.read_page_bytes(index)?;
+                if raw.len() > SMART_PASSTHROUGH_MAX_BYTES {
+                    self.cache.evict_raw(&session.book_key, index);
+                }
+                if !has_enhance && out_fmt == "jpeg" {
                     transcode_viewport_split(&raw, width, max_h, split_half, quality)?
                 } else {
-                    let max_h = if height > 0 {
-                        height
-                    } else if width > 0 {
-                        width.saturating_mul(4).max(4096)
-                    } else {
-                        8192
-                    };
                     transcode_enhanced_split(
                         &raw,
                         width,
@@ -385,9 +402,6 @@ impl Core {
                     )?
                 }
             };
-            if raw.len() > SMART_PASSTHROUGH_MAX_BYTES {
-                self.cache.evict_raw(&session.book_key, index);
-            }
             let _ = self.cache.write_disk(&session.book_key, &cache_name, &out);
             let arc: Arc<[u8]> = Arc::from(out);
             self.cache.put_encoded(ram_key, Arc::clone(&arc));
@@ -406,6 +420,11 @@ impl Core {
         book_id: &str,
         path: &Path,
     ) -> Result<Arc<BookSession>> {
+        if let Some(hit) = self.sessions.get(book_id) {
+            return Ok(hit);
+        }
+        let open_lock = self.work_lock_for(&format!("open:{book_id}"));
+        let _guard = open_lock.lock();
         if let Some(hit) = self.sessions.get(book_id) {
             return Ok(hit);
         }

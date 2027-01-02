@@ -25,6 +25,18 @@ pub enum Priority {
     Current = 4,
 }
 
+fn frame_key(session: &BookSession, page_index: usize, req: DecodeRequest) -> FrameCacheKey {
+    FrameCacheKey {
+        book_key: session.book_key.clone(),
+        page_index,
+        target_width: req.target_width,
+        max_dimension: req.max_dimension,
+        split_half: req.split_half,
+        auto_crop: req.auto_crop,
+        high_quality: req.high_quality,
+    }
+}
+
 struct ScheduledJob {
     priority: Priority,
     generation: u64,
@@ -64,15 +76,15 @@ struct QueueState {
 
 /// Priority + generation-cancellation decode scheduler.
 ///
-/// Whenever the user flips a page (or rapidly holds Right Arrow), `advance_generation()`
-/// invalidates stale queued/in-flight prefetch jobs immediately across four checkpoints:
-/// dequeue, before archive read, before decode, and before resize.
+/// Advancing the generation cancels queued prefetches. Workers check for
+/// cancellation before reading, before decoding, and before caching the frame.
 pub struct DecodeScheduler {
     generation: Arc<AtomicU64>,
     seq: AtomicU64,
     queue: Arc<(Mutex<QueueState>, Condvar)>,
     cache: Arc<CacheManager>,
-    workers: Vec<std::thread::JoinHandle<()>>,
+    worker_limit: usize,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl DecodeScheduler {
@@ -87,25 +99,34 @@ impl DecodeScheduler {
             Condvar::new(),
         ));
 
-        let mut workers = Vec::with_capacity(count);
-        for idx in 0..count {
-            let q = Arc::clone(&queue);
-            let gen_ref = Arc::clone(&generation);
-            let cache_ref = Arc::clone(&cache);
-            let handle = std::thread::Builder::new()
-                .name(format!("maai-decode-{idx}"))
-                .spawn(move || worker_loop(q, gen_ref, cache_ref))
-                .expect("spawn decode worker");
-            workers.push(handle);
-        }
-
         Self {
             generation,
             seq: AtomicU64::new(1),
             queue,
             cache,
-            workers,
+            worker_limit: count,
+            workers: Mutex::new(Vec::new()),
         }
+    }
+
+    // The HTTP delivery path does not use this scheduler. Avoid creating a
+    // second, idle pool when opening Core, and grow on cache misses only.
+    fn ensure_worker(&self) -> Result<()> {
+        let mut workers = self.workers.lock();
+        if workers.len() < self.worker_limit {
+            let queue = Arc::clone(&self.queue);
+            let generation = Arc::clone(&self.generation);
+            let cache = Arc::clone(&self.cache);
+            match std::thread::Builder::new()
+                .name(format!("maai-decode-{}", workers.len()))
+                .spawn(move || worker_loop(queue, generation, cache))
+            {
+                Ok(handle) => workers.push(handle),
+                Err(e) if workers.is_empty() => return Err(e.into()),
+                Err(e) => tracing::warn!("cannot add decode worker: {e}"),
+            }
+        }
+        Ok(())
     }
 
     pub fn current_generation(&self) -> u64 {
@@ -115,12 +136,16 @@ impl DecodeScheduler {
     /// Increment generation ID, cancelling obsolete prefetch tasks on rapid page flipping.
     pub fn advance_generation(&self) -> u64 {
         let next = self.generation.fetch_add(1, AtomicOrdering::AcqRel) + 1;
-        // Drop stale low-priority jobs eagerly
         let (lock, _) = &*self.queue;
         let mut state = lock.lock();
-        state.heap.retain(|job| {
-            job.generation >= next || job.priority == Priority::Current
-        });
+        let (cancelled, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut state.heap)
+            .into_iter()
+            .partition(|job| job.generation < next && job.priority < Priority::Current);
+        state.heap = BinaryHeap::from(kept);
+        drop(state);
+        for job in cancelled {
+            (job.callback)(Err(MaaiError::Cancelled));
+        }
         next
     }
 
@@ -131,13 +156,7 @@ impl DecodeScheduler {
         page_index: usize,
         req: DecodeRequest,
     ) -> Option<Arc<DecodedFrame>> {
-        let key = FrameCacheKey {
-            book_key: session.book_key.clone(),
-            page_index,
-            target_width: req.target_width,
-            auto_crop: req.auto_crop,
-            high_quality: req.high_quality,
-        };
+        let key = frame_key(session, page_index, req);
         self.cache.get_frame(&key)
     }
 
@@ -159,6 +178,10 @@ impl DecodeScheduler {
             return;
         }
 
+        if let Err(err) = self.ensure_worker() {
+            callback(Err(err));
+            return;
+        }
         let seq = self.seq.fetch_add(1, AtomicOrdering::Relaxed);
         let (lock, cvar) = &*self.queue;
         let mut state = lock.lock();
@@ -203,9 +226,6 @@ impl DecodeScheduler {
             } else {
                 Priority::Prefetch
             };
-            if self.try_get_cached(&session, page, decode_req).is_some() {
-                continue;
-            }
             self.submit(Arc::clone(&session), page, decode_req, prio, generation, |_| {});
         }
     }
@@ -220,8 +240,10 @@ impl Drop for DecodeScheduler {
             state.heap.clear();
             cvar.notify_all();
         }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
+        for handle in self.workers.get_mut().drain(..) {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -259,13 +281,7 @@ fn worker_loop(
             continue;
         }
 
-        let key = FrameCacheKey {
-            book_key: job.session.book_key.clone(),
-            page_index: job.page_index,
-            target_width: job.decode_req.target_width,
-            auto_crop: job.decode_req.auto_crop,
-            high_quality: job.decode_req.high_quality,
-        };
+        let key = frame_key(&job.session, job.page_index, job.decode_req);
         if let Some(hit) = cache.get_frame(&key) {
             (job.callback)(Ok(hit));
             continue;
@@ -285,10 +301,13 @@ fn worker_loop(
             continue;
         }
 
-        let res = decode_and_prepare(&raw, job.decode_req).map(|frame| {
+        let res = decode_and_prepare(&raw, job.decode_req).and_then(|frame| {
+            if is_stale() {
+                return Err(MaaiError::Cancelled);
+            }
             let shared = Arc::new(frame);
             cache.put_frame(key, Arc::clone(&shared));
-            shared
+            Ok(shared)
         });
         (job.callback)(res);
     }

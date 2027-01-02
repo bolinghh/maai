@@ -19,6 +19,8 @@ pub struct FrameCacheKey {
     pub book_key: String,
     pub page_index: usize,
     pub target_width: u32,
+    pub max_dimension: u32,
+    pub split_half: Option<u8>,
     pub auto_crop: bool,
     pub high_quality: bool,
 }
@@ -152,7 +154,7 @@ impl CacheManager {
 
     pub fn read_disk(&self, book_key: &str, name: &str) -> Option<Vec<u8>> {
         let path = self.book_cache_dir(book_key).join(name);
-        fs::read(&path).ok()
+        crate::archive::read_page_file(&path).ok()
     }
 
     pub fn disk_path(&self, book_key: &str, name: &str) -> PathBuf {
@@ -227,10 +229,16 @@ impl CacheManager {
             let root = self.disk_root.clone();
             let limit = self.disk_limit_bytes;
             let flag = Arc::clone(&self.sweeping);
-            std::thread::spawn(move || {
-                enforce_disk_limit(&root, limit);
-                flag.store(false, Ordering::Release);
-            });
+            let sweep = std::thread::Builder::new()
+                .name("maai-cache-sweep".into())
+                .spawn(move || {
+                    enforce_disk_limit(&root, limit);
+                    flag.store(false, Ordering::Release);
+                });
+            if let Err(err) = sweep {
+                self.sweeping.store(false, Ordering::Release);
+                tracing::warn!("failed to start cache sweep: {err}");
+            }
         }
     }
 }

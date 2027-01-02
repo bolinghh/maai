@@ -6,7 +6,7 @@ use std::{
 
 use quick_xml::{events::Event, Reader};
 use reqwest::{
-    header::{CONTENT_LENGTH, RANGE},
+    header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE},
     Method,
 };
 use url::Url;
@@ -263,38 +263,66 @@ impl RandomAccessRead for WebDavRangeSource {
         if offset >= self.len || buf.is_empty() {
             return Ok(0);
         }
-        let end = (offset + buf.len() as u64 - 1).min(self.len - 1);
-        let range_header = format!("bytes={offset}-{end}");
-        let http = self.http.clone();
-        let url = self.url.clone();
-        let user = self.username.clone();
-        let pass = self.password.clone();
+        let len = (self.len - offset).min(buf.len() as u64);
+        let end = offset + len - 1;
+        let mut req = self
+            .http
+            .get(self.url.clone())
+            .header(RANGE, format!("bytes={offset}-{end}"));
+        if let Some(user) = self.username.as_deref().filter(|s| !s.is_empty()) {
+            req = req.basic_auth(user, self.password.as_deref());
+        }
 
-        let bytes = tokio::task::block_in_place(|| {
-            self.rt.block_on(async move {
-                let mut req = http.get(url).header(RANGE, range_header);
-                if let Some(u) = user.filter(|s| !s.is_empty()) {
-                    req = req.basic_auth(u, pass);
+        tokio::task::block_in_place(|| {
+            self.rt.block_on(async {
+                let mut resp = req.send().await.map_err(io::Error::other)?;
+                // A server ignoring Range may send the entire book starting at byte zero.
+                // Do not buffer that response or put those bytes in a nonzero cache block.
+                match resp.status() {
+                    reqwest::StatusCode::PARTIAL_CONTENT => {
+                        let range = resp
+                            .headers()
+                            .get(CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok());
+                        let expected = format!("bytes {offset}-{end}/");
+                        let total = range.and_then(|r| r.strip_prefix(&expected));
+                        if total != Some("*")
+                            && total.and_then(|n| n.parse().ok()) != Some(self.len)
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "incorrect WebDAV Content-Range",
+                            ));
+                        }
+                    }
+                    reqwest::StatusCode::OK if len == self.len => {}
+                    status => {
+                        return Err(io::Error::other(format!(
+                            "WebDAV range request failed (HTTP {status})"
+                        )))
+                    }
                 }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-                if !resp.status().is_success() {
+
+                let mut written = 0;
+                while let Some(chunk) = resp.chunk().await.map_err(io::Error::other)? {
+                    if chunk.len() > len as usize - written {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "oversized WebDAV range",
+                        ));
+                    }
+                    buf[written..written + chunk.len()].copy_from_slice(&chunk);
+                    written += chunk.len();
+                }
+                if written != len as usize {
                     return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("WebDAV Range HTTP {}", resp.status()),
+                        io::ErrorKind::UnexpectedEof,
+                        "incomplete WebDAV range",
                     ));
                 }
-                resp.bytes()
-                    .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
+                Ok(written)
             })
-        })?;
-
-        let n = bytes.len().min(buf.len());
-        buf[..n].copy_from_slice(&bytes[..n]);
-        Ok(n)
+        })
     }
 }
 

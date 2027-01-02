@@ -123,7 +123,7 @@ impl LanClient {
             url.push('?');
             url.push_str(&params.join("&"));
         }
-        let resp = self
+        let mut resp = self
             .auth(self.http.get(url))
             .send()
             .await
@@ -131,10 +131,22 @@ impl LanClient {
         if !resp.status().is_success() {
             return Err(MaaiError::Remote(format!("page HTTP {}", resp.status())));
         }
-        resp.bytes()
+        let limit = crate::archive::MAX_PAGE_BYTES as usize;
+        if resp.content_length().is_some_and(|len| len > limit as u64) {
+            return Err(MaaiError::Remote("LAN page exceeds 128 MB limit".into()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map(|b| b.to_vec())
-            .map_err(|e| MaaiError::Remote(e.to_string()))
+            .map_err(|e| MaaiError::Remote(e.to_string()))?
+        {
+            if chunk.len() > limit - bytes.len() {
+                return Err(MaaiError::Remote("LAN page exceeds 128 MB limit".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 
     pub fn fetch_page_blocking(
