@@ -10,6 +10,7 @@ import {
   setColorScheme,
   signal,
   Text,
+  untracked,
   UrlScheme,
   View,
   windowSize,
@@ -88,19 +89,24 @@ function App() {
   const lan = signal<LanStatus>({ running: false });
   const importing = signal(false);
   const activeSession = signal<ActiveReaderSession | null>(null);
-  const viewportW = signal(windowSize().width > 100 ? windowSize().width : isMobile ? 390 : 1360);
-  const viewportH = signal(windowSize().height > 100 ? windowSize().height : isMobile ? 844 : 860);
+  const initialWinSize = untracked(windowSize);
+  const viewportW = signal(initialWinSize.width > 200 ? initialWinSize.width : isMobile ? 390 : 1360);
+  const viewportH = signal(initialWinSize.height > 200 ? initialWinSize.height : isMobile ? 844 : 860);
   const isCompact = computed(() => isCompactViewport(viewportW()));
   const openSettingsTrigger = signal(0);
   const toastText = signal("");
   const toastTone = signal<ToastTone>("default");
   let didBootAutoSync = false;
 
-  // Keep viewport signals synced with native window/device size (including Android rotation)
+  // Keep viewport signals synced with native window/device size (including Android rotation).
+  // Require both width & height > 200 so minimized/collapsed Windows states (e.g. 0x0 or 160x28)
+  // never transiently flip `isCompact` and remount the desktop sidebar/logo.
   effect(() => {
     const ws = windowSize();
-    if (ws.width > 100) viewportW.set(ws.width);
-    if (ws.height > 100) viewportH.set(ws.height);
+    if (ws.width > 200 && ws.height > 200) {
+      viewportW.set(ws.width);
+      viewportH.set(ws.height);
+    }
   });
 
   // Ctrl+K / ⌘K Global Command Palette
@@ -736,8 +742,10 @@ function App() {
   return (
     <View
       onLayout={(e) => {
-        if (e.bounds.size.width > 200) viewportW.set(e.bounds.size.width);
-        if (e.bounds.size.height > 200) viewportH.set(e.bounds.size.height);
+        if (e.bounds.size.width > 200 && e.bounds.size.height > 200) {
+          viewportW.set(e.bounds.size.width);
+          viewportH.set(e.bounds.size.height);
+        }
       }}
       style={{ flex: 1, backgroundColor: theme().canvas, position: "relative" }}
     >
@@ -748,8 +756,8 @@ function App() {
             theme={theme}
             readerSettings={readerSettings}
             bookOverrides={bookReaderOverrides}
-            initialStageW={viewportW()}
-            initialStageH={viewportH()}
+            initialStageW={untracked(viewportW)}
+            initialStageH={untracked(viewportH)}
             onUpdateReaderSettings={updateReaderSettings}
             onSetBookOverride={setBookReaderOverride}
             onOpenSibling={(b, startAtEnd) => void openBook(b, { startAtEnd })}
@@ -1093,6 +1101,6 @@ mount(() => (
     minSize={{ width: 880, height: 600 }}
     restoreBounds
   >
-    {App}
+    <App />
   </Window>
 ));
