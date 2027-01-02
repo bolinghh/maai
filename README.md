@@ -10,7 +10,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.97%2B-1c1917?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-NSH%20Native-c04832?style=flat-square)](https://nsh.dev)
-[![Platform](https://img.shields.io/badge/Platform-Windows-2f5d62?style=flat-square)](apps/nsh)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Android-2f5d62?style=flat-square)](apps/nsh)
 [![i18n](https://img.shields.io/badge/i18n-%E4%B8%AD%E6%96%87%20%C2%B7%20EN%20%C2%B7%20%E6%97%A5%E6%9C%AC%E8%AA%9E-4a5568?style=flat-square)](apps/nsh/src/i18n.ts)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-3b3632?style=flat-square)](Cargo.toml)
 
@@ -62,7 +62,7 @@
 | --- | --- | --- |
 | **共享核心引擎** | [`crates/maai-core`](crates/maai-core) | 纯 Rust：并发归档读取、`zune-jpeg` + `fast_image_resize` Lanczos3、`rayon` 并行 USM 锐化、`moka` 多级缓存、SQLite WAL、ComicInfo / Bangumi / AniList、WebDAV / SMB / LAN 客户端 |
 | **局域网 / NAS 服务** | [`crates/maai-server`](crates/maai-server) | `axum` HTTP 服务 + `mdns-sd` 局域网广播 + Token 鉴权 + 零拷贝 `Bytes` 图像响应 + WebDAV/SMB 流式代理 + 跨设备阅读进度同步 |
-| **跨端原生客户端** | [`apps/nsh`](apps/nsh) | **NSH 原生桌面壳层 + Rust `maai-native` 扩展**：Windows 桌面端已完整可用；Android 端后续由本模块统一打包（见 [`docs/ANDROID_TODO.md`](docs/ANDROID_TODO.md)） |
+| **跨端原生客户端** | [`apps/nsh`](apps/nsh) | **NSH 统一原生壳层 + Rust `maai-native` 扩展**：统一支持 Windows、macOS（AppKit 原生红绿灯/菜单栏/触控板捏合）与 Android（响应式底部导航/多指触控手势/SAF 导入），见 [`docs/ANDROID_TODO.md`](docs/ANDROID_TODO.md) |
 | **NAS Docker 部署** | [`deploy/docker`](deploy/docker) | 轻量 `maai-server` 独立镜像与 `docker-compose.yml` |
 | **旧 Android 原型** | `apps/android` · `crates/maai-ffi` | 早期 Kotlin/Compose + UniFFI 原型，将在 `apps/nsh` Android 打包落地后归档清理 |
 
@@ -70,26 +70,29 @@
 
 ## 快速开始
 
-### 1. 运行或打包桌面客户端（`apps/nsh`）
+### 1. 运行或打包原生客户端（Windows / macOS / Android，`apps/nsh`）
 
 > 需要 **Rust `1.97+`** 工具链与 **[nsh](https://nsh.dev)** CLI。
 
 ```powershell
+# Windows (PowerShell)
 cd apps/nsh
-
-# 静态类型检查与 Rust 扩展构建验证
 $env:RUSTUP_TOOLCHAIN = "1.97.0"
 nsh check
-
-# 开发模式运行（支持热更新）
 nsh run
-
-# 打包 Windows 桌面端绿色版目录与 ZIP（输出至 apps/nsh/.nsh/out）
 nsh package --target windows
 ```
 
+```bash
+# macOS (AppKit · Apple Silicon / Intel / Universal)
+./scripts/package-macos.sh --arch arm64 --sign "-" --dmg
+
+# Android (APK / AAB，需配置 Android SDK 36 + NDK + aarch64-linux-android target)
+./scripts/package-android.sh --abi arm64-v8a --format apk
+```
+
 > [!TIP]
-> **Windows PDF 漫画支持**：`runtime/win-x64/pdfium.dll` 为 PDF 渲染运行库。分发绿色版时将其放在可执行程序同级目录或 `%LOCALAPPDATA%\MaaiReader\bin\pdfium.dll` 即可启用 PDF 渲染。
+> **全平台 PDF 漫画支持**：`maai-core` 动态加载 PDFium（Windows `pdfium.dll`、macOS `libpdfium.dylib`、Android `libpdfium.so`）。Windows 可放在可执行程序同级或 `%LOCALAPPDATA%\MaaiReader\bin\pdfium.dll`；macOS 打包脚本会自动将 `runtime/macos-*/libpdfium.dylib` 嵌入 `.app/Contents/Frameworks/`。
 
 ### 2. 运行独立 NAS / 局域网服务端
 

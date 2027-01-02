@@ -1,0 +1,127 @@
+name: Build Cross-Platform Packages (Windows, macOS, Android)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+env:
+  RUSTUP_TOOLCHAIN: "1.97.0"
+  NSH_VERSION: "0.12.0"
+
+jobs:
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Install NSH CLI
+        shell: pwsh
+        run: |
+          $env:NSH_VERSION = "${{ env.NSH_VERSION }}"
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Check & package Windows
+        shell: pwsh
+        working-directory: apps/nsh
+        run: |
+          nsh check
+          nsh package --target windows
+          if (Test-Path "..\..\runtime\win-x64\pdfium.dll") {
+            Get-ChildItem ".nsh\out" -Directory | ForEach-Object {
+              Copy-Item "..\..\runtime\win-x64\pdfium.dll" $_.FullName -Force
+            }
+          }
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maai-windows-x64
+          path: apps/nsh/.nsh/out/*.zip
+
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
+
+      - name: Install NSH CLI
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh -s -- --version "${{ env.NSH_VERSION }}"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Download prebuilt PDFium (macOS arm64)
+        run: |
+          mkdir -p runtime/macos-arm64
+          curl -fsSL -L "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-mac-arm64.tgz" -o /tmp/pdfium.tgz
+          tar -xzf /tmp/pdfium.tgz -C /tmp lib/libpdfium.dylib
+          mv /tmp/lib/libpdfium.dylib runtime/macos-arm64/libpdfium.dylib
+
+      - name: Check & package macOS (.app & .dmg)
+        run: |
+          chmod +x scripts/package-macos.sh
+          ./scripts/package-macos.sh --arch arm64 --sign "-" --dmg
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maai-macos-arm64
+          path: apps/nsh/.nsh/out/*.dmg
+
+  android:
+    name: Android (arm64-v8a APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 36, build-tools & NDK
+        run: |
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain & Android target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          targets: aarch64-linux-android
+
+      - name: Install NSH CLI
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh -s -- --version "${{ env.NSH_VERSION }}"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Check & package Android APK
+        run: |
+          chmod +x scripts/package-android.sh
+          ./scripts/package-android.sh --abi arm64-v8a --format apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: maai-android-arm64
+          path: apps/nsh/.nsh/out/*.apk

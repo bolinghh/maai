@@ -4,13 +4,16 @@ import {
   effect,
   Image,
   keymap,
+  safeArea,
   Scroll,
   signal,
   Text,
   View,
 } from "nsh";
-import type { ScrollRef, ViewStyle } from "nsh";
+import type { GestureResponderEvent, ScrollRef, ViewStyle } from "nsh";
 import { Input, Menu, MenuItem, MenuSeparator, Slider, Switch, TitleBar, Tooltip } from "nsh/base";
+import { currentWindow, titleBar } from "nsh/desktop";
+import { BackHandler } from "nsh/mobile";
 import type {
   ActiveReaderSession,
   BookReaderOverride,
@@ -32,6 +35,7 @@ import {
 import { MaaiIcon, type IconName } from "./Icons";
 import { WindowControls } from "./WindowControls";
 import { tr } from "./i18n";
+import { hapticSelection, hasDesktopApis, isMac, isMobile } from "./platform";
 
 export interface ReaderViewProps {
   session: () => ActiveReaderSession;
@@ -75,7 +79,10 @@ const getShortcutGroups = (): ShortcutGroup[] => [
     items: [
       { keys: "D / W", desc: tr("reader.shortcuts.view.dw") },
       { keys: "+ / - / 0", desc: tr("reader.shortcuts.view.zoom") },
-      { keys: tr("reader.shortcuts.view.ctrlWheelKey"), desc: tr("reader.shortcuts.view.ctrlWheel") },
+      {
+        keys: isMac ? tr("reader.shortcuts.view.pinchKey") : tr("reader.shortcuts.view.ctrlWheelKey"),
+        desc: tr("reader.shortcuts.view.ctrlWheel"),
+      },
       { keys: tr("reader.shortcuts.view.dblClickKey"), desc: tr("reader.shortcuts.view.dblClick") },
       { keys: "R / I", desc: tr("reader.shortcuts.view.ri") },
     ],
@@ -105,7 +112,11 @@ export function ReaderView(props: ReaderViewProps) {
   const rtl = signal(
     initialOverride?.direction ? initialOverride.direction === "rtl" : s().rtl
   );
-  const doublePage = signal(initialOverride?.doublePage ?? rs().defaultDoublePage);
+  const initialPortraitMobile =
+    isMobile && (props.initialStageW ?? 390) < (props.initialStageH ?? 844);
+  const doublePage = signal(
+    initialOverride?.doublePage ?? (initialPortraitMobile ? false : rs().defaultDoublePage)
+  );
   const webtoon = signal(
     (initialOverride?.readMode ?? rs().defaultReadMode) === "webtoon"
   );
@@ -557,6 +568,11 @@ export function ReaderView(props: ReaderViewProps) {
       sharpenThreshold: sharpenThreshold(),
     };
     if (wantsOriginalRes()) return base;
+    if (isMobile) {
+      if (webtoon()) return { ...base, smart: true, maxWidth: 1080, maxHeight: 6144 };
+      if (doublePage()) return { ...base, smart: true, maxWidth: 1100, maxHeight: 1800 };
+      return { ...base, smart: true, maxWidth: 1440, maxHeight: 2200 };
+    }
     if (webtoon()) return { ...base, smart: true, maxWidth: WEBTOON_SLICE_TARGET_W, maxHeight: 8192 };
     if (doublePage()) return { ...base, smart: true, maxWidth: 1600, maxHeight: 2400 };
     return { ...base, smart: true, maxWidth: 2200, maxHeight: 2800 };
@@ -622,7 +638,7 @@ export function ReaderView(props: ReaderViewProps) {
     const base = predecodePage();
     const cur = currentPage();
     const isDouble = doublePage();
-    const heavy = isHeavyBook();
+    const heavy = isHeavyBook() || isMobile;
     const dir = lastTurnDir();
     const candidates: number[] = isDouble
       ? heavy
@@ -1208,8 +1224,168 @@ export function ReaderView(props: ReaderViewProps) {
       { when: "notEditing" }
     ),
     keymap.bind("shift+/", () => shortcutsOpen.set(!shortcutsOpen()), { when: "notEditing" }),
+    ...(hasDesktopApis
+      ? [
+          keymap.bind(
+            "f",
+            () => {
+              const win = currentWindow();
+              const isFull = win.state()?.mode === "fullScreen";
+              win.setMode(isFull ? "normal" : "fullScreen");
+            },
+            { when: "notEditing" }
+          ),
+          keymap.bind(
+            "f11",
+            () => {
+              const win = currentWindow();
+              const isFull = win.state()?.mode === "fullScreen";
+              win.setMode(isFull ? "normal" : "fullScreen");
+            },
+            { when: "notEditing" }
+          ),
+        ]
+      : []),
   ];
   cleanup(() => unbinds.forEach((u) => u()));
+
+  // Android system back button inside Reader: dismiss overlays first, then return to library
+  const unsubReaderBack = BackHandler.on("press", () => {
+    if (shortcutsOpen()) {
+      shortcutsOpen.set(false);
+      return true;
+    }
+    if (jumpOpen()) {
+      jumpOpen.set(false);
+      return true;
+    }
+    if (drawer() !== "none") {
+      drawer.set("none");
+      return true;
+    }
+    if (loupeOn()) {
+      loupeOn.set(false);
+      return true;
+    }
+    if (autoScrollOn()) {
+      autoScrollOn.set(false);
+      return true;
+    }
+    props.onBack();
+    return true;
+  });
+  cleanup(unsubReaderBack);
+
+  // Touch gesture state (Android / touchscreens: pinch-to-zoom, zoomed pan, horizontal swipe page-turn)
+  let touchMode: "none" | "single" | "pinch" = "none";
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchLastX = 0;
+  let touchLastY = 0;
+  let touchStartTs = 0;
+  let pinchStartDist = 0;
+  let pinchStartZoom = 1;
+  let suppressNextPressUntil = 0;
+
+  const onStageTouchStart = (e: GestureResponderEvent) => {
+    if (!isMobile || drawer() !== "none" || shortcutsOpen() || jumpOpen()) return;
+    const touches = e.touches ?? [];
+    if (touches.length >= 2) {
+      const a = touches[0]!;
+      const b = touches[1]!;
+      touchMode = "pinch";
+      pinchStartDist = Math.max(12, Math.hypot(b.pageX - a.pageX, b.pageY - a.pageY));
+      pinchStartZoom = zoom();
+      suppressNextPressUntil = Date.now() + 400;
+    } else if (touches.length === 1) {
+      const pt = touches[0]!;
+      touchMode = "single";
+      touchStartX = pt.pageX;
+      touchStartY = pt.pageY;
+      touchLastX = pt.pageX;
+      touchLastY = pt.pageY;
+      touchStartTs = Date.now();
+    }
+  };
+
+  const onStageTouchMove = (e: GestureResponderEvent) => {
+    if (!isMobile || drawer() !== "none" || shortcutsOpen() || jumpOpen()) return;
+    const touches = e.touches ?? [];
+    if (touches.length >= 2) {
+      const a = touches[0]!;
+      const b = touches[1]!;
+      const dist = Math.max(12, Math.hypot(b.pageX - a.pageX, b.pageY - a.pageY));
+      const midX = (a.pageX + b.pageX) / 2;
+      const midY = (a.pageY + b.pageY) / 2;
+      if (touchMode !== "pinch" || pinchStartDist <= 0) {
+        touchMode = "pinch";
+        pinchStartDist = dist;
+        pinchStartZoom = zoom();
+      } else {
+        const target = Math.max(0.85, Math.min(4.0, pinchStartZoom * (dist / pinchStartDist)));
+        applyZoomAt(target, midX, midY);
+      }
+      suppressNextPressUntil = Date.now() + 400;
+      return;
+    }
+    if (touchMode === "single" && touches.length === 1 && zoom() > 1.02) {
+      const pt = touches[0]!;
+      const dx = pt.pageX - touchLastX;
+      const dy = pt.pageY - touchLastY;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+        touchLastX = pt.pageX;
+        touchLastY = pt.pageY;
+        const maxPanX = Math.max(0, (stageW() * (zoom() - 1)) / 2 + 80);
+        const maxPanY = Math.max(0, (stageH() * (zoom() - 1)) / 2 + 80);
+        panX.set(Math.max(-maxPanX, Math.min(maxPanX, panX() + dx)));
+        panY.set(Math.max(-maxPanY, Math.min(maxPanY, panY() + dy)));
+        suppressNextPressUntil = Date.now() + 300;
+      }
+    }
+  };
+
+  const onStageTouchEnd = (e: GestureResponderEvent) => {
+    if (!isMobile) return;
+    const remaining = e.touches?.length ?? 0;
+    if (touchMode === "pinch") {
+      if (remaining < 2) {
+        touchMode = "none";
+        if (zoom() < 1.05) {
+          resetView();
+        }
+        suppressNextPressUntil = Date.now() + 320;
+      }
+      return;
+    }
+    if (touchMode === "single" && remaining === 0) {
+      touchMode = "none";
+      if (!webtoon() && zoom() <= 1.02 && drawer() === "none" && !shortcutsOpen() && !jumpOpen()) {
+        const endPt = e.changedTouches?.[0];
+        const endX = endPt ? endPt.pageX : e.pageX;
+        const endY = endPt ? endPt.pageY : e.pageY;
+        const dx = endX - touchStartX;
+        const dy = endY - touchStartY;
+        const dt = Math.max(16, Date.now() - touchStartTs);
+        const vx = Math.abs(dx) / dt;
+        const isHorizontalSwipe =
+          (Math.abs(dx) > 52 || (Math.abs(dx) > 26 && vx > 0.45)) &&
+          Math.abs(dx) > Math.abs(dy) * 1.35;
+        if (isHorizontalSwipe) {
+          suppressNextPressUntil = Date.now() + 350;
+          hapticSelection();
+          if (dx > 0) {
+            rtl() ? nextPage(true) : prevPage(true);
+          } else {
+            rtl() ? prevPage(true) : nextPage(true);
+          }
+        }
+      }
+    }
+  };
+
+  const onStageTouchCancel = () => {
+    touchMode = "none";
+  };
 
   const cssFilter = computed(() => {
     const parts: string[] = [];
@@ -1318,9 +1494,17 @@ export function ReaderView(props: ReaderViewProps) {
         scrubbing.set(false);
       }}
     >
-      {/* Dedicated stage container isolates wheel events from side drawers and modals */}
+      {/* Dedicated stage container isolates wheel, trackpad pinch, and touch gestures from drawers */}
       <View
         style={{ flex: 1, position: "relative", overflow: "hidden" }}
+        onPinch={(e) => {
+          if (drawer() !== "none" || shortcutsOpen() || jumpOpen()) return;
+          applyZoomAt(zoom() * (1 + e.delta), e.position.x, e.position.y);
+        }}
+        onTouchStart={onStageTouchStart}
+        onTouchMove={onStageTouchMove}
+        onTouchEnd={onStageTouchEnd}
+        onTouchCancel={onStageTouchCancel}
         onWheel={(e) => {
           if (drawer() !== "none" || shortcutsOpen() || jumpOpen()) return;
           const dy = e.delta.y;
@@ -1481,7 +1665,7 @@ export function ReaderView(props: ReaderViewProps) {
             position: "relative",
           }}
           onPress={(e) => {
-            if (dragMoved()) {
+            if (dragMoved() || Date.now() < suppressNextPressUntil) {
               dragMoved.set(false);
               return;
             }
@@ -1491,22 +1675,26 @@ export function ReaderView(props: ReaderViewProps) {
             const now = Date.now();
             const isDoubleClick =
               now - lastClickTs < 280 &&
-              Math.abs(x - lastClickX) < 16 &&
-              Math.abs(y - lastClickY) < 16;
+              Math.abs(x - lastClickX) < (isMobile ? 28 : 16) &&
+              Math.abs(y - lastClickY) < (isMobile ? 28 : 16);
             lastClickTs = now;
             lastClickX = x;
             lastClickY = y;
 
             if (isDoubleClick) {
               lastClickTs = 0;
+              hapticSelection();
               if (zoom() > 1.15) applyZoomAt(1.0, x, y);
               else applyZoomAt(2.0, x, y);
               return;
             }
 
-            if (x < w * 0.22) {
+            const edgeRatio = isMobile ? 0.26 : 0.22;
+            if (x < w * edgeRatio) {
+              hapticSelection();
               rtl() ? nextPage(true) : prevPage(true);
-            } else if (x > w * 0.78) {
+            } else if (x > w * (1 - edgeRatio)) {
+              hapticSelection();
               rtl() ? prevPage(true) : nextPage(true);
             } else if (!hudLocked()) {
               const next = !hudVisible();
@@ -1923,8 +2111,8 @@ export function ReaderView(props: ReaderViewProps) {
         </View>
       </If>
 
-      {/* Invisible drag strip at top edge when HUD is hidden; wakes HUD cleanly on hover */}
-      <If when={!hudShown()}>
+      {/* Invisible drag strip at top edge when HUD is hidden (desktop only); wakes HUD cleanly on hover */}
+      <If when={!isMobile && !hudShown()}>
         <TitleBar
           onMouseEnter={wakeHud}
           style={{
@@ -1956,7 +2144,8 @@ export function ReaderView(props: ReaderViewProps) {
         <TitleBar
           style={{
             width: "100%",
-            height: 48,
+            height: isMobile ? 52 + safeArea().top : 48,
+            paddingTop: isMobile ? safeArea().top : 0,
             backgroundColor: t().hudBg,
             backdropFilter: "blur(20px)",
             borderBottomWidth: 1,
@@ -1970,8 +2159,8 @@ export function ReaderView(props: ReaderViewProps) {
               height: "100%",
               flexDirection: "row",
               alignItems: "center",
-              paddingLeft: 12,
-              paddingRight: 0,
+              paddingLeft: isMac ? Math.max(12, titleBar().left + 8) : 12,
+              paddingRight: isMobile ? 10 : 0,
               gap: 4,
               overflow: "hidden",
             }}
@@ -2247,12 +2436,14 @@ export function ReaderView(props: ReaderViewProps) {
                 active={invert()}
                 onSelect={() => invert.set(!invert())}
               />
-              <HudMenuEntry
-                theme={t}
-                icon="command"
-                label={tr("reader.shortcutsMenu")}
-                onSelect={() => shortcutsOpen.set(true)}
-              />
+              <If when={!isMobile}>
+                <HudMenuEntry
+                  theme={t}
+                  icon="command"
+                  label={tr("reader.shortcutsMenu")}
+                  onSelect={() => shortcutsOpen.set(true)}
+                />
+              </If>
               <MenuSeparator style={{ height: 1, backgroundColor: t().hudBorder, marginTop: 4, marginBottom: 4 }} />
               <HudMenuEntry
                 theme={t}
@@ -2365,9 +2556,9 @@ export function ReaderView(props: ReaderViewProps) {
           ...MOTION_HUD,
           pointerEvents: hudShown() ? "box-none" : "none",
           position: "absolute",
-          bottom: 20,
-          left: 20,
-          right: 20,
+          bottom: (isMobile ? 12 : 20) + safeArea().bottom,
+          left: isMobile ? 10 : 20,
+          right: isMobile ? 10 : 20,
           opacity: hudShown() ? 1 : 0,
           transform: hudShown() ? "translateY(0px)" : "translateY(10px)",
           alignItems: "center",
@@ -2383,7 +2574,9 @@ export function ReaderView(props: ReaderViewProps) {
             boxShadow: "0 14px 36px rgba(0,0,0,0.44)",
             padding: 8,
             gap: 4,
-            minWidth: 520,
+            width: stageW() < 580 ? "100%" : undefined,
+            minWidth: stageW() < 580 ? undefined : 520,
+            maxWidth: "100%",
             position: "relative",
           }}
         >
@@ -2529,72 +2722,75 @@ export function ReaderView(props: ReaderViewProps) {
           {/* Unified Nested-Radius Control Row (outer 16 - pad 8 = inner 8) */}
           <View
             style={{
-              height: 36,
+              minHeight: isMobile ? 42 : 36,
               flexDirection: "row",
+              flexWrap: stageW() < 580 ? "wrap" : "nowrap",
               alignItems: "center",
               justifyContent: "center",
               gap: 4,
             }}
           >
-            {/* Zoom + Loupe group */}
-            <HudIconBtn
-              theme={t}
-              icon="minus"
-              tooltip={tr("reader.zoomOutTooltip")}
-              onPress={() => applyZoomAt(zoom() - 0.2, stageW() / 2, stageH() / 2)}
-            />
-            <View
-              focusable
-              focusVisibleStyle={focusRingStyle(t(), true)}
-              onMouseEnter={() => zoomPillHovered.set(true)}
-              onMouseLeave={() => zoomPillHovered.set(false)}
-              onPress={resetView}
-              tooltip={
-                <Tooltip placement="top" delay={260} style={tooltipStyle(t(), true)}>
-                  <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>
-                    {tr("reader.zoomResetTooltip")}
-                  </Text>
-                </Tooltip>
-              }
-              style={{
-                ...MOTION_INTERACTIVE,
-                minWidth: 48,
-                height: 32,
-                paddingLeft: 8,
-                paddingRight: 8,
-                borderRadius: 8,
-                backgroundColor: zoomPillHovered() ? t().hudSurface : "transparent",
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Text
+            {/* Zoom + Loupe group (hide zoom buttons on narrow touchscreens since pinch/double-tap is native) */}
+            <If when={!isMobile}>
+              <HudIconBtn
+                theme={t}
+                icon="minus"
+                tooltip={tr("reader.zoomOutTooltip")}
+                onPress={() => applyZoomAt(zoom() - 0.2, stageW() / 2, stageH() / 2)}
+              />
+              <View
+                focusable
+                focusVisibleStyle={focusRingStyle(t(), true)}
+                onMouseEnter={() => zoomPillHovered.set(true)}
+                onMouseLeave={() => zoomPillHovered.set(false)}
+                onPress={resetView}
+                tooltip={
+                  <Tooltip placement="top" delay={260} style={tooltipStyle(t(), true)}>
+                    <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>
+                      {tr("reader.zoomResetTooltip")}
+                    </Text>
+                  </Tooltip>
+                }
                 style={{
-                  fontSize: 12,
-                  fontWeight: "500",
-                  color: t().hudText,
-                  fontFamily: FONT_SANS,
-                  fontVariant: TABULAR_NUMS,
+                  ...MOTION_INTERACTIVE,
+                  minWidth: 48,
+                  height: 32,
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                  borderRadius: 8,
+                  backgroundColor: zoomPillHovered() ? t().hudSurface : "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
                 }}
               >
-                {`${Math.round(zoom() * 100)}%`}
-              </Text>
-            </View>
-            <HudIconBtn
-              theme={t}
-              icon="plus"
-              tooltip={tr("reader.zoomInTooltip")}
-              onPress={() => applyZoomAt(zoom() + 0.2, stageW() / 2, stageH() / 2)}
-            />
-            <HudIconBtn
-              theme={t}
-              icon="zoom-in"
-              tooltip={tr("reader.loupeTooltip")}
-              active={loupeOn()}
-              onPress={() => loupeOn.set(!loupeOn())}
-            />
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "500",
+                    color: t().hudText,
+                    fontFamily: FONT_SANS,
+                    fontVariant: TABULAR_NUMS,
+                  }}
+                >
+                  {`${Math.round(zoom() * 100)}%`}
+                </Text>
+              </View>
+              <HudIconBtn
+                theme={t}
+                icon="plus"
+                tooltip={tr("reader.zoomInTooltip")}
+                onPress={() => applyZoomAt(zoom() + 0.2, stageW() / 2, stageH() / 2)}
+              />
+              <HudIconBtn
+                theme={t}
+                icon="zoom-in"
+                tooltip={tr("reader.loupeTooltip")}
+                active={loupeOn()}
+                onPress={() => loupeOn.set(!loupeOn())}
+              />
 
-            <View style={{ width: 1, height: 16, backgroundColor: t().hudBorder, marginLeft: 4, marginRight: 4 }} />
+              <View style={{ width: 1, height: 16, backgroundColor: t().hudBorder, marginLeft: 4, marginRight: 4 }} />
+            </If>
 
             {/* Paged vs Webtoon toggle */}
             <HudDockBtn
@@ -3413,14 +3609,16 @@ function HudIconBtn(props: {
       onPressUp={() => pressed.set(false)}
       onPress={props.onPress}
       tooltip={
-        <Tooltip placement="bottom" delay={260} style={tooltipStyle(t(), true)}>
-          <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>{props.tooltip}</Text>
-        </Tooltip>
+        isMobile ? undefined : (
+          <Tooltip placement="bottom" delay={260} style={tooltipStyle(t(), true)}>
+            <Text style={{ fontSize: 12, color: "#f3f4f6", fontFamily: FONT_SANS }}>{props.tooltip}</Text>
+          </Tooltip>
+        )
       }
       style={{
         ...MOTION_INTERACTIVE,
-        width: 32,
-        height: 32,
+        width: isMobile ? 42 : 32,
+        height: isMobile ? 42 : 32,
         borderRadius: 8,
         backgroundColor: props.active
           ? t().hudActiveBg

@@ -147,6 +147,17 @@ export interface LanStatus {
   port?: number;
   token?: string;
   name?: string;
+  localIp?: string | null;
+  pairingUri?: string | null;
+}
+
+export interface DiscoveredLanServer {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  baseUrl: string;
+  version?: string;
 }
 
 export type RemoteSourceConfig =
@@ -237,6 +248,14 @@ export interface BootstrapResponse {
 export async function callNative<T = unknown>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
   const raw = await MaaiApi.call(action, JSON.stringify(payload));
   return JSON.parse(raw) as T;
+}
+
+export async function importNativeBytes(
+  fileName: string,
+  bytes: Uint8Array,
+): Promise<{ imported: BookRecord[] }> {
+  const raw = await MaaiApi.importBytes(fileName, bytes);
+  return JSON.parse(raw) as { imported: BookRecord[] };
 }
 
 export function coverUrlFor(baseUrl: string, book: BookRecord): string {

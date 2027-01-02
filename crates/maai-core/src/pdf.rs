@@ -4,15 +4,14 @@ use crate::{
     source::RandomAccessRead,
 };
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", unix))]
 mod imp {
     use std::{
         collections::HashMap,
         ffi::{c_char, c_double, c_int, c_ulong, c_void, CString},
         fs::File,
         io::Cursor,
-        os::windows::{ffi::OsStrExt, fs::FileExt},
-        path::{Path, PathBuf},
+        path::Path,
         ptr,
         sync::{Arc, OnceLock},
     };
@@ -25,7 +24,7 @@ mod imp {
     type FpdfDocument = *mut c_void;
     type FpdfPage = *mut c_void;
     type FpdfBitmap = *mut c_void;
-    type HModule = *mut c_void;
+    type LibHandle = *mut c_void;
 
     const FPDF_BITMAP_BGRX: c_int = 3;
     const FPDF_ANNOT: c_int = 0x01;
@@ -42,23 +41,229 @@ mod imp {
         m_param: *mut c_void,
     }
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> HModule;
-        fn GetProcAddress(h_module: HModule, lp_proc_name: *const c_char) -> *const c_void;
+    #[cfg(target_os = "windows")]
+    mod dynlib {
+        use std::{
+            ffi::{c_char, c_void, CString},
+            os::windows::ffi::OsStrExt,
+            path::PathBuf,
+        };
+
+        use super::LibHandle;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryW(lp_lib_file_name: *const u16) -> LibHandle;
+            fn GetProcAddress(h_module: LibHandle, lp_proc_name: *const c_char) -> *const c_void;
+        }
+
+        pub unsafe fn load_sym<T>(module: LibHandle, name: &str) -> std::result::Result<T, String> {
+            let cname = CString::new(name).map_err(|_| format!("invalid symbol {name}"))?;
+            let ptr = unsafe { GetProcAddress(module, cname.as_ptr()) };
+            if ptr.is_null() {
+                return Err(format!("pdfium.dll 缺少导出符号 {name}"));
+            }
+            Ok(unsafe { std::mem::transmute_copy(&ptr) })
+        }
+
+        fn candidate_paths() -> Vec<PathBuf> {
+            let mut list = Vec::new();
+            if let Ok(env_p) = std::env::var("MAAI_PDFIUM_PATH") {
+                if !env_p.trim().is_empty() {
+                    list.push(PathBuf::from(env_p));
+                }
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    list.push(dir.join("pdfium.dll"));
+                    list.push(dir.join("bin").join("pdfium.dll"));
+                }
+            }
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                list.push(
+                    PathBuf::from(local)
+                        .join("MaaiReader")
+                        .join("bin")
+                        .join("pdfium.dll"),
+                );
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                list.push(cwd.join("runtime").join("win-x64").join("pdfium.dll"));
+                list.push(cwd.join("pdfium.dll"));
+            }
+            list.push(PathBuf::from("pdfium.dll"));
+            list
+        }
+
+        pub fn load_pdfium() -> std::result::Result<LibHandle, String> {
+            for cand in candidate_paths() {
+                if cand.as_os_str() != "pdfium.dll" && !cand.is_file() {
+                    continue;
+                }
+                let wide: Vec<u16> = cand.as_os_str().encode_wide().chain(Some(0)).collect();
+                let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+                if !handle.is_null() {
+                    return Ok(handle);
+                }
+            }
+            Err(
+                "未找到 pdfium.dll（请确保位于应用目录或 %LOCALAPPDATA%\\MaaiReader\\bin\\pdfium.dll）"
+                    .into(),
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    mod dynlib {
+        use std::{
+            ffi::{c_char, c_int, c_void, CString},
+            os::unix::ffi::OsStrExt,
+            path::PathBuf,
+        };
+
+        use super::LibHandle;
+
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        const RTLD_FLAGS: c_int = 0x1 | 0x4; // RTLD_LAZY | RTLD_LOCAL
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        const RTLD_FLAGS: c_int = 0x1; // RTLD_LAZY (RTLD_LOCAL == 0 on Linux/Android)
+
+        #[cfg(target_os = "macos")]
+        const LIB_NAME: &str = "libpdfium.dylib";
+        #[cfg(not(target_os = "macos"))]
+        const LIB_NAME: &str = "libpdfium.so";
+
+        #[cfg_attr(any(target_os = "linux", target_os = "android"), link(name = "dl"))]
+        extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> LibHandle;
+            fn dlsym(handle: LibHandle, symbol: *const c_char) -> *const c_void;
+        }
+
+        pub unsafe fn load_sym<T>(module: LibHandle, name: &str) -> std::result::Result<T, String> {
+            let cname = CString::new(name).map_err(|_| format!("invalid symbol {name}"))?;
+            let ptr = unsafe { dlsym(module, cname.as_ptr()) };
+            if ptr.is_null() {
+                return Err(format!("{LIB_NAME} 缺少导出符号 {name}"));
+            }
+            Ok(unsafe { std::mem::transmute_copy(&ptr) })
+        }
+
+        fn candidate_paths() -> Vec<PathBuf> {
+            let mut list = Vec::new();
+            if let Ok(env_p) = std::env::var("MAAI_PDFIUM_PATH") {
+                if !env_p.trim().is_empty() {
+                    list.push(PathBuf::from(env_p));
+                }
+            }
+
+            #[cfg(target_os = "android")]
+            {
+                // Android native linker resolves bundled APK lib/<abi>/libpdfium.so directly by soname.
+                list.push(PathBuf::from(LIB_NAME));
+            }
+
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    #[cfg(target_os = "macos")]
+                    {
+                        // Standard macOS .app/Contents/Frameworks/libpdfium.dylib & Resources/
+                        if let Some(contents) = dir.parent() {
+                            list.push(contents.join("Frameworks").join(LIB_NAME));
+                            list.push(contents.join("Resources").join(LIB_NAME));
+                        }
+                    }
+                    list.push(dir.join(LIB_NAME));
+                    list.push(dir.join("lib").join(LIB_NAME));
+                }
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(home) = std::env::var_os("HOME") {
+                    list.push(
+                        PathBuf::from(&home)
+                            .join("Library")
+                            .join("Application Support")
+                            .join("MaaiReader")
+                            .join("bin")
+                            .join(LIB_NAME),
+                    );
+                }
+                if let Ok(cwd) = std::env::current_dir() {
+                    list.push(cwd.join("runtime").join("macos-arm64").join(LIB_NAME));
+                    list.push(cwd.join("runtime").join("macos-x64").join(LIB_NAME));
+                    list.push(cwd.join(LIB_NAME));
+                }
+                list.push(PathBuf::from("/opt/homebrew/lib").join(LIB_NAME));
+                list.push(PathBuf::from("/usr/local/lib").join(LIB_NAME));
+                list.push(PathBuf::from(LIB_NAME));
+            }
+
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+            {
+                if let Some(home) = std::env::var_os("HOME") {
+                    list.push(
+                        PathBuf::from(&home)
+                            .join(".local")
+                            .join("share")
+                            .join("MaaiReader")
+                            .join("bin")
+                            .join(LIB_NAME),
+                    );
+                }
+                if let Ok(cwd) = std::env::current_dir() {
+                    list.push(cwd.join("runtime").join("linux-x64").join(LIB_NAME));
+                    list.push(cwd.join(LIB_NAME));
+                }
+                list.push(PathBuf::from(LIB_NAME));
+            }
+
+            list
+        }
+
+        pub fn load_pdfium() -> std::result::Result<LibHandle, String> {
+            for cand in candidate_paths() {
+                let is_bare = cand.as_os_str() == LIB_NAME;
+                if !is_bare && !cand.is_file() {
+                    continue;
+                }
+                let Ok(cpath) = CString::new(cand.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_FLAGS) };
+                if !handle.is_null() {
+                    return Ok(handle);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            return Err(
+                "未找到 libpdfium.dylib（请将其放入应用 Frameworks 目录或 ~/Library/Application Support/MaaiReader/bin/libpdfium.dylib）"
+                    .into(),
+            );
+            #[cfg(target_os = "android")]
+            return Err("当前安装包未内置 libpdfium.so，暂无法本地渲染 PDF（可通过桌面端/NAS 局域网串流阅读）".into());
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+            return Err(
+                "未找到 libpdfium.so（请设置 MAAI_PDFIUM_PATH 或将其放入应用目录）".into(),
+            );
+        }
     }
 
     struct PdfiumFns {
         init_library: unsafe extern "C" fn(),
-        load_custom_document: unsafe extern "C" fn(*mut FpdfFileAccess, *const c_char) -> FpdfDocument,
+        load_custom_document:
+            unsafe extern "C" fn(*mut FpdfFileAccess, *const c_char) -> FpdfDocument,
         close_document: unsafe extern "C" fn(FpdfDocument),
         get_page_count: unsafe extern "C" fn(FpdfDocument) -> c_int,
-        get_page_size_by_index: unsafe extern "C" fn(FpdfDocument, c_int, *mut c_double, *mut c_double) -> c_int,
+        get_page_size_by_index:
+            unsafe extern "C" fn(FpdfDocument, c_int, *mut c_double, *mut c_double) -> c_int,
         load_page: unsafe extern "C" fn(FpdfDocument, c_int) -> FpdfPage,
         close_page: unsafe extern "C" fn(FpdfPage),
-        bitmap_create_ex: unsafe extern "C" fn(c_int, c_int, c_int, *mut c_void, c_int) -> FpdfBitmap,
+        bitmap_create_ex:
+            unsafe extern "C" fn(c_int, c_int, c_int, *mut c_void, c_int) -> FpdfBitmap,
         bitmap_fill_rect: unsafe extern "C" fn(FpdfBitmap, c_int, c_int, c_int, c_int, u32),
-        render_page_bitmap: unsafe extern "C" fn(FpdfBitmap, FpdfPage, c_int, c_int, c_int, c_int, c_int, c_int),
+        render_page_bitmap:
+            unsafe extern "C" fn(FpdfBitmap, FpdfPage, c_int, c_int, c_int, c_int, c_int, c_int),
         bitmap_destroy: unsafe extern "C" fn(FpdfBitmap),
         get_last_error: unsafe extern "C" fn() -> c_ulong,
     }
@@ -66,70 +271,23 @@ mod imp {
     // PDFium C API is single-threaded; serialize all calls cleanly through one global mutex.
     static PDFIUM: OnceLock<std::result::Result<Mutex<PdfiumFns>, String>> = OnceLock::new();
 
-    unsafe fn load_sym<T>(module: HModule, name: &str) -> std::result::Result<T, String> {
-        let cname = CString::new(name).map_err(|_| format!("invalid symbol {name}"))?;
-        let ptr = unsafe { GetProcAddress(module, cname.as_ptr()) };
-        if ptr.is_null() {
-            return Err(format!("pdfium.dll 缺少导出符号 {name}"));
-        }
-        Ok(unsafe { std::mem::transmute_copy(&ptr) })
-    }
-
-    fn candidate_dll_paths() -> Vec<PathBuf> {
-        let mut list = Vec::new();
-        if let Ok(env_p) = std::env::var("MAAI_PDFIUM_PATH") {
-            if !env_p.trim().is_empty() {
-                list.push(PathBuf::from(env_p));
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                list.push(dir.join("pdfium.dll"));
-                list.push(dir.join("bin").join("pdfium.dll"));
-            }
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            list.push(PathBuf::from(local).join("MaaiReader").join("bin").join("pdfium.dll"));
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            list.push(cwd.join("runtime").join("win-x64").join("pdfium.dll"));
-            list.push(cwd.join("pdfium.dll"));
-        }
-        list.push(PathBuf::from("pdfium.dll"));
-        list
-    }
-
-    fn load_pdfium_dll() -> std::result::Result<HModule, String> {
-        for cand in candidate_dll_paths() {
-            if cand.as_os_str() != "pdfium.dll" && !cand.is_file() {
-                continue;
-            }
-            let wide: Vec<u16> = cand.as_os_str().encode_wide().chain(Some(0)).collect();
-            let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-            if !handle.is_null() {
-                return Ok(handle);
-            }
-        }
-        Err("未找到 pdfium.dll（请确保位于应用目录或 %LOCALAPPDATA%\\MaaiReader\\bin\\pdfium.dll）".into())
-    }
-
     fn pdfium() -> Result<&'static Mutex<PdfiumFns>> {
         let res = PDFIUM.get_or_init(|| {
-            let module = load_pdfium_dll()?;
+            let module = dynlib::load_pdfium()?;
             let fns = unsafe {
                 PdfiumFns {
-                    init_library: load_sym(module, "FPDF_InitLibrary")?,
-                    load_custom_document: load_sym(module, "FPDF_LoadCustomDocument")?,
-                    close_document: load_sym(module, "FPDF_CloseDocument")?,
-                    get_page_count: load_sym(module, "FPDF_GetPageCount")?,
-                    get_page_size_by_index: load_sym(module, "FPDF_GetPageSizeByIndex")?,
-                    load_page: load_sym(module, "FPDF_LoadPage")?,
-                    close_page: load_sym(module, "FPDF_ClosePage")?,
-                    bitmap_create_ex: load_sym(module, "FPDFBitmap_CreateEx")?,
-                    bitmap_fill_rect: load_sym(module, "FPDFBitmap_FillRect")?,
-                    render_page_bitmap: load_sym(module, "FPDF_RenderPageBitmap")?,
-                    bitmap_destroy: load_sym(module, "FPDFBitmap_Destroy")?,
-                    get_last_error: load_sym(module, "FPDF_GetLastError")?,
+                    init_library: dynlib::load_sym(module, "FPDF_InitLibrary")?,
+                    load_custom_document: dynlib::load_sym(module, "FPDF_LoadCustomDocument")?,
+                    close_document: dynlib::load_sym(module, "FPDF_CloseDocument")?,
+                    get_page_count: dynlib::load_sym(module, "FPDF_GetPageCount")?,
+                    get_page_size_by_index: dynlib::load_sym(module, "FPDF_GetPageSizeByIndex")?,
+                    load_page: dynlib::load_sym(module, "FPDF_LoadPage")?,
+                    close_page: dynlib::load_sym(module, "FPDF_ClosePage")?,
+                    bitmap_create_ex: dynlib::load_sym(module, "FPDFBitmap_CreateEx")?,
+                    bitmap_fill_rect: dynlib::load_sym(module, "FPDFBitmap_FillRect")?,
+                    render_page_bitmap: dynlib::load_sym(module, "FPDF_RenderPageBitmap")?,
+                    bitmap_destroy: dynlib::load_sym(module, "FPDFBitmap_Destroy")?,
+                    get_last_error: dynlib::load_sym(module, "FPDF_GetLastError")?,
                 }
             };
             unsafe { (fns.init_library)() };
@@ -139,7 +297,7 @@ mod imp {
     }
 
     const PDF_SPARSE_BLOCK_SIZE: usize = 64 * 1024; // 64 KiB aligned chunks
-    const PDF_SPARSE_MAX_BLOCKS: usize = 512;       // 32 MiB hard RAM ceiling per open PDF
+    const PDF_SPARSE_MAX_BLOCKS: usize = 512; // 32 MiB hard RAM ceiling per open PDF
 
     enum PdfBacking {
         LocalFile(File),
@@ -151,7 +309,18 @@ mod imp {
             let mut done = 0usize;
             while done < dst.len() {
                 let n = match self {
-                    Self::LocalFile(f) => f.seek_read(&mut dst[done..], offset + done as u64)?,
+                    Self::LocalFile(f) => {
+                        #[cfg(target_os = "windows")]
+                        {
+                            use std::os::windows::fs::FileExt;
+                            f.seek_read(&mut dst[done..], offset + done as u64)?
+                        }
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::FileExt;
+                            f.read_at(&mut dst[done..], offset + done as u64)?
+                        }
+                    }
                     Self::RandomAccess(src) => src.read_at(offset + done as u64, &mut dst[done..])?,
                 };
                 if n == 0 {
@@ -381,7 +550,10 @@ mod imp {
                 let mut h: c_double = 0.0;
                 let ok = unsafe { (fns.get_page_size_by_index)(doc, i as c_int, &mut w, &mut h) };
                 let (pw, ph) = if ok != 0 && w > 0.0 && h > 0.0 {
-                    (Some(w.round().max(1.0) as u32), Some(h.round().max(1.0) as u32))
+                    (
+                        Some(w.round().max(1.0) as u32),
+                        Some(h.round().max(1.0) as u32),
+                    )
                 } else {
                     (None, None)
                 };
@@ -428,7 +600,10 @@ mod imp {
 
                 let page = unsafe { (fns.load_page)(self.doc, index as c_int) };
                 if page.is_null() {
-                    return Err(MaaiError::Archive(format!("无法加载 PDF 第 {} 页", index + 1)));
+                    return Err(MaaiError::Archive(format!(
+                        "无法加载 PDF 第 {} 页",
+                        index + 1
+                    )));
                 }
 
                 let mut bgrx = vec![255u8; (stride as usize) * (dest_h as usize)];
@@ -475,7 +650,7 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", unix)))]
 mod imp {
     use std::{path::Path, sync::Arc};
     use super::*;
@@ -485,7 +660,7 @@ mod imp {
     impl PdfEngine {
         pub fn open(_path: &Path, _password: Option<String>) -> Result<(Self, Vec<PageMeta>)> {
             Err(MaaiError::Unsupported(
-                "当前平台请通过平台原生 PDF 引擎（Android PdfRenderer / PDFium）渲染".into(),
+                "当前平台暂不支持本地 PDF 渲染".into(),
             ))
         }
 
@@ -494,7 +669,7 @@ mod imp {
             _password: Option<String>,
         ) -> Result<(Self, Vec<PageMeta>)> {
             Err(MaaiError::Unsupported(
-                "当前平台请通过平台原生 PDF 引擎（Android PdfRenderer / PDFium）渲染".into(),
+                "当前平台暂不支持本地 PDF 渲染".into(),
             ))
         }
 

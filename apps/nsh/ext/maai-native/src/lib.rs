@@ -22,7 +22,8 @@ use maai_core::{
     source::BookSource,
     Core, CoreConfig, PageDeliveryOpts,
 };
-use maai_server::{start_server, ServerConfig, ServerHandle};
+use maai_server::{start_server, ServerConfig, ServerHandle, MDNS_SERVICE_TYPE};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use nsh_core::prelude::*;
 use parking_lot::Mutex;
@@ -30,11 +31,13 @@ use serde_json::{json, Value};
 
 struct RuntimeState {
     core: Arc<Core>,
+    data_dir: PathBuf,
     rt: tokio::runtime::Runtime,
     local_base_url: String,
     _local_server: ServerHandle,
     lan_server: Mutex<Option<ServerHandle>>,
-    /// Active filesystem watcher for auto-watched library folders.
+    /// Active filesystem watcher for auto-watched library folders (desktop only).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     watcher: Mutex<Option<RecommendedWatcher>>,
     /// Set to true when watched folders auto-import new content; polled cleanly by UI.
     library_dirty: Arc<AtomicBool>,
@@ -49,28 +52,119 @@ struct RuntimeState {
 static STATE: OnceLock<Result<Arc<RuntimeState>, String>> = OnceLock::new();
 
 fn app_dirs() -> (PathBuf, PathBuf) {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("MaaiReader");
-    (base.join("data"), base.join("cache"))
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(local).join("MaaiReader");
+            return (base.join("data"), base.join("cache"));
+        }
+        if let (Some(d), Some(c)) = (nsh_core::data_dir(), nsh_core::cache_dir()) {
+            return (d.join("data"), c.join("cache"));
+        }
+        let base = std::env::temp_dir().join("MaaiReader");
+        (base.join("data"), base.join("cache"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            let data = home
+                .join("Library")
+                .join("Application Support")
+                .join("MaaiReader")
+                .join("data");
+            let cache = home.join("Library").join("Caches").join("MaaiReader");
+            return (data, cache);
+        }
+        let data = nsh_core::data_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("MaaiReader"))
+            .join("data");
+        let cache = nsh_core::cache_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("MaaiReader").join("cache"));
+        (data, cache)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let data = nsh_core::data_dir()
+            .map(|d| d.join("data"))
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(".local").join("share").join("MaaiReader").join("data"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("MaaiReader").join("data"))
+            });
+        let cache = nsh_core::cache_dir().unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".cache").join("MaaiReader"))
+                .unwrap_or_else(|| std::env::temp_dir().join("MaaiReader").join("cache"))
+        });
+        (data, cache)
+    }
+}
+
+fn detect_lan_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    for target in ["192.168.1.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
+        if sock.connect(target).is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                let ip = addr.ip();
+                if ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn lan_status_json(h: &ServerHandle) -> Value {
+    let local_ip = detect_lan_ipv4();
+    let pairing_uri = local_ip.as_deref().map(|ip| h.pairing_uri(ip));
+    json!({
+        "running": true,
+        "port": h.addr.port(),
+        "token": h.token,
+        "name": h.server_name,
+        "localIp": local_ip,
+        "pairingUri": pairing_uri,
+    })
 }
 
 fn state() -> Result<Arc<RuntimeState>, String> {
     STATE
         .get_or_init(|| {
-            // Keep NSH's process-wide decoded bitmap & encoded image budgets tightly bounded
-            // (128 MiB comfortably holds visible + 2 pre-decoded HiDPI spreads, cleared on book switch/exit).
-            nsh_core::image::budget().set_limit(128 << 20);
-            #[cfg(not(target_arch = "wasm32"))]
-            nsh_core::image::loader::loader().set_encoded_limit(16 << 20);
+            // Keep NSH's process-wide decoded bitmap & encoded image budgets tightly bounded.
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                nsh_core::image::budget().set_limit(64 << 20);
+                #[cfg(not(target_arch = "wasm32"))]
+                nsh_core::image::loader::loader().set_encoded_limit(10 << 20);
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                nsh_core::image::budget().set_limit(128 << 20);
+                #[cfg(not(target_arch = "wasm32"))]
+                nsh_core::image::loader::loader().set_encoded_limit(16 << 20);
+            }
 
             let (data_dir, cache_dir) = app_dirs();
-            let core = Core::open(CoreConfig::desktop_default(data_dir, cache_dir))
+            let _ = std::fs::create_dir_all(&data_dir);
+            let _ = std::fs::create_dir_all(&cache_dir);
+
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let core_cfg = CoreConfig::mobile_default(data_dir.clone(), cache_dir);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let core_cfg = CoreConfig::desktop_default(data_dir.clone(), cache_dir);
+
+            let core = Core::open(core_cfg)
                 .map_err(|e| format!("failed to open maai-core: {e}"))?;
+
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let workers = 2usize;
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let workers = 4usize;
+
             let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
+                .worker_threads(workers)
                 .enable_all()
                 .build()
                 .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
@@ -89,10 +183,12 @@ fn state() -> Result<Arc<RuntimeState>, String> {
 
             let st = Arc::new(RuntimeState {
                 core,
+                data_dir,
                 rt,
                 local_base_url,
                 _local_server: local_server,
                 lan_server: Mutex::new(None),
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 watcher: Mutex::new(None),
                 library_dirty: Arc::new(AtomicBool::new(false)),
                 prewarm_gen: Arc::new(AtomicU64::new(0)),
@@ -143,6 +239,7 @@ fn load_watched_folders(core: &Core) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn rebuild_watchers(st: &Arc<RuntimeState>) {
     let folders = load_watched_folders(&st.core);
     let mut guard = st.watcher.lock();
@@ -203,6 +300,113 @@ fn rebuild_watchers(st: &Arc<RuntimeState>) {
     *guard = Some(watcher);
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn rebuild_watchers(_st: &Arc<RuntimeState>) {}
+
+fn sanitize_import_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("comic.cbz");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches([' ', '.']);
+    if trimmed.is_empty() {
+        "comic.cbz".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn cleanup_private_import_if_owned(data_dir: &Path, source_path: &str) {
+    let imports_root = data_dir.join("imports");
+    let p = Path::new(source_path);
+    if p.starts_with(&imports_root) && p.is_file() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn discover_lan_servers_blocking(timeout_ms: u64) -> Result<Vec<Value>, String> {
+    let daemon = mdns_sd::ServiceDaemon::new().map_err(|e| format!("mDNS init failed: {e}"))?;
+    let rx = daemon
+        .browse(MDNS_SERVICE_TYPE)
+        .map_err(|e| format!("mDNS browse failed: {e}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms.clamp(600, 6000));
+    let mut found: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+
+    while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match rx.recv_timeout(rem.min(Duration::from_millis(200))) {
+            Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) => {
+                let port = info.get_port();
+                let ipv4 = info
+                    .get_addresses_v4()
+                    .into_iter()
+                    .find(|ip| !ip.is_loopback() && !ip.is_unspecified());
+                let Some(ip) = ipv4 else { continue };
+                let ip_str = ip.to_string();
+                let base_url = format!("http://{ip_str}:{port}");
+                let display_name = info
+                    .get_property_val_str("name")
+                    .map(str::to_string)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        info.get_fullname()
+                            .split('.')
+                            .next()
+                            .unwrap_or("Maai Server")
+                            .trim_start_matches("Maai-")
+                            .to_string()
+                    });
+                let ver = info
+                    .get_property_val_str("ver")
+                    .unwrap_or("")
+                    .to_string();
+                let server_id = info
+                    .get_property_val_str("id")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| base_url.clone());
+                found.insert(
+                    base_url.clone(),
+                    json!({
+                        "id": server_id,
+                        "name": display_name,
+                        "host": ip_str,
+                        "port": port,
+                        "baseUrl": base_url,
+                        "version": ver,
+                    }),
+                );
+            }
+            Ok(_) => {}
+            Err(flume_or_timeout) => {
+                let msg = format!("{flume_or_timeout}");
+                if !msg.to_ascii_lowercase().contains("timed out") {
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = daemon.stop_browse(MDNS_SERVICE_TYPE);
+    let _ = daemon.shutdown();
+    let mut list: Vec<Value> = found.into_values().collect();
+    list.sort_by(|a, b| {
+        a.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(b.get("name").and_then(Value::as_str).unwrap_or(""))
+    });
+    Ok(list)
+}
+
 fn decode_file_uri(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("file://") {
         if let Ok(u) = url::Url::parse(raw) {
@@ -239,6 +443,35 @@ impl MaaiApi {
         blocking(move || dispatch(&action, &payload_json))
             .await
             .map_err(|e| format!("task join error: {e}"))?
+    }
+
+    /// Save picked file bytes (e.g. from Android SAF Picker) into app-private imports dir and index it.
+    pub async fn import_bytes(file_name: String, bytes: Vec<u8>) -> Result<String, String> {
+        blocking(move || {
+            let st = state()?;
+            let imports_dir = st.data_dir.join("imports");
+            std::fs::create_dir_all(&imports_dir).map_err(|e| format!("mkdir imports failed: {e}"))?;
+            let safe_name = sanitize_import_filename(&file_name);
+            let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let dest = imports_dir.join(format!("{short_id}-{safe_name}"));
+            let tmp = dest.with_extension("part");
+            std::fs::write(&tmp, &bytes).map_err(|e| format!("write import file failed: {e}"))?;
+            if let Err(e) = std::fs::rename(&tmp, &dest) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("commit import file failed: {e}"));
+            }
+            let imported = st
+                .core
+                .library
+                .import_local_path(&dest)
+                .map_err(|e| e.to_string())?;
+            if imported.is_empty() {
+                let _ = std::fs::remove_file(&dest);
+            }
+            to_json(json!({ "imported": imported }))
+        })
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
     }
 }
 
@@ -310,14 +543,7 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_else(|| json!({}));
             let lan_guard = st.lan_server.lock();
-            let lan_info = lan_guard.as_ref().map(|h| {
-                json!({
-                    "running": true,
-                    "port": h.addr.port(),
-                    "token": h.token,
-                    "name": h.server_name,
-                })
-            });
+            let lan_info = lan_guard.as_ref().map(lan_status_json);
             to_json(json!({
                 "localBaseUrl": st.local_base_url,
                 "books": books,
@@ -383,39 +609,13 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
             to_json(books)
         }
 
-        "pick_and_import_file" => {
-            let filter_label = loc(&st, "漫画格式", "Manga archives & books", "コミック形式");
-            let picked = rfd::FileDialog::new()
-                .add_filter(
-                    filter_label,
-                    &[
-                        "cbz", "zip", "cbr", "rar", "cb7", "7z", "epub", "mobi", "azw3", "pdf",
-                    ],
-                )
-                .pick_files();
-            let Some(files) = picked else {
-                return to_json(json!({ "cancelled": true, "imported": [] }));
-            };
-            let mut imported = Vec::new();
-            for f in files {
-                if let Ok(mut list) = st.core.library.import_local_path(&f) {
-                    imported.append(&mut list);
-                }
-            }
-            to_json(json!({ "cancelled": false, "imported": imported }))
-        }
-
-        "pick_and_import_folder" => {
-            let picked = rfd::FileDialog::new().pick_folder();
-            let Some(dir) = picked else {
-                return to_json(json!({ "cancelled": true, "imported": [] }));
-            };
-            let imported = st
-                .core
-                .library
-                .import_local_path(&dir)
-                .map_err(|e| e.to_string())?;
-            to_json(json!({ "cancelled": false, "imported": imported }))
+        "discover_lan_servers" => {
+            let timeout_ms = payload
+                .get("timeoutMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(2200);
+            let servers = discover_lan_servers_blocking(timeout_ms)?;
+            to_json(json!({ "servers": servers }))
         }
 
         "open_book" => {
@@ -567,8 +767,12 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
 
         "delete_book" => {
             let book_id = payload.get("bookId").and_then(Value::as_str).ok_or("missing bookId")?;
+            let existing = st.core.library.get_book(book_id).ok().flatten();
             st.core.evict_local_session(book_id);
             st.core.library.delete_book(book_id).map_err(|e| e.to_string())?;
+            if let Some(b) = existing {
+                cleanup_private_import_if_owned(&st.data_dir, &b.source_path);
+            }
             to_json(json!({ "ok": true }))
         }
 
@@ -680,12 +884,7 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                     *guard = Some(handle);
                 }
                 let h = guard.as_ref().unwrap();
-                to_json(json!({
-                    "running": true,
-                    "port": h.addr.port(),
-                    "token": h.token,
-                    "name": h.server_name,
-                }))
+                to_json(lan_status_json(h))
             } else {
                 if let Some(h) = guard.take() {
                     h.stop();
@@ -724,26 +923,73 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                     to_json(entries)
                 }
                 RemoteSourceConfig::Smb { host, share, .. } => {
-                    // On Windows, SMB shares are directly accessible via UNC paths (\\host\share).
-                    let unc = format!(r"\\{host}\{share}");
-                    let target = if rel_path.is_empty() {
-                        PathBuf::from(&unc)
-                    } else {
-                        PathBuf::from(&unc).join(rel_path.replace('/', "\\"))
-                    };
-                    let mut entries = Vec::new();
-                    let access_err = loc(&st, "无法访问", "Cannot access", "アクセスできません");
-                    for item in std::fs::read_dir(&target).map_err(|e| format!("{access_err} {unc}: {e}"))? {
-                        if let Ok(ent) = item {
-                            let name = ent.file_name().to_string_lossy().to_string();
-                            let meta = ent.metadata().ok();
-                            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                            let p = if rel_path.is_empty() { name.clone() } else { format!("{rel_path}/{name}") };
-                            entries.push(maai_core::remote::RemoteEntry { name, path: p, is_dir, size });
+                    #[cfg(target_os = "windows")]
+                    {
+                        let unc = format!(r"\\{host}\{share}");
+                        let target = if rel_path.is_empty() {
+                            PathBuf::from(&unc)
+                        } else {
+                            PathBuf::from(&unc).join(rel_path.replace('/', "\\"))
+                        };
+                        let mut entries = Vec::new();
+                        let access_err = loc(&st, "无法访问", "Cannot access", "アクセスできません");
+                        for item in std::fs::read_dir(&target).map_err(|e| format!("{access_err} {unc}: {e}"))? {
+                            if let Ok(ent) = item {
+                                let name = ent.file_name().to_string_lossy().to_string();
+                                let meta = ent.metadata().ok();
+                                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                                let p = if rel_path.is_empty() { name.clone() } else { format!("{rel_path}/{name}") };
+                                entries.push(maai_core::remote::RemoteEntry { name, path: p, is_dir, size });
+                            }
                         }
+                        to_json(entries)
                     }
-                    to_json(entries)
+                    #[cfg(target_os = "macos")]
+                    {
+                        let mount_root = PathBuf::from("/Volumes").join(&share);
+                        if !mount_root.exists() {
+                            let msg = loc(
+                                &st,
+                                "请先在访达按 ⌘K 挂载 smb://",
+                                "Please mount smb:// in Finder (⌘K) first: ",
+                                "先に Finder (⌘K) でマウントしてください: smb://",
+                            );
+                            return Err(format!("{msg}{host}/{share}"));
+                        }
+                        let target = if rel_path.is_empty() {
+                            mount_root
+                        } else {
+                            mount_root.join(rel_path.trim_start_matches('/'))
+                        };
+                        let mut entries = Vec::new();
+                        let access_err = loc(&st, "无法访问", "Cannot access", "アクセスできません");
+                        for item in std::fs::read_dir(&target).map_err(|e| format!("{access_err} {}: {e}", target.display()))? {
+                            if let Ok(ent) = item {
+                                let name = ent.file_name().to_string_lossy().to_string();
+                                if name.starts_with('.') {
+                                    continue;
+                                }
+                                let meta = ent.metadata().ok();
+                                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                                let p = if rel_path.is_empty() { name.clone() } else { format!("{rel_path}/{name}") };
+                                entries.push(maai_core::remote::RemoteEntry { name, path: p, is_dir, size });
+                            }
+                        }
+                        to_json(entries)
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    {
+                        let _ = (host, share, rel_path);
+                        Err(loc(
+                            &st,
+                            "当前平台暂不支持 SMB 直连，请使用 WebDAV 或局域网 Maai Server",
+                            "Direct SMB is unavailable on this platform; please use WebDAV or LAN Maai Server",
+                            "このプラットフォームでは直接 SMB に未対応です。WebDAV または LAN Maai Server をご利用ください",
+                        )
+                        .into())
+                    }
                 }
                 RemoteSourceConfig::MaaiServer { base_url, token, .. } => {
                     let client = LanClient::new(base_url, token).map_err(|e| e.to_string())?;
@@ -808,8 +1054,31 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                     }
                 }
                 RemoteSourceConfig::Smb { host, share, .. } => {
-                    let unc = PathBuf::from(format!(r"\\{host}\{share}")).join(remote_path.replace('/', "\\"));
-                    BookSource::LocalFile { path: unc }
+                    #[cfg(target_os = "windows")]
+                    {
+                        let unc = PathBuf::from(format!(r"\\{host}\{share}"))
+                            .join(remote_path.replace('/', "\\"));
+                        BookSource::LocalFile { path: unc }
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = host;
+                        let target = PathBuf::from("/Volumes")
+                            .join(&share)
+                            .join(remote_path.trim_start_matches('/'));
+                        BookSource::LocalFile { path: target }
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                    {
+                        let _ = (host, share, remote_path);
+                        return Err(loc(
+                            &st,
+                            "当前平台暂不支持 SMB 直连，请使用 WebDAV 或局域网 Maai Server",
+                            "Direct SMB is unavailable on this platform; please use WebDAV or LAN Maai Server",
+                            "このプラットフォームでは直接 SMB に未対応です。WebDAV または LAN Maai Server をご利用ください",
+                        )
+                        .into());
+                    }
                 }
                 RemoteSourceConfig::MaaiServer { .. } => unreachable!(),
             };
@@ -834,17 +1103,28 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
             }))
         }
 
-        "export_backup" => {
-            let Some(path) = rfd::FileDialog::new()
-                .set_file_name("maai-library-backup.json")
-                .add_filter("JSON", &["json"])
-                .save_file()
-            else {
-                return to_json(json!({ "cancelled": true }));
-            };
+        "export_backup_to_path" => {
+            let raw_path = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("missing path")?;
+            let path = decode_file_uri(raw_path);
             let json_str = st.core.library.export_backup_json().map_err(|e| e.to_string())?;
             std::fs::write(&path, json_str).map_err(|e| e.to_string())?;
             to_json(json!({ "cancelled": false, "path": path.to_string_lossy() }))
+        }
+
+        "export_backup_json" => {
+            let json_str = st.core.library.export_backup_json().map_err(|e| e.to_string())?;
+            let backups_dir = st.data_dir.join("backups");
+            let _ = std::fs::create_dir_all(&backups_dir);
+            let saved_path = backups_dir.join("maai-library-backup.json");
+            let _ = std::fs::write(&saved_path, &json_str);
+            to_json(json!({
+                "json": json_str,
+                "fileName": "maai-library-backup.json",
+                "savedPath": saved_path.to_string_lossy(),
+            }))
         }
 
         "clear_cache" => {
@@ -875,20 +1155,37 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
             to_json(json!({ "rev": rev }))
         }
 
-        "import_backup" => {
-            let filter_label = loc(&st, "JSON 备份", "JSON backup", "JSON バックアップ");
-            let Some(path) = rfd::FileDialog::new()
-                .add_filter(filter_label, &["json"])
-                .pick_file()
-            else {
-                return to_json(json!({ "cancelled": true }));
-            };
-            let read_err = loc(&st, "读取备份失败：", "Failed to read backup: ", "バックアップの読み込みに失敗しました: ");
+        "import_backup_from_path" => {
+            let raw_path = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("missing path")?;
+            let path = decode_file_uri(raw_path);
+            let read_err = loc(
+                &st,
+                "读取备份失败：",
+                "Failed to read backup: ",
+                "バックアップの読み込みに失敗しました: ",
+            );
             let raw = std::fs::read_to_string(&path).map_err(|e| format!("{read_err}{e}"))?;
             let (books, bookmarks) = st
                 .core
                 .library
                 .import_backup_json(&raw)
+                .map_err(|e| e.to_string())?;
+            rebuild_watchers(&st);
+            to_json(json!({ "cancelled": false, "books": books, "bookmarks": bookmarks }))
+        }
+
+        "import_backup_json" => {
+            let raw = payload
+                .get("json")
+                .and_then(Value::as_str)
+                .ok_or("missing json")?;
+            let (books, bookmarks) = st
+                .core
+                .library
+                .import_backup_json(raw)
                 .map_err(|e| e.to_string())?;
             rebuild_watchers(&st);
             to_json(json!({ "cancelled": false, "books": books, "bookmarks": bookmarks }))
@@ -1136,7 +1433,11 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
+            let mut private_paths = Vec::new();
             for id in &ids {
+                if let Ok(Some(b)) = st.core.library.get_book(id) {
+                    private_paths.push(b.source_path);
+                }
                 st.core.evict_local_session(id);
             }
             let deleted = st
@@ -1144,6 +1445,9 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 .library
                 .batch_delete_books(&ids)
                 .map_err(|e| e.to_string())?;
+            for p in private_paths {
+                cleanup_private_import_if_owned(&st.data_dir, &p);
+            }
             to_json(json!({ "deleted": deleted }))
         }
 
@@ -1241,13 +1545,34 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
                 let dir = p.parent().unwrap_or(p);
                 let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
             }
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                return Err(loc(
+                    &st,
+                    "移动端不支持打开系统文件管理器定位",
+                    "Revealing local files is not supported on mobile",
+                    "モバイルではファイル場所の表示に対応していません",
+                )
+                .into());
+            }
             to_json(json!({ "ok": true }))
         }
 
-        "add_watched_folder" => {
-            let Some(dir) = rfd::FileDialog::new().pick_folder() else {
-                return to_json(json!({ "cancelled": true }));
-            };
+        "add_watched_folder_path" => {
+            let raw_path = payload
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("missing path")?;
+            let dir = decode_file_uri(raw_path);
+            if !dir.is_dir() {
+                return Err(loc(
+                    &st,
+                    "所选路径不是有效文件夹",
+                    "Selected path is not a valid folder",
+                    "選択されたパスは有効なフォルダーではありません",
+                )
+                .into());
+            }
             let dir_str = dir.to_string_lossy().to_string();
             let mut folders = load_watched_folders(&st.core);
             if !folders.iter().any(|f| f.eq_ignore_ascii_case(&dir_str)) {

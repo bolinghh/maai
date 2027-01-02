@@ -1,5 +1,6 @@
-import { computed, Scroll, signal, Text, View } from "nsh";
+import { computed, safeArea, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
+import { isMobile } from "./platform";
 import type { BookRecord, OrganizeOp, OrganizeResultItem } from "./types";
 import { callNative } from "./types";
 import {
@@ -95,7 +96,9 @@ export function BatchEditModal(props: {
         backgroundColor: t().scrim,
         alignItems: "center",
         justifyContent: "center",
-        padding: 24,
+        padding: isMobile ? 12 : 24,
+        paddingTop: isMobile ? Math.max(12, safeArea().top + 8) : 24,
+        paddingBottom: isMobile ? Math.max(12, safeArea().bottom + 8) : 24,
       }}
     >
       <View
@@ -103,6 +106,7 @@ export function BatchEditModal(props: {
         style={{
           width: "100%",
           maxWidth: 520,
+          maxHeight: "100%",
           borderRadius: 16,
           backgroundColor: t().surface1,
           borderWidth: 1,
@@ -309,7 +313,9 @@ export function OrganizeLibraryModal(props: {
         backgroundColor: t().scrim,
         alignItems: "center",
         justifyContent: "center",
-        padding: 24,
+        padding: isMobile ? 12 : 24,
+        paddingTop: isMobile ? Math.max(12, safeArea().top + 8) : 24,
+        paddingBottom: isMobile ? Math.max(12, safeArea().bottom + 8) : 24,
       }}
     >
       <View
@@ -317,7 +323,7 @@ export function OrganizeLibraryModal(props: {
         style={{
           width: "100%",
           maxWidth: 760,
-          height: 620,
+          height: isMobile ? "100%" : 620,
           borderRadius: 16,
           backgroundColor: t().surface1,
           borderWidth: 1,

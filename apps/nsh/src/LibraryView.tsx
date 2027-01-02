@@ -1,10 +1,13 @@
-import { cleanup, computed, effect, Image, keymap, Scroll, signal, Text, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, Image, keymap, safeArea, Scroll, signal, Text, View } from "nsh";
 import type { ScrollRef, ViewStyle } from "nsh";
 import { ContextMenu, Input, Menu, MenuItem, MenuSeparator, Switch, TitleBar, Tooltip } from "nsh/base";
+import { titleBar } from "nsh/desktop";
+import { BackHandler } from "nsh/mobile";
 import logoImg from "../assets/logo.png";
 import type {
   BookRecord,
   BookmarkRecord,
+  DiscoveredLanServer,
   GridDensity,
   LanStatus,
   LibraryPrefs,
@@ -33,10 +36,23 @@ import { MaaiIcon, type IconName } from "./Icons";
 import { BatchEditModal, OrganizeLibraryModal } from "./LibraryModals";
 import { WindowControls } from "./WindowControls";
 import { appLocale, applyAppLocale, LOCALE_OPTIONS, tr } from "./i18n";
+import {
+  exportLibraryBackup,
+  hapticSelection,
+  hasDesktopApis,
+  importLibraryBackup,
+  isMac,
+  isMobile,
+  modKeyLabel,
+  parseMaaiConnectUrl,
+  pickWatchedFolder,
+} from "./platform";
 
 export interface LibraryViewProps {
   theme: () => ThemeTokens;
   themeMode: () => ThemeMode;
+  isCompact: () => boolean;
+  openSettingsTrigger?: () => number;
   localBaseUrl: () => string;
   books: () => BookRecord[];
   bookmarks: () => BookmarkRecord[];
@@ -100,8 +116,11 @@ export function LibraryView(props: LibraryViewProps) {
   });
   cleanup(() => clearTimeout(searchDebounceTimer));
 
-  // Measured main shelf width (for toolbar responsive breakpoints only)
-  const shelfContainerW = signal(1060);
+  // Measured main shelf width (for toolbar responsive breakpoints & mobile grid columns)
+  const shelfContainerW = signal(isMobile ? 390 : 1060);
+  const mobileFilterOpen = signal(false);
+  const scanningLan = signal(false);
+  const discoveredServers = signal<DiscoveredLanServer[]>([]);
 
   // Horizontal wheel-scroll support for "继续阅读" strip on compact windows
   let recentScrollRef: ScrollRef | undefined;
@@ -400,9 +419,17 @@ export function LibraryView(props: LibraryViewProps) {
   const visibleGroups = computed(() => seriesGroups().slice(0, visibleLimit()));
   const allSeriesCount = computed(() => groupIntoSeries(props.books(), "recent").length);
 
-  // Stable fixed card width per density so resizing the window smoothly reflows columns without stretching covers
-  const gridGap = computed(() => (prefs().gridDensity === "compact" ? 16 : 20));
-  const activeCardWidth = computed(() => DENSITY_CARD_WIDTH[prefs().gridDensity] ?? 184);
+  // Stable fixed card width on desktop; proportional 2–3 column cards on compact/mobile viewports
+  const gridGap = computed(() => (props.isCompact() ? 12 : prefs().gridDensity === "compact" ? 16 : 20));
+  const activeCardWidth = computed(() => {
+    if (props.isCompact()) {
+      const avail = Math.max(280, shelfContainerW() - 32);
+      const cols = avail < 460 ? 2 : avail < 680 ? 3 : 4;
+      const gap = gridGap();
+      return Math.max(120, Math.floor((avail - gap * (cols - 1)) / cols));
+    }
+    return DENSITY_CARD_WIDTH[prefs().gridDensity] ?? 184;
+  });
 
   const organizeTargetBooks = computed(() => {
     const sel = selectedIds();
@@ -598,10 +625,146 @@ export function LibraryView(props: LibraryViewProps) {
     }
   };
 
+  // Allow macOS App Menu "Preferences… (⌘,)" to open settings modal
+  let lastSettingsTrigger = props.openSettingsTrigger ? props.openSettingsTrigger() : 0;
+  effect(() => {
+    const next = props.openSettingsTrigger ? props.openSettingsTrigger() : 0;
+    if (next !== lastSettingsTrigger) {
+      lastSettingsTrigger = next;
+      settingsOpen.set(true);
+    }
+  });
+
+  // Android system back button: dismiss modals, drawers, selection mode, or sub-views cleanly
+  const unsubLibBack = BackHandler.on("press", () => {
+    if (mobileFilterOpen()) {
+      mobileFilterOpen.set(false);
+      return true;
+    }
+    if (clearConfirmOpen()) {
+      clearConfirmOpen.set(false);
+      return true;
+    }
+    if (editBook()) {
+      editBook.set(null);
+      return true;
+    }
+    if (batchEditOpen()) {
+      batchEditOpen.set(false);
+      return true;
+    }
+    if (organizeOpen()) {
+      organizeOpen.set(false);
+      return true;
+    }
+    if (statsOpen()) {
+      statsOpen.set(false);
+      return true;
+    }
+    if (settingsOpen()) {
+      settingsOpen.set(false);
+      return true;
+    }
+    if (openSeries()) {
+      openSeries.set(null);
+      return true;
+    }
+    if (selectMode()) {
+      selectMode.set(false);
+      selectedIds.set([]);
+      return true;
+    }
+    if (shelf() === "remote" && activeRemoteId() && canGoUpRemote()) {
+      void browseRemote(activeRemoteId(), parentRemotePath(remotePath()));
+      return true;
+    }
+    if (shelf() !== "all" || activeTag()) {
+      shelf.set("all");
+      activeTag.set("");
+      return true;
+    }
+    return false;
+  });
+  cleanup(unsubLibBack);
+
+  const scanLanServers = async () => {
+    if (scanningLan()) return;
+    scanningLan.set(true);
+    props.onToast(tr("platform.lan.scanning"));
+    try {
+      const res = await callNative<{ servers: DiscoveredLanServer[] }>("discover_lan_servers", {
+        timeoutMs: 2200,
+      });
+      const list = res.servers ?? [];
+      discoveredServers.set(list);
+      if (list.length === 0) {
+        props.onToast(tr("platform.lan.scanNone"));
+      } else {
+        props.onToast(tr("platform.lan.scanFound", { count: list.length }));
+      }
+    } catch (err) {
+      props.onToast(String(err));
+    } finally {
+      scanningLan.set(false);
+    }
+  };
+
+  const connectDiscoveredServer = async (srv: DiscoveredLanServer) => {
+    const cfg: RemoteSourceConfig = {
+      kind: "maaiServer",
+      id: `lan-${Date.now().toString(36)}`,
+      name: srv.name,
+      baseUrl: srv.baseUrl,
+      token: newRemotePass().trim(),
+    };
+    try {
+      const all = await callNative<RemoteSourceConfig[]>("save_remote_source", cfg as unknown as Record<string, unknown>);
+      props.onRemoteSourcesChanged(all);
+      props.onToast(tr("platform.lan.pairingAdded", { name: srv.name }));
+      void browseRemote(cfg.id, "");
+    } catch (err) {
+      props.onToast(tr("toast.saveFailed", { err: String(err) }));
+    }
+  };
+
+  const copyLanPairingUri = async () => {
+    const uri = props.lan().pairingUri;
+    if (!uri) return;
+    try {
+      await Clipboard.writeText(uri);
+      props.onToast(tr("platform.lan.pairingCopied"));
+    } catch (err) {
+      props.onToast(String(err));
+    }
+  };
+
+  const pastePairingFromClipboard = async () => {
+    try {
+      const clip = await Clipboard.readText();
+      const parsed = parseMaaiConnectUrl(clip);
+      if (!parsed) {
+        props.onToast(tr("platform.lan.pairingInvalid"));
+        return;
+      }
+      const all = await callNative<RemoteSourceConfig[]>("save_remote_source", parsed as unknown as Record<string, unknown>);
+      props.onRemoteSourcesChanged(all);
+      props.onToast(tr("platform.lan.pairingAdded", { name: parsed.name }));
+      void browseRemote(parsed.id, "");
+    } catch (err) {
+      props.onToast(String(err));
+    }
+  };
+
   const doBackup = async () => {
     try {
-      const r = await callNative<{ cancelled: boolean; path?: string }>("export_backup");
-      if (!r.cancelled) props.onToast(tr("toast.backupExported", { path: r.path ?? "" }));
+      const r = await exportLibraryBackup();
+      if (!r.cancelled) {
+        props.onToast(
+          r.copiedToClipboard
+            ? tr("platform.backup.savedMobile")
+            : tr("toast.backupExported", { path: r.path ?? "" })
+        );
+      }
     } catch (err) {
       props.onToast(tr("toast.backupFailed", { err: String(err) }));
     }
@@ -609,9 +772,7 @@ export function LibraryView(props: LibraryViewProps) {
 
   const doRestoreBackup = async () => {
     try {
-      const r = await callNative<{ cancelled: boolean; books?: number; bookmarks?: number }>(
-        "import_backup"
-      );
+      const r = await importLibraryBackup();
       if (!r.cancelled) {
         await props.onReloadAll();
         props.onToast(tr("toast.backupRestored", { books: r.books ?? 0, bookmarks: r.bookmarks ?? 0 }));
@@ -634,6 +795,7 @@ export function LibraryView(props: LibraryViewProps) {
   };
 
   const doReveal = async (path: string) => {
+    if (!hasDesktopApis) return;
     try {
       await callNative("reveal_in_explorer", { path });
     } catch (err) {
@@ -642,10 +804,9 @@ export function LibraryView(props: LibraryViewProps) {
   };
 
   const doAddWatchedFolder = async () => {
+    if (!hasDesktopApis) return;
     try {
-      const res = await callNative<{ cancelled: boolean; folders?: string[]; importedCount?: number }>(
-        "add_watched_folder"
-      );
+      const res = await pickWatchedFolder();
       if (!res.cancelled) {
         if (res.folders) props.onWatchedFoldersChanged(res.folders);
         await props.onRefresh();
@@ -759,37 +920,62 @@ export function LibraryView(props: LibraryViewProps) {
       }}
       style={{ flex: 1, flexDirection: "row", backgroundColor: t().canvas, position: "relative" }}
     >
-      {/* ==================== LEFT SIDEBAR (248px, 4px rhythm, integrated TitleBar) ==================== */}
-      <View
-        style={{
-          width: 248,
-          flexShrink: 0,
-          backgroundColor: t().surface1,
-          borderRightWidth: 1,
-          borderColor: t().borderHairline,
-        }}
-      >
-        {/* Integrated Brand TitleBar (draggable window region) */}
-        <TitleBar
+      {/* ==================== LEFT SIDEBAR (DESKTOP ONLY, 248px, macOS traffic-light safe) ==================== */}
+      <If when={!props.isCompact()}>
+        <View
           style={{
-            height: 56,
-            borderBottomWidth: 1,
+            width: 248,
+            flexShrink: 0,
+            backgroundColor: t().surface1,
+            borderRightWidth: 1,
             borderColor: t().borderHairline,
-            alignItems: "center",
           }}
         >
-          <View style={{ flex: 1, paddingLeft: 16, paddingRight: 16, flexDirection: "row", alignItems: "center", gap: 12 }}>
-            <Image src={logoImg} style={{ width: 28, height: 28, borderRadius: 8, objectFit: "cover" }} />
-            <View style={{ gap: 0 }}>
-              <Text style={{ fontSize: 15, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                Maai
-              </Text>
-              <Text style={{ fontSize: 11, color: t().textMuted, fontFamily: FONT_SANS }}>
-                {tr("brand.subtitle")}
-              </Text>
+          {/* Integrated Brand TitleBar (draggable window region; respects macOS traffic lights) */}
+          <TitleBar
+            style={{
+              height: 56,
+              borderBottomWidth: 1,
+              borderColor: t().borderHairline,
+              alignItems: "center",
+            }}
+          >
+            <View
+              style={{
+                flex: 1,
+                paddingLeft: isMac ? Math.max(16, titleBar().left + 10) : 16,
+                paddingRight: 16,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 10,
+              }}
+            >
+              <Image src={logoImg} style={{ width: 26, height: 26, borderRadius: 7, objectFit: "cover" }} />
+              <View style={{ gap: 0, minWidth: 0, flexShrink: 1 }}>
+                <Text
+                  style={{
+                    fontSize: 15,
+                    fontWeight: "600",
+                    color: t().textPrimary,
+                    fontFamily: FONT_SANS,
+                    numberOfLines: 1,
+                  }}
+                >
+                  Maai
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 11,
+                    color: t().textMuted,
+                    fontFamily: FONT_SANS,
+                    numberOfLines: 1,
+                  }}
+                >
+                  {tr("brand.subtitle")}
+                </Text>
+              </View>
             </View>
-          </View>
-        </TitleBar>
+          </TitleBar>
 
         <View style={{ flex: 1, paddingLeft: 16, paddingRight: 16, paddingBottom: 16, paddingTop: 16 }}>
           {/* Smart Shelves */}
@@ -942,6 +1128,7 @@ export function LibraryView(props: LibraryViewProps) {
         </View>
         </View>
       </View>
+      </If>
 
       {/* ==================== RIGHT MAIN AREA ==================== */}
       <View
@@ -950,7 +1137,131 @@ export function LibraryView(props: LibraryViewProps) {
           if (e.bounds.size.width > 200) shelfContainerW.set(e.bounds.size.width);
         }}
       >
-        {/* Integrated Custom TitleBar Toolbar (56px, in-flow WindowControls never overlap!) */}
+        {/* Mobile Compact Header (safeArea top + filter button + search + direct import) */}
+        <If when={props.isCompact()}>
+          <View
+            style={{
+              paddingTop: safeArea().top + 8,
+              paddingBottom: 10,
+              paddingLeft: 14,
+              paddingRight: 14,
+              backgroundColor: t().canvas,
+              borderBottomWidth: 1,
+              borderColor: t().borderHairline,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <If when={isBookshelfView()}>
+              <View
+                focusable
+                focusVisibleStyle={focusRingStyle(t())}
+                onPress={() => {
+                  hapticSelection();
+                  mobileFilterOpen.set(true);
+                }}
+                style={{
+                  ...MOTION_INTERACTIVE,
+                  width: 44,
+                  height: 44,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: shelf() !== "all" || activeTag() ? t().accent : t().border,
+                  backgroundColor: shelf() !== "all" || activeTag() ? t().chipActiveBg : t().surface1,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                }}
+              >
+                <MaaiIcon
+                  name="sliders"
+                  size={18}
+                  color={shelf() !== "all" || activeTag() ? t().chipActiveText : t().textPrimary}
+                />
+              </View>
+            </If>
+
+            <View
+              style={{
+                flex: 1,
+                minWidth: 0,
+                height: 44,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: t().border,
+                backgroundColor: t().surface1,
+                paddingLeft: 12,
+                paddingRight: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <MaaiIcon name="search" size={16} color={t().textMuted} />
+              <Input
+                value={search()}
+                onChange={(e) => {
+                  search.set(e.value);
+                  visibleLimit.set(72);
+                }}
+                placeholder={tr("lib.search.short")}
+                style={{
+                  flex: 1,
+                  minWidth: 40,
+                  height: 36,
+                  borderWidth: 0,
+                  backgroundColor: "transparent",
+                  color: t().textPrimary,
+                  fontSize: 14,
+                  fontFamily: FONT_SANS,
+                }}
+              />
+              <If when={search().length > 0}>
+                <View
+                  onPress={() => {
+                    search.set("");
+                    debouncedSearch.set("");
+                    visibleLimit.set(72);
+                  }}
+                  style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: 6,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <MaaiIcon name="x" size={14} color={t().textMuted} />
+                </View>
+              </If>
+            </View>
+
+            <View
+              focusable
+              focusVisibleStyle={focusRingStyle(t())}
+              onPress={() => {
+                hapticSelection();
+                props.onImportFiles();
+              }}
+              style={{
+                ...MOTION_INTERACTIVE,
+                width: 44,
+                height: 44,
+                borderRadius: 10,
+                backgroundColor: t().accent,
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              <MaaiIcon name="plus" size={20} color={t().accentInk} />
+            </View>
+          </View>
+        </If>
+
+        {/* Integrated Desktop Custom TitleBar Toolbar (56px, in-flow WindowControls never overlap!) */}
+        <If when={!props.isCompact()}>
         <TitleBar
           style={{
             height: 56,
@@ -1043,7 +1354,7 @@ export function LibraryView(props: LibraryViewProps) {
                 <MaaiIcon name="x" size={14} color={t().textMuted} />
               </View>
             </If>
-            <If when={shelfContainerW() >= 900}>
+            <If when={!isMobile && shelfContainerW() >= 900}>
               <View
                 focusable
                 focusVisibleStyle={focusRingStyle(t())}
@@ -1072,7 +1383,7 @@ export function LibraryView(props: LibraryViewProps) {
                 }}
               >
                 <Text style={{ fontSize: 11, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
-                  Ctrl+K
+                  {modKeyLabel("k")}
                 </Text>
               </View>
             </If>
@@ -1370,6 +1681,7 @@ export function LibraryView(props: LibraryViewProps) {
           </View>
           </View>
         </TitleBar>
+        </If>
 
         {/* ==================== BATCH MULTI-SELECT TOOLBAR ==================== */}
         <If when={selectMode()}>
@@ -1505,58 +1817,193 @@ export function LibraryView(props: LibraryViewProps) {
                   borderWidth: 1,
                   borderColor: t().borderHairline,
                   padding: 16,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 16,
+                  gap: 12,
                 }}
               >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1 }}>
-                  <MaaiIcon
-                    name="wifi"
-                    size={18}
-                    color={props.lan().running ? t().success : t().textMuted}
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 16,
+                  }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1 }}>
+                    <MaaiIcon
+                      name="wifi"
+                      size={18}
+                      color={props.lan().running ? t().success : t().textMuted}
+                    />
+                    <View style={{ gap: 4, flex: 1 }}>
+                      <Text style={{ fontSize: 14, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                        {tr("lib.remote.lanTitle")}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: 13,
+                          lineHeight: 20,
+                          color: props.lan().running ? t().success : t().textSecondary,
+                          fontFamily: FONT_SANS,
+                          fontVariant: TABULAR_NUMS,
+                        }}
+                      >
+                        {props.lan().running
+                          ? tr("lib.remote.lanRunning", {
+                              port: props.lan().port ?? 17890,
+                              token: props.lan().token ?? "",
+                            })
+                          : tr("lib.remote.lanIdle")}
+                      </Text>
+                    </View>
+                  </View>
+                  <Switch
+                    checked={props.lan().running}
+                    onChange={({ checked }) => props.onToggleLan(checked)}
+                    trackStyle={{
+                      width: 44,
+                      height: 24,
+                      borderRadius: 12,
+                      padding: 2,
+                      backgroundColor: props.lan().running ? t().accent : t().surface3,
+                    }}
+                    thumbStyle={{
+                      width: 20,
+                      height: 20,
+                      borderRadius: 10,
+                      backgroundColor: "#ffffff",
+                      transform: props.lan().running ? "translateX(20px)" : "translateX(0px)",
+                    }}
                   />
-                  <View style={{ gap: 4, flex: 1 }}>
-                    <Text style={{ fontSize: 14, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
-                      {tr("lib.remote.lanTitle")}
-                    </Text>
+                </View>
+
+                <If when={props.lan().running && Boolean(props.lan().pairingUri)}>
+                  <View
+                    style={{
+                      paddingTop: 10,
+                      borderTopWidth: 1,
+                      borderColor: t().borderHairline,
+                      flexDirection: props.isCompact() ? "column" : "row",
+                      alignItems: props.isCompact() ? "stretch" : "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                    }}
+                  >
                     <Text
                       style={{
-                        fontSize: 13,
-                        lineHeight: 20,
-                        color: props.lan().running ? t().success : t().textSecondary,
+                        flex: 1,
+                        fontSize: 12,
+                        color: t().textMuted,
                         fontFamily: FONT_SANS,
-                        fontVariant: TABULAR_NUMS,
+                        numberOfLines: 1,
+                        textOverflow: "ellipsis",
                       }}
                     >
-                      {props.lan().running
-                        ? tr("lib.remote.lanRunning", {
-                            port: props.lan().port ?? 17890,
-                            token: props.lan().token ?? "",
-                          })
-                        : tr("lib.remote.lanIdle")}
+                      {props.lan().pairingUri ?? ""}
                     </Text>
+                    <ActionBtn
+                      theme={t}
+                      compact
+                      icon="external-link"
+                      label={tr("platform.lan.copyPairing")}
+                      onPress={() => void copyLanPairingUri()}
+                    />
+                  </View>
+                </If>
+              </View>
+
+              {/* LAN Auto-Discovery (mDNS _maai._tcp) & Quick Pairing */}
+              <View
+                style={{
+                  borderRadius: 12,
+                  backgroundColor: t().surface1,
+                  borderWidth: 1,
+                  borderColor: t().borderHairline,
+                  padding: 16,
+                  gap: 12,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                  }}
+                >
+                  <Text style={{ fontSize: 14, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                    {tr("lib.remote.kindMaai")}
+                  </Text>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    <ActionBtn
+                      theme={t}
+                      compact
+                      icon="wifi"
+                      label={scanningLan() ? tr("platform.lan.scanning") : tr("platform.lan.scanBtn")}
+                      onPress={() => void scanLanServers()}
+                    />
+                    <ActionBtn
+                      theme={t}
+                      compact
+                      icon="plus"
+                      label={tr("platform.lan.pastePairing")}
+                      onPress={() => void pastePairingFromClipboard()}
+                    />
                   </View>
                 </View>
-                <Switch
-                  checked={props.lan().running}
-                  onChange={({ checked }) => props.onToggleLan(checked)}
-                  trackStyle={{
-                    width: 44,
-                    height: 24,
-                    borderRadius: 12,
-                    padding: 2,
-                    backgroundColor: props.lan().running ? t().accent : t().surface3,
-                  }}
-                  thumbStyle={{
-                    width: 20,
-                    height: 20,
-                    borderRadius: 10,
-                    backgroundColor: "#ffffff",
-                    transform: props.lan().running ? "translateX(20px)" : "translateX(0px)",
-                  }}
-                />
+
+                <If when={discoveredServers().length > 0}>
+                  <View style={{ gap: 8 }}>
+                    <Each of={discoveredServers()} key={(srv) => srv.baseUrl}>
+                      {(srv) => (
+                        <View
+                          style={{
+                            padding: 12,
+                            borderRadius: 10,
+                            backgroundColor: t().surface2,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 12,
+                          }}
+                        >
+                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                            <Text
+                              style={{
+                                fontSize: 13,
+                                fontWeight: "600",
+                                color: t().textPrimary,
+                                fontFamily: FONT_SANS,
+                                numberOfLines: 1,
+                              }}
+                            >
+                              {srv().name}
+                            </Text>
+                            <Text
+                              style={{
+                                fontSize: 12,
+                                color: t().textMuted,
+                                fontFamily: FONT_SANS,
+                                fontVariant: TABULAR_NUMS,
+                                numberOfLines: 1,
+                              }}
+                            >
+                              {srv().baseUrl}
+                            </Text>
+                          </View>
+                          <ActionBtn
+                            theme={t}
+                            compact
+                            accent
+                            icon="plus"
+                            label={tr("platform.lan.connect")}
+                            onPress={() => void connectDiscoveredServer(srv())}
+                          />
+                        </View>
+                      )}
+                    </Each>
+                  </View>
+                </If>
               </View>
 
               {/* Add Remote NAS Source Card */}
@@ -1592,12 +2039,12 @@ export function LibraryView(props: LibraryViewProps) {
                   </View>
                 </View>
 
-                <View style={{ flexDirection: "row", gap: 12 }}>
+                <View style={{ flexDirection: props.isCompact() ? "column" : "row", gap: 12 }}>
                   <Input
                     value={newRemoteName()}
                     onChange={(e) => newRemoteName.set(e.value)}
                     placeholder={tr("lib.remote.namePlaceholder")}
-                    style={inputStyle(t(), 1)}
+                    style={inputStyle(t(), props.isCompact() ? undefined : 1)}
                   />
                   <Input
                     value={newRemoteUrl()}
@@ -1609,10 +2056,10 @@ export function LibraryView(props: LibraryViewProps) {
                         ? "http://192.168.1.10:18920"
                         : "https://nas.local:5006/manga"
                     }
-                    style={inputStyle(t(), 2)}
+                    style={inputStyle(t(), props.isCompact() ? undefined : 2)}
                   />
                 </View>
-                <View style={{ flexDirection: "row", gap: 12 }}>
+                <View style={{ flexDirection: props.isCompact() ? "column" : "row", gap: 12 }}>
                   <If when={newRemoteKind() === "smb"}>
                     <Input
                       value={newRemoteShare()}
@@ -2062,7 +2509,285 @@ export function LibraryView(props: LibraryViewProps) {
             </View>
           </Scroll>
         </If>
+
+        {/* ==================== MOBILE BOTTOM NAVIGATION BAR (ANDROID / COMPACT) ==================== */}
+        <If when={props.isCompact()}>
+          <View
+            style={{
+              backgroundColor: t().surface1,
+              borderTopWidth: 1,
+              borderColor: t().borderHairline,
+              paddingBottom: safeArea().bottom,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-around",
+            }}
+          >
+            <MobileTabBtn
+              theme={t}
+              icon="grid"
+              label={tr("platform.mobile.tab.shelf")}
+              active={isBookshelfView() && !settingsOpen()}
+              onPress={() => {
+                hapticSelection();
+                settingsOpen.set(false);
+                if (!isBookshelfView()) shelf.set("all");
+              }}
+            />
+            <MobileTabBtn
+              theme={t}
+              icon="bookmark"
+              label={tr("platform.mobile.tab.bookmarks")}
+              active={shelf() === "bookmarks" && !settingsOpen()}
+              onPress={() => {
+                hapticSelection();
+                settingsOpen.set(false);
+                shelf.set("bookmarks");
+                activeTag.set("");
+              }}
+            />
+            <MobileTabBtn
+              theme={t}
+              icon="server"
+              label={tr("platform.mobile.tab.remote")}
+              active={shelf() === "remote" && !settingsOpen()}
+              onPress={() => {
+                hapticSelection();
+                settingsOpen.set(false);
+                shelf.set("remote");
+                activeTag.set("");
+              }}
+            />
+            <MobileTabBtn
+              theme={t}
+              icon="settings"
+              label={tr("platform.mobile.tab.settings")}
+              active={settingsOpen()}
+              dot={props.lan().running ? t().success : undefined}
+              onPress={() => {
+                hapticSelection();
+                settingsOpen.set(true);
+              }}
+            />
+          </View>
+        </If>
       </View>
+
+      {/* ==================== MOBILE SHELF & FILTER SHEET ==================== */}
+      <If when={mobileFilterOpen()}>
+        <View
+          onPress={() => mobileFilterOpen.set(false)}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: t().scrim,
+            justifyContent: "flex-end",
+          }}
+        >
+          <View
+            onPress={() => {}}
+            style={{
+              backgroundColor: t().surface1,
+              borderTopLeftRadius: 18,
+              borderTopRightRadius: 18,
+              borderTopWidth: 1,
+              borderColor: t().borderStrong,
+              paddingTop: 16,
+              paddingBottom: Math.max(20, safeArea().bottom + 12),
+              paddingLeft: 20,
+              paddingRight: 20,
+              maxHeight: "78%",
+              gap: 16,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Text style={{ fontSize: 16, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                {tr("platform.mobile.filtersTitle")}
+              </Text>
+              <CloseIconBtn theme={t} onPress={() => mobileFilterOpen.set(false)} />
+            </View>
+
+            <Scroll style={{ maxHeight: 420 }}>
+              <View style={{ gap: 16 }}>
+                {/* Smart Shelves */}
+                <View style={{ gap: 6 }}>
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                    {tr("lib.section.shelf")}
+                  </Text>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    {(
+                      [
+                        ["all", tr("lib.shelf.all"), counts().all],
+                        ["reading", tr("lib.shelf.reading"), counts().reading],
+                        ["unread", tr("lib.shelf.unread"), counts().unread],
+                        ["completed", tr("lib.shelf.completed"), counts().completed],
+                        ["favorite", tr("lib.shelf.favorite"), counts().favorite],
+                      ] as const
+                    ).map(([id, label, count]) => {
+                      const active = shelf() === id && !activeTag();
+                      return (
+                        <View
+                          onPress={() => {
+                            hapticSelection();
+                            shelf.set(id);
+                            activeTag.set("");
+                            visibleLimit.set(72);
+                            mobileFilterOpen.set(false);
+                          }}
+                          style={{
+                            minHeight: 40,
+                            paddingLeft: 12,
+                            paddingRight: 12,
+                            borderRadius: 10,
+                            backgroundColor: active ? t().chipActiveBg : t().surface2,
+                            borderWidth: 1,
+                            borderColor: active ? t().accent : t().borderHairline,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 6,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              fontWeight: active ? "600" : "500",
+                              color: active ? t().chipActiveText : t().textPrimary,
+                              fontFamily: FONT_SANS,
+                            }}
+                          >
+                            {label}
+                          </Text>
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              color: active ? t().chipActiveText : t().textMuted,
+                              fontFamily: FONT_SANS,
+                              fontVariant: TABULAR_NUMS,
+                            }}
+                          >
+                            {count}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                {/* Sort Order */}
+                <View style={{ gap: 6 }}>
+                  <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                    {tr("lib.sort.recent")} / {tr("lib.sort.title")}
+                  </Text>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                    {(
+                      [
+                        ["recent", tr("lib.sort.recent")],
+                        ["title", tr("lib.sort.title")],
+                        ["added", tr("lib.sort.added")],
+                      ] as const
+                    ).map(([id, label]) => {
+                      const active = sortBy() === id;
+                      return (
+                        <View
+                          onPress={() => {
+                            hapticSelection();
+                            sortBy.set(id);
+                            mobileFilterOpen.set(false);
+                          }}
+                          style={{
+                            minHeight: 40,
+                            paddingLeft: 12,
+                            paddingRight: 12,
+                            borderRadius: 10,
+                            backgroundColor: active ? t().chipActiveBg : t().surface2,
+                            borderWidth: 1,
+                            borderColor: active ? t().accent : t().borderHairline,
+                            alignItems: "center",
+                            justifyContent: "center",
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 13,
+                              fontWeight: active ? "600" : "500",
+                              color: active ? t().chipActiveText : t().textPrimary,
+                              fontFamily: FONT_SANS,
+                            }}
+                          >
+                            {label}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                {/* Tags */}
+                <If when={counts().tagList.length > 0}>
+                  <View style={{ gap: 6 }}>
+                    <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
+                      {tr("lib.section.tags")}
+                    </Text>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                      <Each of={counts().tagList} key={(x) => x.name}>
+                        {(tag) => {
+                          const active = activeTag() === tag().name;
+                          return (
+                            <View
+                              onPress={() => {
+                                hapticSelection();
+                                shelf.set("all");
+                                activeTag.set(active ? "" : tag().name);
+                                visibleLimit.set(72);
+                                mobileFilterOpen.set(false);
+                              }}
+                              style={{
+                                minHeight: 38,
+                                paddingLeft: 12,
+                                paddingRight: 12,
+                                borderRadius: 10,
+                                backgroundColor: active ? t().chipActiveBg : t().surface2,
+                                borderWidth: 1,
+                                borderColor: active ? t().accent : t().borderHairline,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 6,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 13,
+                                  color: active ? t().chipActiveText : t().textPrimary,
+                                  fontFamily: FONT_SANS,
+                                }}
+                              >
+                                {tag().name}
+                              </Text>
+                              <Text
+                                style={{
+                                  fontSize: 11,
+                                  color: active ? t().chipActiveText : t().textMuted,
+                                  fontFamily: FONT_SANS,
+                                  fontVariant: TABULAR_NUMS,
+                                }}
+                              >
+                                {tag().count}
+                              </Text>
+                            </View>
+                          );
+                        }}
+                      </Each>
+                    </View>
+                  </View>
+                </If>
+              </View>
+            </Scroll>
+          </View>
+        </View>
+      </If>
 
       {/* ==================== DRAG & DROP OVERLAY ==================== */}
       <If when={fileDragOver()}>
@@ -2117,7 +2842,9 @@ export function LibraryView(props: LibraryViewProps) {
             backgroundColor: t().scrim,
             alignItems: "center",
             justifyContent: "center",
-            padding: 24,
+            padding: props.isCompact() ? 10 : 24,
+            paddingTop: props.isCompact() ? Math.max(12, safeArea().top + 8) : 24,
+            paddingBottom: props.isCompact() ? Math.max(12, safeArea().bottom + 8) : 24,
           }}
         >
           <View
@@ -2125,7 +2852,7 @@ export function LibraryView(props: LibraryViewProps) {
             style={{
               width: "100%",
               maxWidth: 620,
-              height: 640,
+              height: props.isCompact() ? "100%" : 640,
               borderRadius: 16,
               backgroundColor: t().surface1,
               borderWidth: 1,
@@ -2294,7 +3021,8 @@ export function LibraryView(props: LibraryViewProps) {
                   </View>
                 </View>
 
-                {/* Watched Library Folders */}
+                {/* Watched Library Folders (Desktop Only) */}
+                <If when={hasDesktopApis}>
                 <View style={{ gap: 8 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                     <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
@@ -2356,6 +3084,7 @@ export function LibraryView(props: LibraryViewProps) {
                     </Each>
                   </View>
                 </View>
+                </If>
 
                 {/* LAN Sharing */}
                 <View style={{ gap: 8 }}>
@@ -3807,7 +4536,9 @@ function ListRowWithMenu(props: {
       <If when={g().books.length > 1 && props.onOpenSeriesModal}>
         <MenuEntry theme={t} icon="books" label={tr("lib.menu.viewAllVolumes", { count: g().books.length })} onSelect={() => props.onOpenSeriesModal?.()} />
       </If>
-      <MenuEntry theme={t} icon="external-link" label={tr("lib.menu.reveal")} onSelect={props.onReveal} />
+      <If when={hasDesktopApis}>
+        <MenuEntry theme={t} icon="external-link" label={tr("lib.menu.reveal")} onSelect={props.onReveal} />
+      </If>
       <MenuEntry theme={t} icon="edit" label={tr("lib.menu.editMeta")} onSelect={props.onEdit} />
       <MenuEntry theme={t} icon="star" label={g().favorite ? tr("lib.menu.removeFav") : tr("lib.menu.addFav")} onSelect={props.onToggleFav} />
       <MenuEntry theme={t} icon="rotate-cw" label={tr("lib.menu.resetProgress")} onSelect={props.onResetProgress} />
@@ -4120,7 +4851,9 @@ function PosterCardWithMenu(props: {
           onSelect={() => props.onOpenSeriesModal?.()}
         />
       </If>
-      <MenuEntry theme={t} icon="external-link" label={tr("lib.menu.reveal")} onSelect={props.onReveal} />
+      <If when={hasDesktopApis}>
+        <MenuEntry theme={t} icon="external-link" label={tr("lib.menu.reveal")} onSelect={props.onReveal} />
+      </If>
       <MenuEntry theme={t} icon="edit" label={tr("lib.menu.editMeta")} onSelect={props.onEdit} />
       <MenuEntry
         theme={t}
@@ -4154,6 +4887,67 @@ function FieldRow(props: {
         {props.label}
       </Text>
       <Input value={props.value()} onChange={(e) => props.onChange(e.value)} style={inputStyle(t())} />
+    </View>
+  );
+}
+
+function MobileTabBtn(props: {
+  theme: () => ThemeTokens;
+  icon: IconName;
+  label: string;
+  active: boolean;
+  dot?: string;
+  onPress: () => void;
+}) {
+  const t = () => props.theme();
+  return (
+    <View
+      focusable
+      focusVisibleStyle={focusRingStyle(t())}
+      onPress={props.onPress}
+      style={{
+        ...MOTION_INTERACTIVE,
+        flex: 1,
+        minHeight: 54,
+        paddingTop: 6,
+        paddingBottom: 6,
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 3,
+      }}
+    >
+      <View style={{ position: "relative" }}>
+        <MaaiIcon
+          name={props.icon}
+          size={20}
+          filled={props.active}
+          color={props.active ? t().accent : t().textMuted}
+        />
+        <If when={Boolean(props.dot)}>
+          <View
+            style={{
+              position: "absolute",
+              top: -2,
+              right: -4,
+              width: 6,
+              height: 6,
+              borderRadius: 3,
+              backgroundColor: props.dot,
+            }}
+          />
+        </If>
+      </View>
+      <Text
+        style={{
+          fontSize: 11,
+          fontWeight: props.active ? "600" : "500",
+          color: props.active ? t().accentText : t().textMuted,
+          fontFamily: FONT_SANS,
+          numberOfLines: 1,
+        }}
+      >
+        {props.label}
+      </Text>
     </View>
   );
 }

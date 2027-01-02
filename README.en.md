@@ -10,7 +10,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.97%2B-1c1917?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-NSH%20Native-c04832?style=flat-square)](https://nsh.dev)
-[![Platform](https://img.shields.io/badge/Platform-Windows-2f5d62?style=flat-square)](apps/nsh)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Android-2f5d62?style=flat-square)](apps/nsh)
 [![i18n](https://img.shields.io/badge/i18n-%E4%B8%AD%E6%96%87%20%C2%B7%20EN%20%C2%B7%20%E6%97%A5%E6%9C%AC%E8%AA%9E-4a5568?style=flat-square)](apps/nsh/src/i18n.ts)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-3b3632?style=flat-square)](Cargo.toml)
 
@@ -62,7 +62,7 @@
 | --- | --- | --- |
 | **Shared Core Engine** | [`crates/maai-core`](crates/maai-core) | Pure Rust: concurrent archive readers, `zune-jpeg` + `fast_image_resize` Lanczos3, `rayon` parallel USM sharpen, `moka` multi-tier cache, SQLite WAL, ComicInfo / Bangumi / AniList, WebDAV / SMB / LAN clients |
 | **LAN / NAS Server** | [`crates/maai-server`](crates/maai-server) | `axum` HTTP server + `mdns-sd` discovery + token auth + zero-copy `Bytes` image responses + WebDAV/SMB streaming proxy + cross-device progress sync |
-| **Native Client (Primary)** | [`apps/nsh`](apps/nsh) | **NSH native desktop shell + Rust `maai-native` extension**: ready on Windows desktop; Android packaging will unify on this target (see [`docs/ANDROID_TODO.md`](docs/ANDROID_TODO.md)) |
+| **Native Client (Primary)** | [`apps/nsh`](apps/nsh) | **Unified NSH native shell + Rust `maai-native` extension**: supports Windows, macOS (AppKit traffic lights, menu bar, trackpad pinch), and Android (responsive mobile nav, touch gestures, SAF import); see [`docs/ANDROID_TODO.md`](docs/ANDROID_TODO.md) |
 | **NAS Docker Deploy** | [`deploy/docker`](deploy/docker) | Lightweight standalone `maai-server` image and `docker-compose.yml` |
 | **Legacy Android Prototype** | `apps/android` · `crates/maai-ffi` | Earlier Kotlin/Compose + UniFFI prototype, slated for archival once `apps/nsh` Android builds land |
 
@@ -70,26 +70,29 @@
 
 ## Quick Start
 
-### 1. Run or Package the Desktop Client (`apps/nsh`)
+### 1. Run or Package the Native Client (Windows / macOS / Android, `apps/nsh`)
 
 > Requires **Rust `1.97+`** and the **[nsh](https://nsh.dev)** CLI.
 
 ```powershell
+# Windows (PowerShell)
 cd apps/nsh
-
-# Type-check UI and verify Rust native extension
 $env:RUSTUP_TOOLCHAIN = "1.97.0"
 nsh check
-
-# Launch in development mode (with hot reload)
 nsh run
-
-# Package portable Windows build & ZIP (output in apps/nsh/.nsh/out)
 nsh package --target windows
 ```
 
+```bash
+# macOS (AppKit · arm64 / x86_64 / universal)
+./scripts/package-macos.sh --arch arm64 --sign "-" --dmg
+
+# Android (APK / AAB; requires Android SDK 36 + NDK + aarch64-linux-android target)
+./scripts/package-android.sh --abi arm64-v8a --format apk
+```
+
 > [!TIP]
-> **PDF support on Windows**: `runtime/win-x64/pdfium.dll` provides PDF rendering. Place `pdfium.dll` next to the packaged executable or at `%LOCALAPPDATA%\MaaiReader\bin\pdfium.dll` when distributing portable builds.
+> **Cross-platform PDF support**: `maai-core` dynamically loads PDFium (`pdfium.dll` on Windows, `libpdfium.dylib` on macOS, `libpdfium.so` on Android). On Windows place `pdfium.dll` next to the executable or in `%LOCALAPPDATA%\MaaiReader\bin\`; on macOS `scripts/package-macos.sh` embeds `runtime/macos-*/libpdfium.dylib` into `.app/Contents/Frameworks/`.
 
 ### 2. Run the Standalone LAN / NAS Server
 

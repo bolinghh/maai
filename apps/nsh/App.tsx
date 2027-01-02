@@ -1,6 +1,22 @@
-import { cleanup, colorScheme, computed, effect, keymap, mount, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import {
+  cleanup,
+  colorScheme,
+  computed,
+  effect,
+  keymap,
+  mount,
+  safeArea,
+  Scroll,
+  setColorScheme,
+  signal,
+  Text,
+  UrlScheme,
+  View,
+  windowSize,
+} from "nsh";
 import { Input } from "nsh/base";
-import { Window } from "nsh/desktop";
+import { Application, currentWindow, Menu, Window } from "nsh/desktop";
+import { BackHandler } from "nsh/mobile";
 import type {
   ActiveReaderSession,
   BookReaderOverride,
@@ -33,6 +49,15 @@ import {
 import { groupIntoSeries, resolvedSeriesOf } from "./src/series";
 import { MaaiIcon, type IconName } from "./src/Icons";
 import { appLocale, applyAppLocale, normalizeLocale, tr } from "./src/i18n";
+import {
+  hasDesktopApis,
+  isCompactViewport,
+  isMac,
+  isMobile,
+  parseMaaiConnectUrl,
+  pickComicFiles,
+  pickComicFolder,
+} from "./src/platform";
 import { LibraryView } from "./src/LibraryView";
 import { ReaderView } from "./src/ReaderView";
 
@@ -63,13 +88,22 @@ function App() {
   const lan = signal<LanStatus>({ running: false });
   const importing = signal(false);
   const activeSession = signal<ActiveReaderSession | null>(null);
-  const viewportW = signal(1360);
-  const viewportH = signal(860);
+  const viewportW = signal(windowSize().width > 100 ? windowSize().width : isMobile ? 390 : 1360);
+  const viewportH = signal(windowSize().height > 100 ? windowSize().height : isMobile ? 844 : 860);
+  const isCompact = computed(() => isCompactViewport(viewportW()));
+  const openSettingsTrigger = signal(0);
   const toastText = signal("");
   const toastTone = signal<ToastTone>("default");
   let didBootAutoSync = false;
 
-  // Ctrl+K Global Command Palette
+  // Keep viewport signals synced with native window/device size (including Android rotation)
+  effect(() => {
+    const ws = windowSize();
+    if (ws.width > 100) viewportW.set(ws.width);
+    if (ws.height > 100) viewportH.set(ws.height);
+  });
+
+  // Ctrl+K / ⌘K Global Command Palette
   const cmdOpen = signal(false);
   const cmdQuery = signal("");
   const cmdSelectedIdx = signal(0);
@@ -309,12 +343,15 @@ function App() {
     if (importing()) return;
     importing.set(true);
     try {
-      const res = await callNative<{ cancelled: boolean; imported: BookRecord[] }>(
-        "pick_and_import_file"
-      );
+      const res = await pickComicFiles();
       if (!res.cancelled) {
         await refreshLibrary();
-        if (res.imported.length === 1) {
+        if (res.tooLargeNames.length > 0) {
+          showToast(
+            tr("platform.import.tooLarge", { names: res.tooLargeNames.join(", ") }),
+            "danger"
+          );
+        } else if (res.imported.length === 1) {
           void openBook(res.imported[0]!);
         } else if (res.imported.length > 1) {
           showToast(tr("app.importedCount", { count: res.imported.length }), "success");
@@ -328,13 +365,11 @@ function App() {
   };
 
   const importFolder = async () => {
-    if (importing()) return;
+    if (importing() || !hasDesktopApis) return;
     importing.set(true);
     showToast(tr("app.scanningFolder"));
     try {
-      const res = await callNative<{ cancelled: boolean; imported: BookRecord[] }>(
-        "pick_and_import_folder"
-      );
+      const res = await pickComicFolder();
       if (!res.cancelled) {
         await refreshLibrary();
         showToast(tr("app.scanImported", { count: res.imported.length }), "success");
@@ -346,7 +381,7 @@ function App() {
     }
   };
 
-  const importPaths = async (paths: string[]) => {
+  const importPaths = async (paths: string[], autoOpenSingle = false) => {
     if (importing() || paths.length === 0) return;
     importing.set(true);
     showToast(tr("app.dropImporting", { count: paths.length }));
@@ -357,8 +392,14 @@ function App() {
         showToast(tr("app.dropNoneFound"));
       } else if (res.imported.length === 1) {
         showToast(tr("app.dropImportedOne", { title: res.imported[0]!.title }), "success");
+        if (autoOpenSingle) {
+          void openBook(res.imported[0]!);
+        }
       } else {
         showToast(tr("app.dropImportedMany", { count: res.imported.length }), "success");
+        if (autoOpenSingle && res.imported[0]) {
+          void openBook(res.imported[0]);
+        }
       }
     } catch (err) {
       showToast(tr("app.dropFailed", { err: String(err) }), "danger");
@@ -366,6 +407,57 @@ function App() {
       importing.set(false);
     }
   };
+
+  const handlePairingUrl = async (rawUrl: string) => {
+    const parsed = parseMaaiConnectUrl(rawUrl);
+    if (!parsed) {
+      showToast(tr("platform.lan.pairingInvalid"), "danger");
+      return;
+    }
+    try {
+      const all = await callNative<RemoteSourceConfig[]>("save_remote_source", parsed as unknown as Record<string, unknown>);
+      remoteSources.set(all);
+      showToast(tr("platform.lan.pairingAdded", { name: parsed.name }), "success");
+    } catch (err) {
+      showToast(String(err), "danger");
+    }
+  };
+
+  // System file open (macOS Finder "Open With", Android Share Sheet / Open With)
+  const unsubOpenFiles = Application.on("openFiles", (ev) => {
+    if (ev.paths && ev.paths.length > 0) {
+      void importPaths(ev.paths, true);
+    }
+  });
+  cleanup(unsubOpenFiles);
+
+  // macOS Dock icon reopen when window is hidden/minimized
+  if (hasDesktopApis) {
+    const mainWin = currentWindow();
+    const unsubReopen = Application.on("reopen", () => {
+      mainWin.show();
+      mainWin.focus();
+    });
+    cleanup(unsubReopen);
+  }
+
+  // Deep link handler (`maai://connect?url=...&token=...&name=...`)
+  const unsubUrlOpen = UrlScheme.on("open", (ev) => {
+    if (ev.url) {
+      void handlePairingUrl(ev.url);
+    }
+  });
+  cleanup(unsubUrlOpen);
+
+  // Android system back button handler for top-level overlays
+  const unsubAppBack = BackHandler.on("press", () => {
+    if (cmdOpen()) {
+      cmdOpen.set(false);
+      return true;
+    }
+    return false;
+  });
+  cleanup(unsubAppBack);
 
   const toggleLan = async (enable: boolean) => {
     try {
@@ -385,6 +477,114 @@ function App() {
     cmdSelectedIdx.set(0);
     cmdOpen.set(true);
   };
+
+  const closeActiveReader = () => {
+    activeSession.set(null);
+    void refreshLibrary();
+    void runQuietAutoSync();
+    // Reclaim unleased manga bitmaps, encoded buffers, and book session after ReaderView unmounts
+    setTimeout(() => {
+      void callNative("release_reader_memory", {}).catch(() => {});
+    }, 80);
+  };
+
+  // macOS Native Application Menu Bar & Dock Menu
+  if (isMac) {
+    effect(() => {
+      // Track reactive locale & reading state so menu labels stay in sync
+      void appLocale();
+      const reading = Boolean(activeSession());
+      Menu.setApplicationMenu([
+        {
+          label: "Maai",
+          submenu: [
+            { role: "about" },
+            { type: "separator" },
+            {
+              label: tr("platform.menu.preferences"),
+              shortcut: "mod+,",
+              onSelect: () => {
+                if (activeSession()) closeActiveReader();
+                openSettingsTrigger.set(openSettingsTrigger() + 1);
+              },
+            },
+            { type: "separator" },
+            { role: "hide" },
+            { role: "hideOthers" },
+            { role: "showAll" },
+            { type: "separator" },
+            { role: "quit" },
+          ],
+        },
+        {
+          label: tr("platform.menu.file"),
+          submenu: [
+            {
+              label: tr("platform.menu.importFiles"),
+              shortcut: "mod+o",
+              onSelect: () => void importFiles(),
+            },
+            {
+              label: tr("platform.menu.importFolder"),
+              shortcut: "mod+shift+o",
+              onSelect: () => void importFolder(),
+            },
+            { type: "separator" },
+            reading
+              ? {
+                  label: tr("platform.menu.closeReader"),
+                  shortcut: "mod+w",
+                  onSelect: () => closeActiveReader(),
+                }
+              : { role: "close" },
+          ],
+        },
+        {
+          label: tr("platform.menu.edit"),
+          submenu: [
+            { role: "undo" },
+            { role: "redo" },
+            { type: "separator" },
+            { role: "cut" },
+            { role: "copy" },
+            { role: "paste" },
+            { role: "selectAll" },
+          ],
+        },
+        {
+          label: tr("platform.menu.view"),
+          submenu: [
+            {
+              label: tr("platform.menu.commandPalette"),
+              shortcut: "mod+k",
+              onSelect: () => openCommandPalette(),
+            },
+            {
+              label: tr("platform.menu.toggleTheme"),
+              onSelect: () => setTheme(effectiveDark() ? "light" : "dark", themePalette()),
+            },
+            { type: "separator" },
+            { role: "toggleFullScreen" },
+          ],
+        },
+        {
+          label: tr("platform.menu.window"),
+          submenu: [{ role: "minimize" }, { role: "zoom" }],
+        },
+      ]);
+
+      Menu.setDockMenu([
+        {
+          label: tr("platform.menu.importFiles"),
+          onSelect: () => void importFiles(),
+        },
+        {
+          label: tr("platform.menu.importFolder"),
+          onSelect: () => void importFolder(),
+        },
+      ]);
+    });
+  }
 
   // Global Ctrl+K toggle
   const unbindCmdK = keymap.bind("mod+k", () => {
@@ -553,15 +753,7 @@ function App() {
             onUpdateReaderSettings={updateReaderSettings}
             onSetBookOverride={setBookReaderOverride}
             onOpenSibling={(b, startAtEnd) => void openBook(b, { startAtEnd })}
-            onBack={() => {
-              activeSession.set(null);
-              void refreshLibrary();
-              void runQuietAutoSync();
-              // Reclaim unleased manga bitmaps, encoded buffers, and book session after ReaderView unmounts
-              setTimeout(() => {
-                void callNative("release_reader_memory", {}).catch(() => {});
-              }, 80);
-            }}
+            onBack={closeActiveReader}
             onToast={showToast}
           />
         )}
@@ -571,6 +763,8 @@ function App() {
         <LibraryView
           theme={theme}
           themeMode={themeMode}
+          isCompact={isCompact}
+          openSettingsTrigger={openSettingsTrigger}
           localBaseUrl={localBaseUrl}
           books={books}
           bookmarks={allBookmarks}
@@ -805,8 +999,10 @@ function App() {
           style={{
             pointerEvents: "none",
             position: "absolute",
-            top: activeSession() ? 64 : undefined,
-            bottom: activeSession() ? undefined : 24,
+            top: activeSession() ? Math.max(64, safeArea().top + 56) : undefined,
+            bottom: activeSession()
+              ? undefined
+              : (isCompact() ? 76 : 24) + safeArea().bottom,
             left: 24,
             right: 24,
             alignItems: "center",
@@ -891,10 +1087,11 @@ mount(() => (
   <Window
     id="main"
     title="Maai · 间合"
-    titleBar={{ style: "hidden", controls: "app", height: 48 }}
+    titleBar={{ style: "hidden", controls: isMac ? "system" : "app", height: 48 }}
     defaultSize={{ width: 1360, height: 860 }}
     defaultPosition="center"
     minSize={{ width: 880, height: 600 }}
+    restoreBounds
   >
     {App}
   </Window>

@@ -1,9 +1,56 @@
 {
   "name": "Maai · 间合",
+  "localizedNames": {
+    "zh-Hans": "Maai · 间合",
+    "en": "Maai",
+    "ja": "Maai · 間合"
+  },
   "id": "com.maai.reader",
   "version": "0.2.0",
   "build": 1,
   "icon": "assets/logo.png",
+  "singleInstance": true,
+  "schemes": ["maai"],
+  "fileTypes": [
+    {
+      "name": "Comic Archive",
+      "extensions": ["cbz", "zip", "cbr", "rar", "cb7", "7z", "epub", "mobi", "azw3", "pdf"],
+      "mimeTypes": [
+        "application/vnd.comicbook+zip",
+        "application/zip",
+        "application/vnd.comicbook-rar",
+        "application/x-rar-compressed",
+        "application/x-7z-compressed",
+        "application/epub+zip",
+        "application/pdf",
+        "application/octet-stream"
+      ]
+    }
+  ],
+  "macos": {
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.books",
+      "NSLocalNetworkUsageDescription": "Maai uses your local network to discover and stream comics from desktop or NAS Maai servers.",
+      "NSBonjourServices": ["_maai._tcp"],
+      "NSAppTransportSecurity": {
+        "NSAllowsLocalNetworking": true,
+        "NSAllowsArbitraryLoads": true
+      }
+    },
+    "entitlements": {
+      "com.apple.security.network.client": true,
+      "com.apple.security.network.server": true
+    }
+  },
+  "android": {
+    "minSdk": 26,
+    "targetSdk": 36,
+    "usesCleartextTraffic": true,
+    "permissions": [
+      "ACCESS_WIFI_STATE",
+      "CHANGE_WIFI_MULTICAST_STATE"
+    ]
+  },
   "dependencies": {
     "maai-native": {
       "path": "ext/maai-native"

@@ -1,16 +1,19 @@
 import { signal, View } from "nsh";
 import { focusRingStyle, MOTION_INTERACTIVE, type ThemeTokens } from "./theme";
 import { MaaiIcon } from "./Icons";
+import { isMac, isMobile } from "./platform";
 
 /**
  * Native-hit-tested window controls (`desktop={{ windowControl }}`) rendered in-flow
  * inside `<TitleBar>`, guaranteeing crisp contrast in both Light Washi and Darkroom HUD
  * and preventing sibling toolbar controls from ever overlapping caption buttons on resize.
+ * On macOS (native traffic lights) and mobile (Android/iOS), this renders nothing.
  */
 export function WindowControls(props: {
   theme: () => ThemeTokens;
   darkroom?: boolean;
 }) {
+  if (isMac || isMobile) return null;
   const t = () => props.theme();
   const minHovered = signal(false);
   const maxHovered = signal(false);

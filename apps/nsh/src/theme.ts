@@ -1,9 +1,11 @@
-import type { ViewStyle } from "nsh";
+import { platform, type ViewStyle } from "nsh";
 import type { PaletteId } from "./types";
 import type { MessageKey } from "./i18n";
 
 export const FONT_SANS =
-  '"Noto Sans SC", "Noto Sans JP", "PingFang SC", "Hiragino Sans", "Microsoft YaHei UI", "Yu Gothic UI", "Segoe UI", sans-serif';
+  platform.os === "macos"
+    ? '"-apple-system", "PingFang SC", "Hiragino Sans", "Noto Sans SC", "Noto Sans JP", sans-serif'
+    : '"Noto Sans SC", "Noto Sans JP", "PingFang SC", "Hiragino Sans", "Microsoft YaHei UI", "Yu Gothic UI", "Segoe UI", sans-serif';
 export const TABULAR_NUMS: ["tabular-nums"] = ["tabular-nums"];
 export const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)" as const;
 

@@ -10,7 +10,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.97%2B-1c1917?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-NSH%20Native-c04832?style=flat-square)](https://nsh.dev)
-[![Platform](https://img.shields.io/badge/Platform-Windows-2f5d62?style=flat-square)](apps/nsh)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Android-2f5d62?style=flat-square)](apps/nsh)
 [![i18n](https://img.shields.io/badge/i18n-%E4%B8%AD%E6%96%87%20%C2%B7%20EN%20%C2%B7%20%E6%97%A5%E6%9C%AC%E8%AA%9E-4a5568?style=flat-square)](apps/nsh/src/i18n.ts)
 [![License](https://img.shields.io/badge/License-GPL--3.0--or--later-3b3632?style=flat-square)](Cargo.toml)
 
@@ -62,7 +62,7 @@
 | --- | --- | --- |
 | **共有コアエンジン** | [`crates/maai-core`](crates/maai-core) | 純 Rust：並列アーカイブ読み込み、`zune-jpeg` + `fast_image_resize` Lanczos3、`rayon` 並列 USM、`moka` 多層キャッシュ、SQLite WAL、ComicInfo / Bangumi / AniList、WebDAV / SMB / LAN クライアント |
 | **LAN / NAS サーバー** | [`crates/maai-server`](crates/maai-server) | `axum` HTTP サーバー + `mdns-sd` 自動検出 + トークン認証 + ゼロコピー `Bytes` 画像配信 + WebDAV/SMB プロキシ + 端末間進捗同期 |
-| **ネイティブクライアント（主力）** | [`apps/nsh`](apps/nsh) | **NSH ネイティブシェル + Rust `maai-native` 拡張**：Windows デスクトップ版が利用可能。Android 版も本モジュールで統合ビルド予定（[`docs/ANDROID_TODO.md`](docs/ANDROID_TODO.md) 参照） |
+| **ネイティブクライアント（主力）** | [`apps/nsh`](apps/nsh) | **NSH 統合ネイティブシェル + Rust `maai-native` 拡張**：Windows・macOS（AppKit トラフィックライト・メニューバー・トラックパッドピンチ）・Android（モバイル下部タブ・タッチジェスチャー・SAF 取り込み）を単一コードベースで提供（[`docs/ANDROID_TODO.md`](docs/ANDROID_TODO.md) 参照） |
 | **NAS Docker 配備** | [`deploy/docker`](deploy/docker) | 軽量な独立版 `maai-server` イメージと `docker-compose.yml` |
 | **旧 Android プロトタイプ** | `apps/android` · `crates/maai-ffi` | 初期の Kotlin/Compose + UniFFI 試作版。`apps/nsh` による Android 統合後にアーカイブ予定 |
 
@@ -70,26 +70,29 @@
 
 ## クイックスタート
 
-### 1. デスクトップ版の実行・パッケージング（`apps/nsh`）
+### 1. ネイティブクライアントの実行・パッケージング（Windows / macOS / Android、`apps/nsh`）
 
 > **Rust `1.97+`** ツールチェーンと **[nsh](https://nsh.dev)** CLI が必要です。
 
 ```powershell
+# Windows (PowerShell)
 cd apps/nsh
-
-# 型チェックおよび Rust ネイティブ拡張の検証
 $env:RUSTUP_TOOLCHAIN = "1.97.0"
 nsh check
-
-# 開発モードで起動（ホットリロード対応）
 nsh run
-
-# Windows ポータブル版と ZIP をビルド（出力先：apps/nsh/.nsh/out）
 nsh package --target windows
 ```
 
+```bash
+# macOS (AppKit · arm64 / x86_64 / universal)
+./scripts/package-macos.sh --arch arm64 --sign "-" --dmg
+
+# Android (APK / AAB・Android SDK 36 + NDK + aarch64-linux-android ターゲットが必要)
+./scripts/package-android.sh --abi arm64-v8a --format apk
+```
+
 > [!TIP]
-> **Windows での PDF 対応**：PDF 描画には `runtime/win-x64/pdfium.dll` を使用します。ポータブル配布時は実行ファイルと同じフォルダー、または `%LOCALAPPDATA%\MaaiReader\bin\pdfium.dll` に配置してください。
+> **クロスプラットフォーム PDF 対応**：`maai-core` は PDFium を動的ロードします（Windows `pdfium.dll`、macOS `libpdfium.dylib`、Android `libpdfium.so`）。Windows では実行ファイルと同階層または `%LOCALAPPDATA%\MaaiReader\bin\` に配置し、macOS では `scripts/package-macos.sh` が `runtime/macos-*/libpdfium.dylib` を `.app/Contents/Frameworks/` に自動同梱します。
 
 ### 2. 独立版 LAN / NAS サーバーの起動
 
