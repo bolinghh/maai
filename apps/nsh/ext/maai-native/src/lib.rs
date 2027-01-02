@@ -1547,15 +1547,18 @@ fn dispatch(action: &str, payload_json: &str) -> Result<String, String> {
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {
-                return Err(loc(
+                Err(loc(
                     &st,
                     "移动端不支持打开系统文件管理器定位",
                     "Revealing local files is not supported on mobile",
                     "モバイルではファイル場所の表示に対応していません",
                 )
-                .into());
+                .into())
             }
-            to_json(json!({ "ok": true }))
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                to_json(json!({ "ok": true }))
+            }
         }
 
         "add_watched_folder_path" => {

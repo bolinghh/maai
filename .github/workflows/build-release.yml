@@ -2,6 +2,16 @@ name: Build Cross-Platform Packages (Windows, macOS, Android)
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: "Target platform(s) to build"
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - macos
+          - android
   push:
     tags:
       - "v*"
@@ -13,6 +23,7 @@ env:
 jobs:
   windows:
     name: Windows (x64)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +61,7 @@ jobs:
 
   macos:
     name: macOS (Apple Silicon)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -87,6 +99,7 @@ jobs:
 
   android:
     name: Android (arm64-v8a APK)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
