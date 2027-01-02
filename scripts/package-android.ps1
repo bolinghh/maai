@@ -6,7 +6,7 @@
 #   - JDK 17+
 #
 # Usage:
-#   .\scripts\package-android.ps1 [-Abi arm64-v8a] [-Format apk|aab] [-Run] [-Keystore path]
+#   .\scripts\package-android.ps1 [-Abi arm64-v8a] [-Format apk|aab] [-Keystore path] [-KeyAlias alias] [-Run]
 
 param(
     [string]$Abi = "arm64-v8a",
@@ -14,6 +14,7 @@ param(
     [string]$Format = "apk",
     [switch]$Run,
     [string]$Keystore = "",
+    [string]$KeyAlias = "",
     [string]$Device = ""
 )
 
@@ -43,6 +44,9 @@ try {
     $argsList = @("package", "--target", "android", "--abi", $Abi, "--format", $Format)
     if ($Keystore) {
         $argsList += @("--keystore", $Keystore)
+    }
+    if ($KeyAlias) {
+        $argsList += @("--key-alias", $KeyAlias)
     }
     if ($Run) {
         $argsList += "--run"

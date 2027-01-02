@@ -16,6 +16,9 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
 env:
   RUSTUP_TOOLCHAIN: "1.97.0"
   NSH_VERSION: "v0.12.0"
@@ -27,6 +30,17 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve version tag
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $ver = $env:GITHUB_REF_NAME
+          } else {
+            $nshJson = Get-Content "apps\nsh\nsh.json" -Raw | ConvertFrom-Json
+            $ver = "v$($nshJson.version)"
+          }
+          "VERSION_TAG=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -40,24 +54,31 @@ jobs:
           irm https://nsh.dev/install.ps1 | iex
           "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Check & package Windows
+      - name: Check & package Windows (with pdfium.dll inside ZIP)
         shell: pwsh
         working-directory: apps/nsh
         run: |
           nsh --version
           nsh check
           nsh package --target windows
-          if (Test-Path "..\..\runtime\win-x64\pdfium.dll") {
-            Get-ChildItem ".nsh\out" -Directory | ForEach-Object {
-              Copy-Item "..\..\runtime\win-x64\pdfium.dll" $_.FullName -Force
-            }
+          $outDir = Get-ChildItem ".nsh\out" -Directory | Select-Object -First 1
+          if (-not $outDir) { throw "Packaged Windows directory not found in .nsh\out" }
+          $pdfium = Resolve-Path "..\..\runtime\win-x64\pdfium.dll" -ErrorAction SilentlyContinue
+          if ($pdfium) {
+            Copy-Item $pdfium.Path $outDir.FullName -Force
+            Write-Host "Bundled pdfium.dll into $($outDir.FullName)"
           }
+          New-Item -ItemType Directory -Force ".nsh\release" | Out-Null
+          $zipPath = ".nsh\release\Maai-$($env:VERSION_TAG)-windows-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path $outDir.FullName -DestinationPath $zipPath -CompressionLevel Optimal
+          Write-Host "Created release archive: $zipPath"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: maai-windows-x64
-          path: apps/nsh/.nsh/out/*.zip
+          path: apps/nsh/.nsh/release/Maai-*-windows-x64.zip
 
   macos:
     name: macOS (Apple Silicon)
@@ -65,6 +86,15 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve version tag
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VER="$GITHUB_REF_NAME"
+          else
+            VER="v$(python3 -c 'import json; print(json.load(open("apps/nsh/nsh.json"))["version"])')"
+          fi
+          echo "VERSION_TAG=$VER" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -86,16 +116,21 @@ jobs:
           mv /tmp/lib/libpdfium.dylib runtime/macos-arm64/libpdfium.dylib
 
       - name: Check & package macOS (.app & .dmg)
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
         run: |
           nsh --version
+          SIGN_ID="${MACOS_SIGN_IDENTITY:--}"
           chmod +x scripts/package-macos.sh
-          ./scripts/package-macos.sh --arch arm64 --sign "-" --dmg
+          ./scripts/package-macos.sh --arch arm64 --sign "$SIGN_ID" --dmg
+          mkdir -p apps/nsh/.nsh/release
+          cp -f apps/nsh/.nsh/out/Maai-macos-arm64.dmg "apps/nsh/.nsh/release/Maai-${VERSION_TAG}-macos-arm64.dmg"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: maai-macos-arm64
-          path: apps/nsh/.nsh/out/*.dmg
+          path: apps/nsh/.nsh/release/Maai-*-macos-arm64.dmg
 
   android:
     name: Android (arm64-v8a APK)
@@ -103,6 +138,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve version tag
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VER="$GITHUB_REF_NAME"
+          else
+            VER="v$(python3 -c 'import json; print(json.load(open("apps/nsh/nsh.json"))["version"])')"
+          fi
+          echo "VERSION_TAG=$VER" >> "$GITHUB_ENV"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -138,14 +182,93 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
 
-      - name: Check & package Android APK
+      - name: Check & package Android APK (release keystore if configured)
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           nsh --version
           chmod +x scripts/package-android.sh
-          ./scripts/package-android.sh --abi arm64-v8a --format apk
+          PKG_ARGS=(--abi arm64-v8a --format apk)
+          if [[ -n "$ANDROID_KEYSTORE_B64" ]]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/maai-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+            PKG_ARGS+=(--keystore "$KEYSTORE_FILE")
+            if [[ -n "$ANDROID_KEY_ALIAS" ]]; then
+              PKG_ARGS+=(--key-alias "$ANDROID_KEY_ALIAS")
+            fi
+            echo "Signing Android APK with configured release keystore."
+          else
+            echo "::warning::ANDROID_KEYSTORE_B64 secret is not set; signing APK with ephemeral debug keystore (future releases will require uninstalling before upgrading)."
+          fi
+          ./scripts/package-android.sh "${PKG_ARGS[@]}"
+          mkdir -p apps/nsh/.nsh/release
+          APK_SRC="$(find apps/nsh/.nsh/out -maxdepth 1 -name '*.apk' | head -n 1)"
+          if [[ -z "$APK_SRC" ]]; then
+            echo "ERROR: APK not found in apps/nsh/.nsh/out" >&2
+            exit 1
+          fi
+          cp -f "$APK_SRC" "apps/nsh/.nsh/release/Maai-${VERSION_TAG}-android-arm64.apk"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/maai-release.jks"
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: maai-android-arm64
-          path: apps/nsh/.nsh/out/*.apk
+          path: apps/nsh/.nsh/release/Maai-*-android-arm64.apk
+
+  release:
+    name: Publish GitHub Release
+    needs: [windows, macos, android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          ls -la
+          sha256sum Maai-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          cat > release-notes.md <<'EOF'
+          ## Maai · 间合 Cross-Platform Release
+
+          ### 下载与安装说明 / Installation Notes
+
+          - **Windows (x64)** (`Maai-*-windows-x64.zip`)：免安装绿色版，已内置 `pdfium.dll`（开箱支持 PDF 漫画），解压后直接运行即可。
+          - **macOS (Apple Silicon)** (`Maai-*-macos-arm64.dmg`)：已内置 `libpdfium.dylib`。由于当前采用 Ad-hoc 本地签名（未经过 Apple 公证），首次拖入「应用程序」打开若提示「已损坏」或「无法验证开发者」，请在终端执行一次以下命令解除隔离：
+            ```bash
+            xattr -cr "/Applications/Maai · 间合.app"
+            ```
+          - **Android (arm64-v8a)** (`Maai-*-android-arm64.apk`)：支持 Android 8.0 (API 26)+，直接侧载安装。
+
+          ---
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Maai · 间合 $TAG" \
+              --notes-file release-notes.md \
+              --generate-notes
+          fi
