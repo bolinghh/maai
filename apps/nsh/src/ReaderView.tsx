@@ -1164,7 +1164,10 @@ export function ReaderView(props: ReaderViewProps) {
     props.onToast(tr("reader.autoScrollSpeed", { speed: next.toFixed(1) }));
   };
 
-  // Global keyboard shortcuts
+  // Capture WindowRef during render (NSH forbids calling currentWindow() inside event handlers)
+  const activeWin = hasDesktopApis ? currentWindow() : null;
+
+  // Global keyboard shortcuts (note: F11 is natively reserved by NSH to toggle fullscreen)
   const unbinds = [
     keymap.bind("right", () => (rtl() ? prevPage(true) : nextPage(true)), { when: "notEditing", overFocused: "pointer" }),
     keymap.bind("left", () => (rtl() ? nextPage(true) : prevPage(true)), { when: "notEditing", overFocused: "pointer" }),
@@ -1224,23 +1227,13 @@ export function ReaderView(props: ReaderViewProps) {
       { when: "notEditing" }
     ),
     keymap.bind("shift+/", () => shortcutsOpen.set(!shortcutsOpen()), { when: "notEditing" }),
-    ...(hasDesktopApis
+    ...(activeWin
       ? [
           keymap.bind(
             "f",
             () => {
-              const win = currentWindow();
-              const isFull = win.state()?.mode === "fullScreen";
-              win.setMode(isFull ? "normal" : "fullScreen");
-            },
-            { when: "notEditing" }
-          ),
-          keymap.bind(
-            "f11",
-            () => {
-              const win = currentWindow();
-              const isFull = win.state()?.mode === "fullScreen";
-              win.setMode(isFull ? "normal" : "fullScreen");
+              const isFull = activeWin.state()?.mode === "fullScreen";
+              activeWin.setMode(isFull ? "normal" : "fullScreen");
             },
             { when: "notEditing" }
           ),
