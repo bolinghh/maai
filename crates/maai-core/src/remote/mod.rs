@@ -8,19 +8,22 @@ pub mod webdav;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum RemoteSourceConfig {
     /// Connects to a Maai Windows Desktop (one-click LAN share) or NAS Docker `maai-server`.
     MaaiServer {
         id: String,
         name: String,
+        #[serde(alias = "base_url")]
         base_url: String,
+        #[serde(default)]
         token: String,
     },
     /// Zero-setup WebDAV (Synology / fnOS / Nextcloud / Alist / OpenList).
     WebDav {
         id: String,
         name: String,
+        #[serde(alias = "base_url")]
         base_url: String,
         username: Option<String>,
         password: Option<String>,
@@ -33,6 +36,7 @@ pub enum RemoteSourceConfig {
         share: String,
         username: Option<String>,
         password: Option<String>,
+        #[serde(alias = "base_path", default)]
         base_path: String,
     },
 }

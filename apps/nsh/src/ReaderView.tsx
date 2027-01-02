@@ -2966,13 +2966,13 @@ export function ReaderView(props: ReaderViewProps) {
         </View>
       </If>
 
-      {/* ==================== RIGHT SLIDE-OVER SETTINGS DRAWER (BELOW 48px TOP BAR) ==================== */}
+      {/* ==================== RIGHT SLIDE-OVER SETTINGS DRAWER (BELOW TOP BAR) ==================== */}
       <If when={drawer() === "settings"}>
         <View
           onPress={() => drawer.set("none")}
           style={{
             position: "absolute",
-            top: 48,
+            top: isMobile ? 52 + safeArea().top : 48,
             left: 0,
             right: 0,
             bottom: 0,
@@ -2984,8 +2984,10 @@ export function ReaderView(props: ReaderViewProps) {
           <View
             onPress={() => {}}
             style={{
-              width: 368,
+              width: "100%",
+              maxWidth: 368,
               height: "100%",
+              paddingBottom: isMobile ? safeArea().bottom : 0,
               backgroundColor: t().surface1,
               borderLeftWidth: 1,
               borderColor: t().borderStrong,
@@ -3314,13 +3316,13 @@ export function ReaderView(props: ReaderViewProps) {
         </View>
       </If>
 
-      {/* ==================== RIGHT THUMBNAILS DRAWER (BELOW 48px TOP BAR) ==================== */}
+      {/* ==================== RIGHT THUMBNAILS DRAWER (BELOW TOP BAR) ==================== */}
       <If when={drawer() === "thumbs"}>
         <View
           onPress={() => drawer.set("none")}
           style={{
             position: "absolute",
-            top: 48,
+            top: isMobile ? 52 + safeArea().top : 48,
             left: 0,
             right: 0,
             bottom: 0,
@@ -3332,8 +3334,10 @@ export function ReaderView(props: ReaderViewProps) {
           <View
             onPress={() => {}}
             style={{
-              width: 348,
+              width: "100%",
+              maxWidth: 348,
               height: "100%",
+              paddingBottom: isMobile ? safeArea().bottom : 0,
               backgroundColor: t().surface1,
               borderLeftWidth: 1,
               borderColor: t().borderStrong,
@@ -3434,13 +3438,13 @@ export function ReaderView(props: ReaderViewProps) {
         </View>
       </If>
 
-      {/* ==================== RIGHT BOOKMARKS DRAWER (BELOW 48px TOP BAR) ==================== */}
+      {/* ==================== RIGHT BOOKMARKS DRAWER (BELOW TOP BAR) ==================== */}
       <If when={drawer() === "bookmarks"}>
         <View
           onPress={() => drawer.set("none")}
           style={{
             position: "absolute",
-            top: 48,
+            top: isMobile ? 52 + safeArea().top : 48,
             left: 0,
             right: 0,
             bottom: 0,
@@ -3452,8 +3456,10 @@ export function ReaderView(props: ReaderViewProps) {
           <View
             onPress={() => {}}
             style={{
-              width: 348,
+              width: "100%",
+              maxWidth: 348,
               height: "100%",
+              paddingBottom: isMobile ? safeArea().bottom : 0,
               backgroundColor: t().surface1,
               borderLeftWidth: 1,
               borderColor: t().borderStrong,

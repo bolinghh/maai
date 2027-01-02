@@ -2065,7 +2065,7 @@ export function LibraryView(props: LibraryViewProps) {
                       value={newRemoteShare()}
                       onChange={(e) => newRemoteShare.set(e.value)}
                       placeholder={tr("lib.remote.sharePlaceholder")}
-                      style={inputStyle(t(), 1)}
+                      style={inputStyle(t(), props.isCompact() ? undefined : 1)}
                     />
                   </If>
                   <If when={newRemoteKind() !== "maaiServer"}>
@@ -2073,7 +2073,7 @@ export function LibraryView(props: LibraryViewProps) {
                       value={newRemoteUser()}
                       onChange={(e) => newRemoteUser.set(e.value)}
                       placeholder={tr("lib.remote.userPlaceholder")}
-                      style={inputStyle(t(), 1)}
+                      style={inputStyle(t(), props.isCompact() ? undefined : 1)}
                     />
                   </If>
                   <Input
@@ -2085,7 +2085,7 @@ export function LibraryView(props: LibraryViewProps) {
                         ? tr("lib.remote.tokenPlaceholder")
                         : tr("lib.remote.passPlaceholder")
                     }
-                    style={inputStyle(t(), 1)}
+                    style={inputStyle(t(), props.isCompact() ? undefined : 1)}
                   />
                   <ActionBtn theme={t} accent icon="plus" label={tr("lib.remote.addBtn")} onPress={() => void addRemote()} />
                 </View>
@@ -2103,19 +2103,19 @@ export function LibraryView(props: LibraryViewProps) {
                           borderWidth: 1,
                           borderColor: activeRemoteId() === r().id ? t().accent : t().borderHairline,
                           padding: 16,
-                          flexDirection: "row",
-                          alignItems: "center",
+                          flexDirection: props.isCompact() ? "column" : "row",
+                          alignItems: props.isCompact() ? "stretch" : "center",
                           justifyContent: "space-between",
                           gap: 12,
                         }}
                       >
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: props.isCompact() ? undefined : 1, minWidth: 0 }}>
                           <MaaiIcon
                             name="globe"
                             size={16}
                             color={activeRemoteId() === r().id ? t().accentText : t().textMuted}
                           />
-                          <View style={{ gap: 2, flex: 1 }}>
+                          <View style={{ gap: 2, flex: 1, minWidth: 0 }}>
                             <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
                               {r().name}
                             </Text>
@@ -2137,7 +2137,7 @@ export function LibraryView(props: LibraryViewProps) {
                             </Text>
                           </View>
                         </View>
-                        <View style={{ flexDirection: "row", gap: 8 }}>
+                        <View style={{ flexDirection: "row", justifyContent: props.isCompact() ? "flex-end" : "flex-start", gap: 8 }}>
                           <ActionBtn theme={t} icon="folder-open" label={tr("lib.remote.browse")} onPress={() => void browseRemote(r().id, "")} />
                           <ActionBtn
                             theme={t}
@@ -2881,7 +2881,7 @@ export function LibraryView(props: LibraryViewProps) {
             </View>
 
             <Scroll style={{ flex: 1 }}>
-              <View style={{ padding: 20, gap: 24 }}>
+              <View style={{ padding: props.isCompact() ? 16 : 20, gap: props.isCompact() ? 20 : 24 }}>
                 {/* Interface Language Switcher (zh-CN / en / ja) */}
                 <View style={{ gap: 8 }}>
                   <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
@@ -2889,22 +2889,30 @@ export function LibraryView(props: LibraryViewProps) {
                   </Text>
                   <View
                     style={{
-                      padding: 16,
+                      padding: props.isCompact() ? 14 : 16,
                       borderRadius: 12,
                       backgroundColor: t().surface2,
-                      flexDirection: "row",
-                      alignItems: "center",
+                      flexDirection: props.isCompact() ? "column" : "row",
+                      alignItems: props.isCompact() ? "stretch" : "center",
                       justifyContent: "space-between",
                       gap: 12,
                     }}
                   >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 12,
+                        flex: props.isCompact() ? undefined : 1,
+                        minWidth: 0,
+                      }}
+                    >
                       <MaaiIcon name="globe" size={16} color={t().textSecondary} />
-                      <View style={{ gap: 2, flex: 1 }}>
+                      <View style={{ gap: 2, flex: 1, minWidth: 0 }}>
                         <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
                           {tr("settings.language.title")}
                         </Text>
-                        <Text style={{ fontSize: 12, color: t().textSecondary, fontFamily: FONT_SANS }}>
+                        <Text style={{ fontSize: 12, lineHeight: 17, color: t().textSecondary, fontFamily: FONT_SANS }}>
                           {tr("settings.language.desc")}
                         </Text>
                       </View>
@@ -2914,7 +2922,7 @@ export function LibraryView(props: LibraryViewProps) {
                         flexDirection: "row",
                         padding: 4,
                         borderRadius: 8,
-                        backgroundColor: t().surface1,
+                        backgroundColor: t().surface3,
                         borderWidth: 1,
                         borderColor: t().borderHairline,
                         gap: 2,
@@ -2925,6 +2933,7 @@ export function LibraryView(props: LibraryViewProps) {
                         {(opt) => (
                           <SegBtn
                             theme={t}
+                            fill={props.isCompact()}
                             label={opt().nativeName}
                             active={appLocale() === opt().code}
                             onPress={() => applyAppLocale(opt().code, true)}
@@ -2942,18 +2951,26 @@ export function LibraryView(props: LibraryViewProps) {
                   </Text>
                   <View
                     style={{
-                      padding: 16,
+                      padding: props.isCompact() ? 14 : 16,
                       borderRadius: 12,
                       backgroundColor: t().surface2,
-                      flexDirection: "row",
-                      alignItems: "center",
+                      flexDirection: props.isCompact() ? "column" : "row",
+                      alignItems: props.isCompact() ? "stretch" : "center",
                       justifyContent: "space-between",
                       gap: 12,
                     }}
                   >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 12,
+                        flex: props.isCompact() ? undefined : 1,
+                        minWidth: 0,
+                      }}
+                    >
                       <MaaiIcon name={t().dark ? "moon" : "sun"} size={16} color={t().textSecondary} />
-                      <View style={{ gap: 2, flex: 1 }}>
+                      <View style={{ gap: 2, flex: 1, minWidth: 0 }}>
                         <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
                           {props.themeMode() === "system"
                             ? tr("settings.theme.system")
@@ -2961,7 +2978,7 @@ export function LibraryView(props: LibraryViewProps) {
                             ? tr("settings.theme.dark")
                             : tr("settings.theme.light")}
                         </Text>
-                        <Text style={{ fontSize: 12, color: t().textSecondary, fontFamily: FONT_SANS }}>
+                        <Text style={{ fontSize: 12, lineHeight: 17, color: t().textSecondary, fontFamily: FONT_SANS }}>
                           {tr("settings.theme.desc")}
                         </Text>
                       </View>
@@ -2971,7 +2988,7 @@ export function LibraryView(props: LibraryViewProps) {
                         flexDirection: "row",
                         padding: 4,
                         borderRadius: 8,
-                        backgroundColor: t().surface1,
+                        backgroundColor: t().surface3,
                         borderWidth: 1,
                         borderColor: t().borderHairline,
                         gap: 2,
@@ -2980,18 +2997,21 @@ export function LibraryView(props: LibraryViewProps) {
                     >
                       <SegBtn
                         theme={t}
+                        fill={props.isCompact()}
                         label={tr("settings.theme.modeSystem")}
                         active={props.themeMode() === "system"}
                         onPress={() => props.onSetTheme("system", t().palette)}
                       />
                       <SegBtn
                         theme={t}
+                        fill={props.isCompact()}
                         label={tr("settings.theme.modeLight")}
                         active={props.themeMode() === "light"}
                         onPress={() => props.onSetTheme("light", t().palette)}
                       />
                       <SegBtn
                         theme={t}
+                        fill={props.isCompact()}
                         label={tr("settings.theme.modeDark")}
                         active={props.themeMode() === "dark"}
                         onPress={() => props.onSetTheme("dark", t().palette)}
@@ -3000,16 +3020,17 @@ export function LibraryView(props: LibraryViewProps) {
                   </View>
                 </View>
 
-                {/* Color Palettes (flexible 2-column grid) */}
+                {/* Color Palettes (flexible 2-column grid on desktop, full-width stack on mobile) */}
                 <View style={{ gap: 8 }}>
                   <Text style={{ fontSize: 12, fontWeight: "500", color: t().textMuted, fontFamily: FONT_SANS }}>
                     {tr("settings.palette.section")}
                   </Text>
-                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
                     <Each of={PALETTES} key={(p) => p.id}>
                       {(pal) => (
                         <PaletteOptionCard
                           theme={t}
+                          fullWidth={props.isCompact()}
                           label={tr(pal().labelKey)}
                           subtitle={tr(pal().subtitleKey)}
                           swatch={t().dark ? pal().swatchDark : pal().swatchLight}
@@ -3093,7 +3114,7 @@ export function LibraryView(props: LibraryViewProps) {
                   </Text>
                   <View
                     style={{
-                      padding: 16,
+                      padding: props.isCompact() ? 14 : 16,
                       borderRadius: 12,
                       backgroundColor: t().surface2,
                       flexDirection: "row",
@@ -3102,9 +3123,9 @@ export function LibraryView(props: LibraryViewProps) {
                       gap: 12,
                     }}
                   >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
                       <MaaiIcon name="wifi" size={16} color={props.lan().running ? t().success : t().textMuted} />
-                      <View style={{ gap: 2, flex: 1 }}>
+                      <View style={{ gap: 2, flex: 1, minWidth: 0 }}>
                         <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
                           {tr("settings.lan.title")}
                         </Text>
@@ -3165,14 +3186,21 @@ export function LibraryView(props: LibraryViewProps) {
                   </View>
                   <View
                     style={{
-                      padding: 16,
+                      padding: props.isCompact() ? 14 : 16,
                       borderRadius: 12,
                       backgroundColor: t().surface2,
                       gap: 12,
                     }}
                   >
-                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                      <View style={{ gap: 2, flex: 1 }}>
+                    <View
+                      style={{
+                        flexDirection: props.isCompact() ? "column" : "row",
+                        alignItems: props.isCompact() ? "flex-start" : "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <View style={{ gap: 2, flex: props.isCompact() ? undefined : 1, minWidth: 0 }}>
                         <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
                           {tr("settings.sync.title")}
                         </Text>
@@ -3201,28 +3229,28 @@ export function LibraryView(props: LibraryViewProps) {
                       value={syncUrl()}
                       onChange={(e) => syncUrl.set(e.value)}
                       placeholder={tr("settings.sync.urlPlaceholder")}
-                      style={inputStyle(t(), 1)}
+                      style={inputStyle(t())}
                     />
-                    <View style={{ flexDirection: "row", gap: 8 }}>
+                    <View style={{ flexDirection: props.isCompact() ? "column" : "row", gap: 8 }}>
                       <Input
                         value={syncUser()}
                         onChange={(e) => syncUser.set(e.value)}
                         placeholder={tr("settings.sync.userPlaceholder")}
-                        style={inputStyle(t(), 1)}
+                        style={inputStyle(t(), props.isCompact() ? undefined : 1)}
                       />
                       <Input
                         masked
                         value={syncPass()}
                         onChange={(e) => syncPass.set(e.value)}
                         placeholder={tr("settings.sync.passPlaceholder")}
-                        style={inputStyle(t(), 1)}
+                        style={inputStyle(t(), props.isCompact() ? undefined : 1)}
                       />
                     </View>
                     <Input
                       value={syncPath()}
                       onChange={(e) => syncPath.set(e.value)}
                       placeholder={tr("settings.sync.pathPlaceholder")}
-                      style={inputStyle(t(), 1)}
+                      style={inputStyle(t())}
                     />
 
                     <View
@@ -3336,7 +3364,9 @@ export function LibraryView(props: LibraryViewProps) {
             backgroundColor: t().scrim,
             alignItems: "center",
             justifyContent: "center",
-            padding: 24,
+            padding: props.isCompact() ? 10 : 24,
+            paddingTop: props.isCompact() ? Math.max(12, safeArea().top + 8) : 24,
+            paddingBottom: props.isCompact() ? Math.max(12, safeArea().bottom + 8) : 24,
           }}
         >
           <View
@@ -3344,13 +3374,14 @@ export function LibraryView(props: LibraryViewProps) {
             style={{
               width: "100%",
               maxWidth: 540,
+              maxHeight: "100%",
               borderRadius: 16,
               backgroundColor: t().surface1,
               borderWidth: 1,
               borderColor: t().borderStrong,
               boxShadow: t().shadowOverlay,
-              padding: 20,
-              gap: 20,
+              padding: props.isCompact() ? 16 : 20,
+              gap: props.isCompact() ? 16 : 20,
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
@@ -3404,7 +3435,14 @@ export function LibraryView(props: LibraryViewProps) {
                   }}
                 />
               </View>
-              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+              <View
+                style={{
+                  flexDirection: props.isCompact() ? "column" : "row",
+                  justifyContent: "space-between",
+                  alignItems: props.isCompact() ? "flex-start" : "center",
+                  gap: 4,
+                }}
+              >
                 <Text
                   style={{
                     fontSize: 12,
@@ -3436,11 +3474,11 @@ export function LibraryView(props: LibraryViewProps) {
             </View>
 
             {/* 4 Compact Neutral Stat Cards (tabular figures, quiet textPrimary) */}
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              <StatBox theme={t} label={tr("stats.totalBooks")} value={`${counts().all}`} />
-              <StatBox theme={t} label={tr("stats.totalSeries")} value={`${allSeriesCount()}`} />
-              <StatBox theme={t} label={tr("stats.completed")} value={`${counts().completed}`} />
-              <StatBox theme={t} label={tr("stats.favorites")} value={`${counts().favorite}`} />
+            <View style={{ flexDirection: "row", flexWrap: props.isCompact() ? "wrap" : "nowrap", gap: 8 }}>
+              <StatBox theme={t} compact={props.isCompact()} label={tr("stats.totalBooks")} value={`${counts().all}`} />
+              <StatBox theme={t} compact={props.isCompact()} label={tr("stats.totalSeries")} value={`${allSeriesCount()}`} />
+              <StatBox theme={t} compact={props.isCompact()} label={tr("stats.completed")} value={`${counts().completed}`} />
+              <StatBox theme={t} compact={props.isCompact()} label={tr("stats.favorites")} value={`${counts().favorite}`} />
             </View>
 
             {/* Format Distribution Ranked List with Thin Bars */}
@@ -3522,7 +3560,9 @@ export function LibraryView(props: LibraryViewProps) {
             backgroundColor: t().scrim,
             alignItems: "center",
             justifyContent: "center",
-            padding: 24,
+            padding: props.isCompact() ? 12 : 24,
+            paddingTop: props.isCompact() ? Math.max(12, safeArea().top + 8) : 24,
+            paddingBottom: props.isCompact() ? Math.max(12, safeArea().bottom + 8) : 24,
           }}
         >
           <View
@@ -3596,7 +3636,9 @@ export function LibraryView(props: LibraryViewProps) {
               backgroundColor: t().scrim,
               alignItems: "center",
               justifyContent: "center",
-              padding: 24,
+              padding: props.isCompact() ? 10 : 24,
+              paddingTop: props.isCompact() ? Math.max(12, safeArea().top + 8) : 24,
+              paddingBottom: props.isCompact() ? Math.max(12, safeArea().bottom + 8) : 24,
             }}
           >
             <View
@@ -3604,7 +3646,7 @@ export function LibraryView(props: LibraryViewProps) {
               style={{
                 width: "100%",
                 maxWidth: 820,
-                height: 600,
+                height: props.isCompact() ? "100%" : 600,
                 borderRadius: 16,
                 backgroundColor: t().surface1,
                 borderWidth: 1,
@@ -3615,10 +3657,10 @@ export function LibraryView(props: LibraryViewProps) {
             >
               <View
                 style={{
-                  paddingLeft: 20,
-                  paddingRight: 20,
-                  paddingTop: 16,
-                  paddingBottom: 16,
+                  paddingLeft: props.isCompact() ? 16 : 20,
+                  paddingRight: props.isCompact() ? 16 : 20,
+                  paddingTop: 14,
+                  paddingBottom: 14,
                   borderBottomWidth: 1,
                   borderColor: t().borderHairline,
                   flexDirection: "row",
@@ -3627,8 +3669,17 @@ export function LibraryView(props: LibraryViewProps) {
                   gap: 12,
                 }}
               >
-                <View style={{ flex: 1, gap: 4 }}>
-                  <Text style={{ fontSize: 18, fontWeight: "600", color: t().textPrimary, fontFamily: FONT_SANS }}>
+                <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                  <Text
+                    style={{
+                      fontSize: props.isCompact() ? 16 : 18,
+                      fontWeight: "600",
+                      color: t().textPrimary,
+                      fontFamily: FONT_SANS,
+                      numberOfLines: 1,
+                      textOverflow: "ellipsis",
+                    }}
+                  >
                     {sg().name}
                   </Text>
                   <Text
@@ -3642,9 +3693,10 @@ export function LibraryView(props: LibraryViewProps) {
                     {tr("series.summary", { total: sg().books.length, done: sg().completedCount })}
                   </Text>
                 </View>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
                   <ActionBtn
                     theme={t}
+                    compact={props.isCompact()}
                     accent
                     icon="book-open"
                     label={tr("lib.menu.continueReading")}
@@ -3659,14 +3711,14 @@ export function LibraryView(props: LibraryViewProps) {
               </View>
 
               <Scroll style={{ flex: 1 }}>
-                <View style={{ padding: 20, flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
+                <View style={{ padding: props.isCompact() ? 14 : 20, flexDirection: "row", flexWrap: "wrap", gap: props.isCompact() ? 12 : 16 }}>
                   <Each of={sg().books} key={(b) => b.id}>
                     {(vol) => (
                       <PosterCardWithMenu
                         theme={t}
                         menuPopupStyle={menuPopupStyle}
                         baseUrl={props.localBaseUrl}
-                        cardWidth={156}
+                        cardWidth={props.isCompact() ? Math.max(120, Math.floor((Math.max(300, shelfContainerW()) - 62) / 2)) : 156}
                         title={vol().title}
                         subtitle={vol().format.toUpperCase()}
                         format={vol().format.toUpperCase()}
@@ -3722,7 +3774,9 @@ export function LibraryView(props: LibraryViewProps) {
               backgroundColor: t().scrim,
               alignItems: "center",
               justifyContent: "center",
-              padding: 24,
+              padding: props.isCompact() ? 10 : 24,
+              paddingTop: props.isCompact() ? Math.max(12, safeArea().top + 8) : 24,
+              paddingBottom: props.isCompact() ? Math.max(12, safeArea().bottom + 8) : 24,
             }}
           >
             <View
@@ -3730,7 +3784,7 @@ export function LibraryView(props: LibraryViewProps) {
               style={{
                 width: "100%",
                 maxWidth: 660,
-                height: 640,
+                height: props.isCompact() ? "100%" : 640,
                 borderRadius: 16,
                 backgroundColor: t().surface1,
                 borderWidth: 1,
@@ -3741,10 +3795,10 @@ export function LibraryView(props: LibraryViewProps) {
             >
               <View
                 style={{
-                  paddingLeft: 20,
-                  paddingRight: 20,
-                  paddingTop: 16,
-                  paddingBottom: 16,
+                  paddingLeft: props.isCompact() ? 16 : 20,
+                  paddingRight: props.isCompact() ? 16 : 20,
+                  paddingTop: 14,
+                  paddingBottom: 14,
                   borderBottomWidth: 1,
                   borderColor: t().borderHairline,
                   flexDirection: "row",
@@ -3759,29 +3813,31 @@ export function LibraryView(props: LibraryViewProps) {
               </View>
 
               <Scroll style={{ flex: 1 }}>
-                <View style={{ padding: 20, gap: 16 }}>
+                <View style={{ padding: props.isCompact() ? 16 : 20, gap: 16 }}>
                   <View
                     style={{
-                      padding: 16,
+                      padding: props.isCompact() ? 12 : 16,
                       borderRadius: 12,
                       backgroundColor: t().surface2,
                       borderWidth: 1,
                       borderColor: t().borderHairline,
-                      gap: 12,
+                      gap: 10,
                     }}
                   >
                     <Text style={{ fontSize: 13, fontWeight: "500", color: t().textSecondary, fontFamily: FONT_SANS }}>
                       {tr("edit.scrapeHeader")}
                     </Text>
-                    <View style={{ flexDirection: "row", gap: 8 }}>
+                    <View style={{ flexDirection: props.isCompact() ? "column" : "row", gap: 8 }}>
                       <Input
                         value={scrapeQuery()}
                         onChange={(e) => scrapeQuery.set(e.value)}
                         placeholder={tr("edit.scrapePlaceholder")}
-                        style={inputStyle(t(), 1)}
+                        style={inputStyle(t(), props.isCompact() ? undefined : 1)}
                       />
-                      <ActionBtn theme={t} accent icon="search" label="Bangumi" onPress={() => void doScrape("bangumi")} />
-                      <ActionBtn theme={t} icon="globe" label="AniList" onPress={() => void doScrape("anilist")} />
+                      <View style={{ flexDirection: "row", gap: 8 }}>
+                        <ActionBtn theme={t} compact={props.isCompact()} accent icon="search" label="Bangumi" onPress={() => void doScrape("bangumi")} />
+                        <ActionBtn theme={t} compact={props.isCompact()} icon="globe" label="AniList" onPress={() => void doScrape("anilist")} />
+                      </View>
                     </View>
                     <If when={scrapeStatus()}>
                       <Text style={{ fontSize: 12, color: t().textSecondary, fontFamily: FONT_SANS }}>
@@ -3821,21 +3877,23 @@ export function LibraryView(props: LibraryViewProps) {
 
               <View
                 style={{
-                  paddingLeft: 20,
-                  paddingRight: 20,
+                  paddingLeft: props.isCompact() ? 16 : 20,
+                  paddingRight: props.isCompact() ? 16 : 20,
                   paddingTop: 12,
                   paddingBottom: 12,
                   borderTopWidth: 1,
                   borderColor: t().borderHairline,
                   flexDirection: "row",
+                  flexWrap: "wrap",
                   alignItems: "center",
                   justifyContent: "space-between",
+                  gap: 8,
                 }}
               >
-                <ActionBtn theme={t} icon="file-text" label={tr("edit.writeComicInfo")} onPress={() => void writeComicInfo()} />
+                <ActionBtn theme={t} compact={props.isCompact()} icon="file-text" label={tr("edit.writeComicInfo")} onPress={() => void writeComicInfo()} />
                 <View style={{ flexDirection: "row", gap: 8 }}>
-                  <ActionBtn theme={t} label={tr("common.cancel")} onPress={() => editBook.set(null)} />
-                  <ActionBtn theme={t} accent label={tr("common.save")} onPress={() => void saveEdit()} />
+                  <ActionBtn theme={t} compact={props.isCompact()} label={tr("common.cancel")} onPress={() => editBook.set(null)} />
+                  <ActionBtn theme={t} compact={props.isCompact()} accent label={tr("common.save")} onPress={() => void saveEdit()} />
                 </View>
               </View>
             </View>
@@ -4145,7 +4203,13 @@ function ActionBtn(props: {
   );
 }
 
-function SegBtn(props: { theme: () => ThemeTokens; label: string; active: boolean; onPress: () => void }) {
+function SegBtn(props: {
+  theme: () => ThemeTokens;
+  label: string;
+  active: boolean;
+  fill?: boolean;
+  onPress: () => void;
+}) {
   const t = () => props.theme();
   const hovered = signal(false);
   return (
@@ -4155,11 +4219,13 @@ function SegBtn(props: { theme: () => ThemeTokens; label: string; active: boolea
       onPress={props.onPress}
       style={{
         ...MOTION_INTERACTIVE,
-        height: 28,
-        paddingLeft: 12,
-        paddingRight: 12,
+        flex: props.fill ? 1 : undefined,
+        height: props.fill ? 34 : 28,
+        paddingLeft: props.fill ? 8 : 12,
+        paddingRight: props.fill ? 8 : 12,
         borderRadius: 6,
         backgroundColor: props.active ? t().surface1 : hovered() ? t().surface3 : "transparent",
+        boxShadow: props.active ? t().shadowSm : undefined,
         alignItems: "center",
         justifyContent: "center",
       }}
@@ -4167,9 +4233,10 @@ function SegBtn(props: { theme: () => ThemeTokens; label: string; active: boolea
       <Text
         style={{
           fontSize: 12,
-          fontWeight: "500",
+          fontWeight: props.active ? "600" : "500",
           color: props.active ? t().textPrimary : t().textSecondary,
           fontFamily: FONT_SANS,
+          numberOfLines: 1,
         }}
       >
         {props.label}
@@ -4184,6 +4251,7 @@ function PaletteOptionCard(props: {
   subtitle: string;
   swatch: string;
   active: boolean;
+  fullWidth?: boolean;
   onPress: () => void;
 }) {
   const t = () => props.theme();
@@ -4195,8 +4263,8 @@ function PaletteOptionCard(props: {
       onPress={props.onPress}
       style={{
         ...MOTION_INTERACTIVE,
-        width: "48%",
-        minWidth: 232,
+        width: props.fullWidth ? "100%" : "48%",
+        minWidth: props.fullWidth ? 0 : 232,
         padding: 12,
         borderRadius: 12,
         backgroundColor: props.active ? t().chipActiveBg : hovered() ? t().surface3 : t().surface2,
@@ -4215,7 +4283,7 @@ function PaletteOptionCard(props: {
           backgroundColor: props.swatch,
         }}
       />
-      <View style={{ flex: 1, gap: 2 }}>
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <Text style={{ fontSize: 14, fontWeight: "500", color: t().textPrimary, fontFamily: FONT_SANS }}>
           {props.label}
         </Text>
@@ -4228,13 +4296,14 @@ function PaletteOptionCard(props: {
   );
 }
 
-function StatBox(props: { theme: () => ThemeTokens; label: string; value: string }) {
+function StatBox(props: { theme: () => ThemeTokens; label: string; value: string; compact?: boolean }) {
   const t = () => props.theme();
   return (
     <View
       style={{
-        flex: 1,
-        padding: 16,
+        flex: props.compact ? undefined : 1,
+        width: props.compact ? "48%" : undefined,
+        padding: props.compact ? 12 : 16,
         borderRadius: 12,
         backgroundColor: t().surface2,
         borderWidth: 1,
@@ -4245,7 +4314,7 @@ function StatBox(props: { theme: () => ThemeTokens; label: string; value: string
       <Text style={{ fontSize: 12, color: t().textMuted, fontFamily: FONT_SANS }}>{props.label}</Text>
       <Text
         style={{
-          fontSize: 24,
+          fontSize: props.compact ? 22 : 24,
           fontWeight: "600",
           color: t().textPrimary,
           fontFamily: FONT_SANS,
