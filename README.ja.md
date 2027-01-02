@@ -8,6 +8,7 @@
 
 [简体中文](README.md) · [English](README.en.md) · **日本語**
 
+[![Website](https://img.shields.io/badge/Website-bolinghh.github.io%2Fmaai-c84b31?style=flat-square)](https://bolinghh.github.io/maai/)
 [![Rust](https://img.shields.io/badge/Rust-1.97%2B-1c1917?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-NSH%20Native-c04832?style=flat-square)](https://nsh.dev)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Android-2f5d62?style=flat-square)](apps/nsh)

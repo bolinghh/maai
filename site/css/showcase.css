@@ -1,0 +1,688 @@
+/* ==========================================================================
+   Maai · 间合 Interactive App Showcase
+   Authentic Darkroom Reader + Washi Library Preview Stage
+   ========================================================================== */
+
+.showcase-shell {
+  width: 100%;
+  max-width: 1020px;
+  margin: 0 auto;
+}
+
+.showcase-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.showcase-tabs {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border-hairline);
+}
+
+.showcase-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.showcase-tab[aria-selected="true"] {
+  background: var(--surface-1);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-sm);
+}
+
+.showcase-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ---------- Frameless Desktop Window Frame ---------- */
+
+.app-window {
+  border-radius: var(--radius-xl);
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-stage);
+  background: var(--stage);
+}
+
+.app-window[data-view="library"] {
+  background: var(--canvas);
+  border-color: var(--border);
+}
+
+.app-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 40px;
+  padding: 0 14px;
+  background: var(--hud-bg);
+  color: var(--hud-text);
+  border-bottom: 1px solid var(--hud-border);
+  font-size: 12px;
+}
+
+.app-window[data-view="library"] .app-titlebar {
+  background: var(--surface-1);
+  color: var(--text-primary);
+  border-bottom-color: var(--border-hairline);
+}
+
+.titlebar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.titlebar-logo {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.titlebar-title {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.titlebar-meta {
+  color: var(--hud-muted);
+  white-space: nowrap;
+}
+
+.app-window[data-view="library"] .titlebar-meta {
+  color: var(--text-muted);
+}
+
+.window-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.win-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.app-window[data-view="library"] .win-dot {
+  background: var(--border-strong);
+}
+
+/* ---------- View 1: Darkroom Reader ---------- */
+
+.reader-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 480px;
+  background: var(--stage);
+  color: var(--hud-text);
+}
+
+.reader-canvas-wrap {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 20px 16px;
+  overflow: hidden;
+}
+
+.reader-spread {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 0;
+  max-width: 780px;
+  width: 100%;
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+.reader-spread[data-dir="ltr"] {
+  flex-direction: row;
+}
+
+.reader-spread[data-dir="rtl"] {
+  flex-direction: row-reverse;
+}
+
+.reader-spread[data-mode="single"] {
+  max-width: 390px;
+}
+
+.reader-spread[data-mode="single"] .manga-page[data-slot="secondary"] {
+  display: none;
+}
+
+.reader-spread[data-mode="webtoon"] {
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 430px;
+  max-height: 368px;
+  overflow-y: auto;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+.manga-page {
+  position: relative;
+  flex: 1 1 50%;
+  aspect-ratio: 3 / 4.2;
+  background: #f5f2ea;
+  overflow: hidden;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  transition:
+    padding var(--dur-base) var(--ease-out),
+    filter var(--dur-base) var(--ease-out);
+  padding: 14px;
+}
+
+.reader-spread[data-mode="webtoon"] .manga-page {
+  flex: none;
+  width: 100%;
+  aspect-ratio: 3 / 3.8;
+}
+
+.manga-page svg {
+  width: 100%;
+  height: 100%;
+}
+
+/* Flush zero-gap gutter shadow in double-page spread */
+.reader-spread[data-mode="double"] .manga-page:first-child::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 88%, rgba(0, 0, 0, 0.14) 100%);
+}
+
+.reader-spread[data-mode="double"][data-dir="rtl"] .manga-page:first-child::after {
+  background: linear-gradient(270deg, transparent 88%, rgba(0, 0, 0, 0.14) 100%);
+}
+
+.reader-spread[data-mode="double"] .manga-page:last-child::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(270deg, transparent 88%, rgba(0, 0, 0, 0.11) 100%);
+}
+
+.reader-spread[data-mode="double"][data-dir="rtl"] .manga-page:last-child::after {
+  background: linear-gradient(90deg, transparent 88%, rgba(0, 0, 0, 0.11) 100%);
+}
+
+/* Auto-crop trims outer scan white margin */
+.reader-stage[data-crop="true"] .manga-page {
+  padding: 3px;
+}
+
+/* USM luminance sharpen visual simulation */
+.reader-stage[data-sharpen="true"] .manga-page svg {
+  filter: contrast(1.22) saturate(1.06);
+}
+
+/* Soft night dimming overlay (0%–75%) */
+.night-dim-layer {
+  position: absolute;
+  inset: 0;
+  background: #08080a;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.page-folio {
+  position: absolute;
+  bottom: 6px;
+  right: 10px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: rgba(24, 24, 27, 0.45);
+  pointer-events: none;
+}
+
+/* Side prev/next buttons inside reader */
+.stage-nav-btn {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 52px;
+  border-radius: var(--radius-sm);
+  background: var(--hud-bg);
+  border: 1px solid var(--hud-border);
+  color: var(--hud-text);
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.stage-nav-btn.is-prev {
+  left: 12px;
+}
+
+.stage-nav-btn.is-next {
+  right: 12px;
+}
+
+@media (hover: hover) {
+  .stage-nav-btn:hover {
+    background: var(--hud-surface-hover);
+  }
+}
+
+/* Floating Darkroom HUD Controls Bar */
+.reader-hud {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 16px;
+  background: var(--hud-bg);
+  border-top: 1px solid var(--hud-border);
+  font-size: 12px;
+  color: var(--hud-secondary);
+}
+
+.hud-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background: var(--hud-surface);
+  border: 1px solid transparent;
+  color: var(--hud-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.hud-pill[aria-pressed="true"] {
+  background: var(--hud-active-bg);
+  color: var(--hud-active-text);
+  border-color: rgba(255, 255, 255, 0.08);
+  font-weight: 600;
+}
+
+@media (hover: hover) {
+  .hud-pill:hover {
+    background: var(--hud-surface-hover);
+    color: var(--hud-text);
+  }
+}
+
+.hud-slider-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  min-height: 30px;
+  border-radius: 6px;
+  background: var(--hud-surface);
+}
+
+.hud-slider {
+  width: 78px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.hud-counter {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--hud-text);
+  white-space: nowrap;
+}
+
+/* ---------- View 2: Washi Library Mockup ---------- */
+
+.library-stage {
+  display: grid;
+  grid-template-columns: 196px minmax(0, 1fr);
+  min-height: 480px;
+  background: var(--canvas);
+  color: var(--text-primary);
+}
+
+.lib-sidebar {
+  padding: 16px 12px;
+  background: var(--surface-2);
+  border-right: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lib-sidebar-label {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.lib-shelf-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: var(--radius-xs);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  text-align: left;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.lib-shelf-btn[aria-pressed="true"] {
+  background: var(--chip-active-bg);
+  color: var(--chip-active-text);
+  font-weight: 600;
+}
+
+.lib-shelf-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+.lib-lan-status {
+  margin-top: auto;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.lib-lan-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+  margin-right: 6px;
+}
+
+.lib-main {
+  padding: 18px 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.lib-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.lib-cmd-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.lib-cmd-pill kbd {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.lib-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.series-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.series-card.is-hidden {
+  display: none;
+}
+
+/* Stacked-page visual cue for multi-volume series */
+.series-cover-stack {
+  position: relative;
+  padding-top: 6px;
+}
+
+.series-cover-stack::before,
+.series-cover-stack::after {
+  content: "";
+  position: absolute;
+  left: 8%;
+  right: 8%;
+  top: 0;
+  height: 8px;
+  border-radius: 6px 6px 0 0;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+}
+
+.series-cover-stack::after {
+  left: 4%;
+  right: 4%;
+  top: 3px;
+  background: var(--surface-2);
+}
+
+.series-cover {
+  position: relative;
+  z-index: 1;
+  aspect-ratio: 3 / 4.2;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--surface-1);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 12px;
+  box-shadow: var(--shadow-sm);
+}
+
+.series-badge-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.series-format {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(14, 15, 17, 0.72);
+  color: #f3f4f6;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.series-vol-count {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.series-art-title {
+  font-family: var(--font-serif);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: #18181b;
+}
+
+.series-progress-track {
+  height: 3px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.14);
+  overflow: hidden;
+}
+
+.series-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.series-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.series-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ---------- Screenshot Override Container ---------- */
+
+.screenshot-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 440px;
+  background: var(--stage);
+}
+
+.screenshot-stage img {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+/* ---------- Hidden Panel Utility ---------- */
+
+[hidden] {
+  display: none !important;
+}
+
+/* ---------- Showcase Responsive ---------- */
+
+@media (max-width: 820px) {
+  .library-stage {
+    grid-template-columns: 1fr;
+  }
+
+  .lib-sidebar {
+    flex-direction: row;
+    flex-wrap: wrap;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+
+  .lib-sidebar-label,
+  .lib-lan-status {
+    display: none;
+  }
+
+  .lib-shelf-btn {
+    width: auto;
+  }
+
+  .lib-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .reader-canvas-wrap {
+    padding: 16px 10px 12px;
+  }
+
+  .stage-nav-btn {
+    width: 32px;
+    height: 42px;
+  }
+
+  .manga-page {
+    padding: 8px;
+  }
+
+  .reader-hud {
+    padding: 10px 12px;
+  }
+}
